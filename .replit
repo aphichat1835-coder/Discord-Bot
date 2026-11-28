@@ -1,4 +1,4 @@
-modules = ["web", "nodejs-24"]
+modules = ["web", "nodejs-24", "python-base-3.13"]
 entrypoint = "discord/index.js"
 run = "npm start"
 
