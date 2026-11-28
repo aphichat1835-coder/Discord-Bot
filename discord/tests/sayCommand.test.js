@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 
 const utility = require("../commands/utility");
 
@@ -66,7 +66,7 @@ test("say rejects non-administrators without sending a message", async () => { /
     assert.equal(fixture.sent.length, 0);
     assert.equal(fixture.replies.length, 1);
     assert.match(fixture.replies[0].content, /Administrator/);
-    assert.equal(fixture.replies[0].ephemeral, true);
+    assert.equal(fixture.replies[0].flags, MessageFlags.Ephemeral);
 });
 
 test("say preserves bot permission checks for administrators", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.

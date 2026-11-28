@@ -185,19 +185,18 @@ async function runAutoBackup() {
 
             try {
                 sendWebhookEvent({
-                    target: "ALERT",
+                    target: "LOG",
                     severity: "SUCCESS",
                     category: "DATA",
                     code: "sqlite.backup.success",
-                    title: "💾 สำรองข้อมูล SQLite ประจำวันสำเร็จ",
-                    description: "การสำรองข้อมูลอัตโนมัติประจำ 24 ชั่วโมงเสร็จสิ้นสมบูรณ์และถูกจัดเก็บไว้บน Local Persistent Storage อย่างปลอดภัย",
+                    title: "สำรองข้อมูล SQLite สำเร็จ",
+                    description: "เก็บไฟล์สำรองประจำ 24 ชั่วโมงลง Local Persistent Storage เรียบร้อย",
                     context: {
-                        "ชื่อไฟล์": res.backup?.filename || "unknown",
-                        "ขนาดไฟล์": `${res.backup?.sizeMb || 0} MB`,
-                        "SHA-256": res.backup?.sha256 || "N/A",
-                        "ระยะเวลาสำรอง": `${res.backup?.durationMs || (Date.now() - start)} ms`,
-                        "นโยบาย Retention": `เก็บ ${retention} ชุดล่าสุด`,
-                        "พื้นที่จัดเก็บ": "Local Persistent Storage (/persistent/backups/)"
+                        "ไฟล์": res.backup?.filename || "unknown",
+                        "ขนาด": `${res.backup?.sizeMb || 0} MB`,
+                        "ใช้เวลา": `${res.backup?.durationMs || (Date.now() - start)} ms`,
+                        "เก็บล่าสุด": `${retention} ชุด`,
+                        "SHA-256": res.backup?.sha256 || "N/A"
                     }
                 }).catch(() => {});
             } catch (_) {}
@@ -208,16 +207,16 @@ async function runAutoBackup() {
             console.error(`[DB_SCHEDULER] ⚠️ Automated backup failed: ${errDetail}`);
 
             try {
+                const unixNow = Math.floor(Date.now() / 1000);
                 sendWebhookEvent({
                     target: "ALERT",
                     severity: "CRITICAL",
                     category: "DATA",
                     code: "sqlite.backup.failure",
-                    title: "🚨 การสำรองข้อมูล SQLite ประจำวันล้มเหลว",
-                    description: `ระบบไม่สามารถสร้าง Snapshot สำรองข้อมูล SQLite ประจำวันได้: ${errDetail}`,
+                    title: "สำรองข้อมูล SQLite ไม่สำเร็จ",
+                    description: `สร้าง Snapshot สำรองข้อมูลไม่ได้\n\`\`\`\n${errDetail}\n\`\`\``,
                     context: {
-                        "สาเหตุ": errDetail,
-                        "เวลาที่เกิด": new Date().toISOString()
+                        "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
                     }
                 }).catch(() => {});
             } catch (_) {}
@@ -228,16 +227,16 @@ async function runAutoBackup() {
         console.error(`[DB_SCHEDULER] ❌ Automated backup exception: ${err.message}`);
 
         try {
+            const unixNow = Math.floor(Date.now() / 1000);
             sendWebhookEvent({
                 target: "ALERT",
                 severity: "CRITICAL",
                 category: "DATA",
                 code: "sqlite.backup.exception",
-                title: "🚨 เกิดข้อผิดพลาดร้ายแรงขณะสำรองข้อมูล SQLite",
-                description: `เกิด Exception ระหว่างสร้าง Snapshot สำรองข้อมูล: ${err.message}`,
+                title: "สำรองข้อมูล SQLite เกิด Exception",
+                description: `\`\`\`\n${err.message}\n\`\`\``,
                 context: {
-                    "ข้อความ Exception": err.message,
-                    "เวลาที่เกิด": new Date().toISOString()
+                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
                 }
             }).catch(() => {});
         } catch (_) {}
@@ -252,26 +251,25 @@ function sendEmergencyOutcomeWebhook(trim, initialReason, isResolved) {
         const severity = isResolved ? "SUCCESS" : "WARNING";
         const code = isResolved ? "sqlite.emergency.resolved" : "sqlite.emergency.warning_cleared";
         const title = isResolved
-            ? "🟢 ระบบฐานข้อมูล SQLite คืนสู่สภาวะปกติสมบูรณ์แล้ว"
-            : "🟡 ภาวะวิกฤตลดระดับสู่เกณฑ์เฝ้าระวัง (Soft Warning)";
+            ? "พื้นที่ SQLite กลับสู่ระดับปกติแล้ว"
+            : "พื้นที่ SQLite ลดระดับสู่เฝ้าระวัง";
         const description = isResolved
-            ? "Emergency Auto-Trim ดำเนินการสำเร็จ และระดับพื้นที่จัดเก็บกลับเข้าสู่เกณฑ์ปลอดภัยสมบูรณ์ (Safe/OK)"
-            : "Emergency Auto-Trim สามารถคืนพื้นที่บางส่วนได้ แต่ระดับพื้นที่จัดเก็บยังอยู่ในเกณฑ์เฝ้าระวัง (Soft Quota) ยังไม่กลับสู่สถานะปกติสมบูรณ์";
+            ? "ล้างข้อมูลหมดอายุเรียบร้อย พื้นที่จัดเก็บกลับเข้าสู่เกณฑ์ปกติ"
+            : "คืนพื้นที่ได้บางส่วน แต่ขนาดข้อมูลยังอยู่ในช่วงเฝ้าระวัง (Soft Quota)";
 
         sendWebhookEvent({
-            target: "ALERT",
+            target: isResolved ? "LOG" : "ALERT",
             severity,
             category: "DATA",
             code,
             title,
             description,
             context: {
-                "สาเหตุที่เกิด": initialReason || "Storage critical",
-                "พื้นที่ที่คืนได้": `${trim.freedMb} MB`,
-                "จำนวนรายการที่ลบ": `${trim.itemsPurged?.totalItems || 0} รายการ`,
-                "ขนาดก่อน ➔ หลัง": `${trim.preFootprint?.totalMb} MB ➔ ${trim.postFootprint?.totalMb} MB`,
-                "สถานะล่าสุด": isResolved ? "OK" : "SOFT WARNING",
-                "ระยะเวลาดำเนินการ": `${trim.durationMs} ms`
+                "สาเหตุ": initialReason || "Storage critical",
+                "คืนพื้นที่": `${trim.freedMb} MB`,
+                "ลบไป": `${trim.itemsPurged?.totalItems || 0} รายการ`,
+                "ขนาดก่อน → หลัง": `${trim.preFootprint?.totalMb} MB → ${trim.postFootprint?.totalMb} MB`,
+                "ใช้เวลา": `${trim.durationMs} ms`
             }
         }).catch(() => {});
     } catch (_err) {
@@ -292,17 +290,18 @@ async function _performQuickIntegrityCheck(start, dbPath) {
             const quickOk = quickRows.length === 1 && (quickRows[0].quick_check === "ok" || quickRows[0] === "ok");
             if (!quickOk && canSendAlert("sqlite_integrity_corrupted")) {
                 recordAlertSent("sqlite_integrity_corrupted");
+                const unixNow = Math.floor(Date.now() / 1000);
                 sendWebhookEvent({
                     target: "ALERT",
                     severity: "CRITICAL",
                     category: "DATA",
                     code: "sqlite.integrity.corrupted",
-                    title: "🚨 ตรวจพบความเสียหายในไฟล์ฐานข้อมูล SQLite (Integrity Corrupted)",
-                    description: "ระบบ Background Scheduler ตรวจพบความผิดปกติของโครงสร้างไฟล์ฐานข้อมูล SQLite ระหว่างการตรวจสอบประจำรอบ",
+                    title: "ไฟล์ฐานข้อมูล SQLite เสียหาย",
+                    description: "พบความผิดปกติของโครงสร้างไฟล์ระหว่างการตรวจ Integrity ประจำรอบ",
                     context: {
-                        "ผลการตรวจสอบ": JSON.stringify(quickRows),
-                        "ไฟล์ฐานข้อมูล": dbPath,
-                        "เวลาที่เกิด": new Date().toISOString()
+                        "ผลตรวจ": JSON.stringify(quickRows),
+                        "ไฟล์": dbPath,
+                        "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
                     }
                 }).catch(() => {});
             }
@@ -344,13 +343,13 @@ async function _handleStorageEmergency(evalResult) {
                 severity: "CRITICAL",
                 category: "DATA",
                 code: "sqlite.emergency.critical",
-                title: "🚨 ตรวจพบภาวะวิกฤตพื้นที่จัดเก็บ SQLite (Storage Critical)",
-                description: `ระบบตรวจพบพื้นที่จัดเก็บบนดิสก์เกินเกณฑ์วิกฤต กำลังเริ่ม Emergency Auto-Trim อัตโนมัติ เพื่อล้างข้อมูลหมดอายุและคืนพื้นที่ดิสก์:\n${reasonList}`,
+                title: "พื้นที่จัดเก็บ SQLite เต็มเกณฑ์วิกฤต",
+                description: `เริ่มล้างข้อมูลหมดอายุอัตโนมัติ:\n${reasonList}`,
                 context: {
-                    "ขนาด Footprint": `${evalResult.quota?.footprint?.totalMb ?? "N/A"} MB`,
+                    "Footprint": `${evalResult.quota?.footprint?.totalMb ?? "N/A"} MB`,
                     "เพดานวิกฤต": `${evalResult.quota?.limits?.critMb ?? "N/A"} MB`,
-                    "ขนาดไฟล์ WAL": `${evalResult.walMb} MB`,
-                    "สถานะระบบ": evalResult.quota?.status?.toUpperCase() || "UNKNOWN"
+                    "ไฟล์ WAL": `${evalResult.walMb} MB`,
+                    "สถานะ": evalResult.quota?.status?.toUpperCase() || "UNKNOWN"
                 }
             }).catch(() => {});
         } catch (_err) {
@@ -390,12 +389,11 @@ function _handleBufferEmergency(evalResult) {
                 severity: "WARNING",
                 category: "DATA",
                 code: "sqlite.buffer.critical",
-                title: "🟠 ตรวจพบภาวะแรงกดดันคิวพักข้อมูล Telemetry Buffer (Buffer Pressure)",
-                description: `คิวพักข้อมูล Write-Behind ใน RAM มีขนาดสะสมเกินเกณฑ์วิกฤต (${evalResult.writeBufferCount} รายการ) ระบบดำเนินการระบายข้อมูล (Drain Flush) และเปิดใช้งาน Priority Eviction โดยไม่แตะต้องหรือลบแคชไฟล์บนดิสก์`,
+                title: "คิวพักข้อมูล Telemetry ใน RAM สูงเกินเกณฑ์",
+                description: `มีรายการค้างใน Buffer ${evalResult.writeBufferCount} รายการ กำลังเร่ง Flush และตัดคิวส่วนเกิน (ไม่ลบไฟล์บนดิสก์)`,
                 context: {
-                    "จำนวน Buffer ใน RAM": `${evalResult.writeBufferCount} รายการ`,
-                    "เพดานวิกฤต": `${evalResult.bufferThreshold} รายการ`,
-                    "มาตรการ": "Active Queue Drain Flush + Priority Eviction (No Disk Trim)"
+                    "ใน RAM": `${evalResult.writeBufferCount} รายการ`,
+                    "เพดานวิกฤต": `${evalResult.bufferThreshold} รายการ`
                 }
             }).catch(() => {});
         } catch (_err) {

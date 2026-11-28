@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { Collection, PermissionFlagsBits } = require("discord.js");
+const { Collection, MessageFlags, PermissionFlagsBits } = require("discord.js");
 const information = require("../commands/information");
 
 const SECOND_MS = 1000;
@@ -379,7 +379,7 @@ test("ping command is owner-only and denies non-owner users", async () => {
     };
     await information.handle(nonOwnerInteraction, {}, {});
     assert.ok(replyPayload);
-    assert.equal(replyPayload.ephemeral, true);
+    assert.equal(replyPayload.flags, MessageFlags.Ephemeral);
     assert.match(replyPayload.content, /เฉพาะ \*\*เจ้าของบอท \(Bot Owner\)\*\* เท่านั้น/);
 });
 

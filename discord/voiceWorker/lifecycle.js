@@ -608,14 +608,13 @@ async function handleMaxReconnectReached({ sessionId, tokenHash, connection, gui
                 category: "DATA",
                 code: "voice.session.failure_state_persistence_failed",
                 state: "OPEN",
-                title: "บันทึกสถานะ Voice Session ที่หยุดทำงานไม่ได้",
-                description: "Session หยุดหลังเชื่อมต่อใหม่ไม่สำเร็จ แต่ฐานข้อมูลไม่ยืนยันการเปลี่ยนสถานะ",
-                impact: "Dashboard อาจยังแสดงสถานะ Session ไม่ตรงกับการทำงานจริง",
-                action: "ตรวจ MongoDB และสถานะ Session แล้วนำรายการค้างออกหากจำเป็น",
+                title: "บันทึกสถานะ Voice Session ที่หยุดแล้วไม่ได้",
+                description: "Session หยุดหลังเชื่อมต่อซ้ำไม่สำเร็จ แต่ฐานข้อมูลไม่ยืนยันการเปลี่ยนสถานะ",
+                action: "ตรวจ MongoDB และเคลียร์รายการค้างใน Dashboard หากยังแสดงค้าง",
                 context: {
                     "Session": getSessionShortId(sessionId),
                     "Guild ID": failedSession.serverId || guildId,
-                    "รหัสข้อผิดพลาด": markResult?.safeError || "persistence_unacknowledged"
+                    "รหัส": markResult?.safeError || "persistence_unacknowledged"
                 },
                 sourceIconUrl: getDiscordGuildIconUrl(guild),
                 thumbnailUrl: failedSession.accountAvatar,

@@ -172,17 +172,20 @@ test("stopSession on already-failed session force-deletes cleanly without STOP_F
 });
 
 test("lifecycle.recoverSessionConnection injects default connectToVoice when deps omit it", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const sessionManager = require("../voiceWorker/sessionManager");
     const session = recoverySession();
-    session.client = { isReady: () => true };
+    session.client = { isReady: () => true, guilds: { cache: new Map(), fetch: async () => null } };
     const originalError = console.error;
     const errors = [];
     console.error = (...args) => errors.push(args.join(" "));
 
+    sessionManager.getAllSessions().set(session.sessionId, session);
     try {
         await lifecycle.recoverSessionConnection(session.sessionId, "token-hash", {
             getSession: () => session,
             isShuttingDown: () => false,
             isSessionRunnable: () => true,
+            verifyTargetVoiceChannel: async () => ({ ok: true }),
             recordRecoveryAttempt: async () => ({ attempts: 1 }),
             maxReconnectAttempts: 3,
             randomInt: () => 0,
@@ -190,6 +193,7 @@ test("lifecycle.recoverSessionConnection injects default connectToVoice when dep
             unlockSession: () => {}
         });
     } finally {
+        sessionManager.getAllSessions().delete(session.sessionId);
         console.error = originalError;
     }
 

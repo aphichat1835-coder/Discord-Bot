@@ -1,7 +1,7 @@
 // NOTE: Do not remove finally blocks — they unlock race condition guards.
 // NOTE: Do not simplify the permission check chain — each check serves a distinct purpose.
 
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 const config = require("../config.json");
 const sessionManager = require("../voiceWorker/sessionManager");
 const {
@@ -202,7 +202,7 @@ async function deleteChannelMessages(channel, amount, now = Date.now(), options 
         individualDeleted: stats.totalIndividualDeleted,
         deleted: stats.totalBulkDeleted + stats.totalIndividualDeleted,
         failed: stats.totalFailed,
-        timedOut
+        ...(timedOut ? { timedOut: true } : {})
     };
 }
 
@@ -265,7 +265,7 @@ async function _validateClearRequest(interaction) {
         const warnEmbed = new MessageEmbed()
             .setColor(config.system?.themeColors?.warning || "#FEE75C")
             .setDescription(`> ${config.emojis?.warning || "⚠️"} กรุณาระบุจำนวน 1-1,000 เท่านั้น`);
-        await interaction.reply({ embeds: [warnEmbed], ephemeral: true });
+        await interaction.reply({ embeds: [warnEmbed], flags: MessageFlags.Ephemeral });
         return null;
     }
 
@@ -275,7 +275,7 @@ async function _validateClearRequest(interaction) {
             .setDescription(`> ${config.emojis?.warning || "⚠️"} ห้องนี้กำลังลบข้อความอยู่ กรุณารอให้รอบเดิมเสร็จก่อน`);
         await interaction.reply({
             embeds: [busyEmbed],
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
         return null;
     }
@@ -290,14 +290,12 @@ function _sendClearSuccessWebhook(interaction, result) {
         severity: "SUCCESS",
         category: "MODERATION",
         code: "moderation.clear",
-        title: "CHANNEL MESSAGES CLEARED",
-        description: `ลบข้อความในห้อง <#${interaction.channel.id}> สำเร็จ`,
+        title: "ล้างข้อความในช่องแล้ว",
+        description: `ลบข้อความใน <#${interaction.channel.id}> ไปแล้ว **${result.deleted.toLocaleString()}** ข้อความ${result.failed > 0 ? ` (ลบไม่ได้ ${result.failed})` : ""}`,
         fields: [
-            { name: "ผู้ดำเนินการ", value: `${interaction.user.tag} (\`${interaction.user.id}\`)` },
-            { name: "เซิร์ฟเวอร์", value: `${interaction.guild.name} (\`${interaction.guild.id}\`)` },
-            { name: "เป้าหมาย", value: `<#${interaction.channel.id}>` },
-            { name: "การกระทำ", value: "clear messages" },
-            { name: "ผลลัพธ์", value: `ลบสำเร็จ ${result.deleted.toLocaleString()} ข้อความ (ล้มเหลว ${result.failed})` }
+            { name: "ผู้ดำเนินการ", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
+            { name: "เซิร์ฟเวอร์", value: `${interaction.guild.name} (\`${interaction.guild.id}\`)`, inline: true },
+            { name: "ห้อง", value: `<#${interaction.channel.id}>`, inline: true }
         ],
         sourceIconUrl: getDiscordGuildIconUrl(interaction.guild)
     }).catch(() => {});
@@ -310,16 +308,14 @@ function _sendClearFailureWebhook(interaction, e) {
         category: "MODERATION",
         code: "moderation.clear_failed",
         state: "OPEN",
-        title: "CLEAR MESSAGES FAILED",
-        description: `ไม่สามารถลบข้อความในห้องได้: ${e.message || e}`,
+        title: "ลบข้อความด้วย /clear ไม่สำเร็จ",
+        description: `\`\`\`\n${e.message || e}\n\`\`\``,
         fields: [
-            { name: "สถานะ", value: "OPEN" },
-            { name: "ผลกระทบ", value: "ไม่สามารถทำความสะอาดห้องแชทตามคำสั่งได้" },
-            { name: "สิ่งที่ควรทำ", value: "ตรวจสอบสิทธิ์ Manage Messages และ Read Message History" },
-            { name: "เซิร์ฟเวอร์", value: `${interaction.guild?.name || "N/A"} (\`${interaction.guild?.id || "N/A"}\`)` },
-            { name: "เป้าหมาย", value: `<#${interaction.channel.id}>` },
-            { name: "รหัสข้อผิดพลาด", value: String(e.code || e.name || "unknown") }
+            { name: "เซิร์ฟเวอร์", value: `${interaction.guild?.name || "N/A"} (\`${interaction.guild?.id || "N/A"}\`)`, inline: true },
+            { name: "ห้อง", value: `<#${interaction.channel.id}>`, inline: true },
+            { name: "รหัส", value: String(e.code || e.name || "unknown"), inline: true }
         ],
+        action: "ตรวจสิทธิ์ Manage Messages และ Read Message History",
         sourceIconUrl: getDiscordGuildIconUrl(interaction.guild)
     }).catch(() => {});
 }
@@ -331,7 +327,7 @@ async function handleClear(interaction) {
     activeClearChannels.add(interaction.channel.id);
     markCommandAccepted(interaction);
     try {
-        if (!await safeDefer(interaction, { ephemeral: true })) return null;
+        if (!await safeDefer(interaction, { flags: MessageFlags.Ephemeral })) return null;
         await safeClearEditReply(interaction, { embeds: [buildClearLoadingEmbed(interaction, amt)] }).catch(() => {});
         const result = await deleteChannelMessages(interaction.channel, amt, Date.now(), {
             maxDurationMs: CLEAR_MAX_DURATION_MS

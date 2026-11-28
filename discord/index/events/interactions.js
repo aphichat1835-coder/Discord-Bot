@@ -8,6 +8,7 @@
  * - Command interaction dispatch and telemetry metrics recording.
  */
 
+const { MessageFlags } = require('discord.js');
 const roleButton = require('../../features/roleButton');
 const appConfig = require('../../config.json');
 const { sendWebhookEvent } = require('../../core/webhooks');
@@ -28,7 +29,7 @@ async function checkProtectedCommandAccess(interaction, config, shadowMasterId) 
 
     const reply = {
         content: `> ${appConfig.emojis?.no_entry || "⛔"} คำสั่งนี้สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     };
     if (interaction.replied || interaction.deferred) await interaction.followUp(reply);
     else await interaction.reply(reply);
@@ -41,7 +42,7 @@ async function checkDisabledCommand(interaction, disabledCommands) {
     }
     const reply = {
         content: `> ${appConfig.emojis?.disable || appConfig.emojis?.error || "❌"} คำสั่ง \`/${interaction.commandName}\` ถูกปิดใช้งานชั่วคราวโดยผู้ดูแลระบบ`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     };
     if (interaction.replied || interaction.deferred) await interaction.followUp(reply).catch(() => {});
     else await interaction.reply(reply).catch(() => {});
@@ -68,7 +69,7 @@ async function respondCooldownExceeded(interaction, cmdName, remaining) {
     const secs = (remaining / 1000).toFixed(1);
     const reply = {
         content: `> ${appConfig.emojis?.loading || "⏳"} กรุณารอสักครู่ (**${secs}** วินาที) ก่อนเรียกใช้คำสั่ง \`/${cmdName}\` อีกครั้ง`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     };
     if (interaction.replied || interaction.deferred) await interaction.followUp(reply).catch(() => {});
     else await interaction.reply(reply).catch(() => {});
@@ -79,7 +80,7 @@ async function respondCommandInFlight(interaction, cmdName, isChannelScoped) {
         content: isChannelScoped
             ? `> ${appConfig.emojis?.loading || "⏳"} คำสั่ง \`/${cmdName}\` ในห้องนี้กำลังประมวลผลอยู่ กรุณารอสักครู่`
             : `> ${appConfig.emojis?.loading || "⏳"} คำสั่ง \`/${cmdName}\` กำลังประมวลผลอยู่ กรุณารอสักครู่`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     }).catch(() => {});
 }
 
@@ -140,14 +141,13 @@ async function handleRoleButtonInteractionSafe(interaction) {
                 category: "COMMAND",
                 code: "role_button.error",
                 state: "OPEN",
-                title: "ROLE BUTTON ERROR",
-                description: `เกิดข้อผิดพลาดในการจัดการยศผ่านปุ่มหรือเมนู: ${e?.message || "unknown"}`,
-                impact: "สมาชิกอาจไม่ได้รับหรือถอดยศตามที่เลือก",
-                action: "ตรวจสอบสิทธิ์ Manage Roles ของบอท และลำดับ Role Hierarchy ในเซิร์ฟเวอร์",
+                title: "จัดการยศผ่านปุ่ม/เมนูไม่สำเร็จ",
+                description: `\`\`\`\n${e?.message || "unknown"}\n\`\`\``,
+                action: "ตรวจสิทธิ์ Manage Roles และลำดับยศของบอท",
                 context: {
                     "Custom ID": interaction.customId || "unknown",
-                    "User": interaction.user?.tag || interaction.user?.id || "unknown",
-                    "Guild": interaction.guild?.name || interaction.guildId || "DM"
+                    "ผู้ใช้งาน": interaction.user?.tag || interaction.user?.id || "unknown",
+                    "เซิร์ฟเวอร์": interaction.guild?.name || interaction.guildId || "DM"
                 },
                 dedupeKey: `role-btn-err:${interaction.customId}:${e?.message || ""}`,
                 dedupeMs: 2 * 60 * 1000
@@ -155,7 +155,7 @@ async function handleRoleButtonInteractionSafe(interaction) {
         } catch (_err) {
             // Ignored: Alert webhook sending is best-effort
         }
-        const r = { content: `> ${appConfig.emojis?.error || '❌'} เกิดข้อผิดพลาดในการจัดการยศ กรุณาลองใหม่อีกครั้ง`, ephemeral: true };
+        const r = { content: `> ${appConfig.emojis?.error || '❌'} เกิดข้อผิดพลาดในการจัดการยศ กรุณาลองใหม่อีกครั้ง`, flags: MessageFlags.Ephemeral };
         if (interaction.deferred) return await interaction.editReply(r);
         if (!interaction.replied) return await interaction.reply(r);
     }
@@ -170,7 +170,7 @@ function finalizeCommandInteraction({ commandKey, commandInFlight, commandCooldo
 }
 
 async function replyInteractionError(interaction) {
-    const errReply = { content: `> ${appConfig.emojis?.error || '❌'} เกิดข้อผิดพลาดในการประมวลผล กรุณาลองใหม่อีกครั้ง`, ephemeral: true };
+    const errReply = { content: `> ${appConfig.emojis?.error || '❌'} เกิดข้อผิดพลาดในการประมวลผล กรุณาลองใหม่อีกครั้ง`, flags: MessageFlags.Ephemeral };
     try {
         if (interaction.replied || interaction.deferred) await interaction.followUp(errReply);
         else await interaction.reply(errReply);
@@ -211,14 +211,12 @@ async function dispatchCommandInteraction({ interaction, commands, client, SHADO
             category: "COMMAND",
             code: "interaction.unhandled_error",
             state: "OPEN",
-            title: "INTERACTION UNHANDLED ERROR",
-            description: `เกิดข้อผิดพลาดที่ไม่ได้ดักจับใน Interaction Dispatch: ${e?.message || "unknown"}`,
-            impact: "Interaction ล้มเหลวและไม่สามารถทำงานต่อได้",
-            action: "ตรวจสอบ Runtime Log และข้อผิดพลาดในคำสั่ง",
+            title: "ประมวลผล Interaction ไม่สำเร็จ",
+            description: `\`\`\`\n${e?.message || "unknown"}\n\`\`\``,
             context: {
-                "Command / ID": interaction.commandName || interaction.customId || "unknown",
-                "User": interaction.user?.tag || interaction.user?.id || "unknown",
-                "Guild": interaction.guild?.name || interaction.guildId || "DM"
+                "คำสั่ง / ID": interaction.commandName || interaction.customId || "unknown",
+                "ผู้ใช้งาน": interaction.user?.tag || interaction.user?.id || "unknown",
+                "เซิร์ฟเวอร์": interaction.guild?.name || interaction.guildId || "DM"
             },
             dedupeKey: `interaction-dispatch-err:${interaction.commandName || interaction.customId}:${e?.message || ""}`,
             dedupeMs: 2 * 60 * 1000

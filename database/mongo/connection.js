@@ -34,17 +34,19 @@ mongoose.connection.on("connected", () => {
 
     if (isReconnected && !suppressAlerts) {
         try {
+            const unixNow = Math.floor(Date.now() / 1000);
             sendWebhookEvent({
                 target: "ALERT",
                 severity: "SUCCESS",
                 category: "DATA",
                 code: "mongo.connection.restored",
-                title: "🟢 MongoDB Atlas กลับมาเชื่อมต่อแล้ว",
-                description: "การเชื่อมต่อไปยังคลัสเตอร์ MongoDB Atlas ได้รับการฟื้นฟูกลับสู่สภาวะปกติแล้ว",
+                state: "RESOLVED",
+                title: "MongoDB Atlas กลับมาเชื่อมต่อแล้ว",
+                description: "เชื่อมต่อคลัสเตอร์ได้ตามปกติแล้ว",
                 context: {
-                    "โฮสต์ (Host)": mongoose.connection.host || "Atlas Cluster",
-                    "ชื่อฐานข้อมูล": mongoose.connection.name || "N/A",
-                    "เวลาที่ฟื้นฟู": new Date().toISOString()
+                    "โฮสต์": mongoose.connection.host || "Atlas Cluster",
+                    "ฐานข้อมูล": mongoose.connection.name || "N/A",
+                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
                 },
                 dedupeKey: "mongo-connection-restored",
                 dedupeMs: 60 * 1000
@@ -63,17 +65,18 @@ mongoose.connection.on("disconnected", () => {
 
     if (hadConnection && !isExplicitShutdown && !suppressAlerts) {
         try {
+            const unixNow = Math.floor(Date.now() / 1000);
             sendWebhookEvent({
                 target: "ALERT",
                 severity: "CRITICAL",
                 category: "DATA",
                 code: "mongo.connection.lost",
-                title: "🚨 MongoDB Atlas ขาดการเชื่อมต่อ",
-                description: "การเชื่อมต่อระหว่างบอทกับคลัสเตอร์ MongoDB Atlas หลุด ระบบอาจไม่สามารถบันทึกหรือตรวจสอบข้อมูล Identity/Verification ได้ชั่วคราว",
+                state: "OPEN",
+                title: "MongoDB Atlas ขาดการเชื่อมต่อ",
+                description: "ไม่สามารถเชื่อมต่อคลัสเตอร์ได้ชั่วคราว",
                 context: {
-                    "สถานะ": "DISCONNECTED",
-                    "โฮสต์ (Host)": mongoose.connection.host || "Atlas Cluster",
-                    "เวลาที่เกิด": new Date().toISOString()
+                    "โฮสต์": mongoose.connection.host || "Atlas Cluster",
+                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
                 },
                 dedupeKey: "mongo-connection-lost",
                 dedupeMs: 5 * 60 * 1000
@@ -92,16 +95,18 @@ mongoose.connection.on("error", (err) => {
 
     if (hadConnection && !isExplicitShutdown && !suppressAlerts) {
         try {
+            const unixNow = Math.floor(Date.now() / 1000);
             sendWebhookEvent({
                 target: "ALERT",
                 severity: "CRITICAL",
                 category: "DATA",
                 code: "mongo.connection.error",
-                title: "🚨 เกิดข้อผิดพลาดในการเชื่อมต่อ MongoDB Atlas",
-                description: `ไดรเวอร์ Mongoose รายงานข้อผิดพลาด: ${err.message}`,
+                state: "OPEN",
+                title: "การเชื่อมต่อ MongoDB Atlas ขัดข้อง",
+                description: `\`\`\`\n${err.message}\n\`\`\``,
                 context: {
                     "ข้อความ Error": err.message,
-                    "เวลาที่เกิด": new Date().toISOString()
+                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
                 },
                 dedupeKey: "mongo-connection-error",
                 dedupeMs: 5 * 60 * 1000

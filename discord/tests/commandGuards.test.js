@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { PermissionsBitField, PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionsBitField, PermissionFlagsBits } = require("discord.js");
 
 const {
     hasPermission,
@@ -83,8 +83,8 @@ test("safeReply chooses reply, followUp, or editReply from interaction state", a
 
 test("safeDefer does not defer already handled interactions", async () => {
     const fresh = createInteraction();
-    assert.equal(await safeDefer(fresh, { ephemeral: true }), true);
-    assert.deepEqual(fresh.calls[0], ["deferReply", { ephemeral: true }]);
+    assert.equal(await safeDefer(fresh, { flags: MessageFlags.Ephemeral }), true);
+    assert.deepEqual(fresh.calls[0], ["deferReply", { flags: MessageFlags.Ephemeral }]);
 
     const replied = createInteraction({ replied: true });
     assert.equal(await safeDefer(replied), false);

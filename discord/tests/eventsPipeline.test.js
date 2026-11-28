@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { MessageFlags } = require("discord.js");
 
 const {
     handleInteractionCreateEvent,
@@ -68,7 +69,7 @@ test("Events Pipeline Suite", async (t) => { // NOSONAR -- node:test assertions 
         const blockedRes = await checkProtectedCommandAccess(mockInteractionRegular, config, "shadow_456");
         assert.equal(blockedRes.allowed, false);
         assert.ok(repliedWith);
-        assert.equal(repliedWith.ephemeral, true);
+        assert.equal(repliedWith.flags, MessageFlags.Ephemeral);
         assert.match(repliedWith.content, /สงวนสิทธิ์เฉพาะ/);
 
         // Non-owner with deferred interaction uses followUp

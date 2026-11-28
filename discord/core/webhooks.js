@@ -29,10 +29,15 @@ const EVENT_PRESENTATION = Object.freeze({
     CRITICAL: { emoji: "🚨", color: Colors.DarkRed, label: "วิกฤต" }
 });
 const EVENT_STATE_LABELS = Object.freeze({
-    OPEN: "เกิดปัญหา",
+    OPEN: "กำลังเกิดปัญหา",
     UPDATE: "กำลังติดตาม",
     RESOLVED: "แก้ไขแล้ว"
 });
+const NOOP_ACTION_PATTERNS = [
+    /^ไม่ต้องดำเนินการใดๆ/i,
+    /^ระบบจะจัดการ.*อัตโนมัติ/i,
+    /^ระบบจะเชื่อมต่อใหม่.*อัตโนมัติ/i
+];
 const EVENT_CATEGORY_LABELS = Object.freeze({
     SYSTEM: "SYSTEM",
     RUNTIME: "RUNTIME",
@@ -522,16 +527,31 @@ function _appendCanonical(fields, extractCanonicalField, name, fallbackVal, defa
     }
 }
 
+function isNoopActionText(value) {
+    const text = String(value || "").trim();
+    return !text || NOOP_ACTION_PATTERNS.some(pattern => pattern.test(text));
+}
+
 function appendAlertCanonicalFields(fields, event, state, extractCanonicalField) {
     const serverVal = event.server || (event.guildName ? `${event.guildName} (${event.guildId})` : event.guildId);
     const targetVal = event.targetUser || event.targetMember;
 
-    _appendCanonical(fields, extractCanonicalField, "สถานะ", state ? (EVENT_STATE_LABELS[state] || state) : null, true);
+    // Only emit explicit สถานะ if the caller included it in fields/context, avoiding noisy OPEN/RESOLVED boilerplate
+    const explicitStateField = extractCanonicalField("สถานะ", null);
+    if (explicitStateField && explicitStateField.value) {
+        const normalizedState = normalizeEventToken(explicitStateField.value, "");
+        const displayState = EVENT_STATE_LABELS[normalizedState] || explicitStateField.value;
+        appendEventField(fields, "สถานะ", displayState, explicitStateField.inline ?? true);
+    }
+
     _appendCanonical(fields, extractCanonicalField, "ผลกระทบ", event.impact, false);
-    _appendCanonical(fields, extractCanonicalField, "สิ่งที่ควรทำ", event.action, false);
+    const actionField = extractCanonicalField("แนะนำ", event.action, ["สิ่งที่ควรทำ"]);
+    if (actionField && !isNoopActionText(actionField.value)) {
+        appendEventField(fields, "แนะนำ", actionField.value, actionField.inline ?? false);
+    }
     _appendCanonical(fields, extractCanonicalField, "เซิร์ฟเวอร์", serverVal, true);
     _appendCanonical(fields, extractCanonicalField, "เป้าหมาย", targetVal, true, ["ผู้ใช้เป้าหมาย"]);
-    _appendCanonical(fields, extractCanonicalField, "รหัสข้อผิดพลาด", event.errorCode, true);
+    _appendCanonical(fields, extractCanonicalField, "รหัสข้อผิดพลาด", event.errorCode, true, ["รหัส"]);
     _appendCanonical(fields, extractCanonicalField, "รายละเอียด", event.details, false);
 }
 
@@ -598,8 +618,19 @@ function resolveEventTimestamp(value) {
     return Number.isNaN(timestamp.getTime()) ? new Date() : timestamp;
 }
 
-function buildEventAuthor(target, sourceIconUrl) {
-    const targetLabel = target === "ALERT" ? "ACTION REQUIRED" : "ACTIVITY & AUDIT";
+function buildEventAuthor(target, sourceIconUrl, { severity = "INFO", state = null } = {}) {
+    let targetLabel = "บันทึกระบบ";
+    if (target === "ALERT") {
+        if (state === "RESOLVED" || severity === "SUCCESS") {
+            targetLabel = "ระบบกลับมาปกติ";
+        } else if (severity === "CRITICAL") {
+            targetLabel = "แจ้งเตือนด่วน";
+        } else if (severity === "WARNING") {
+            targetLabel = "เฝ้าระวังระบบ";
+        } else {
+            targetLabel = "แจ้งเตือนระบบ";
+        }
+    }
     return {
         name: `PHOMUEANGTAI • ${targetLabel}`,
         ...(sourceIconUrl ? { icon_url: sourceIconUrl } : {})
@@ -621,7 +652,7 @@ function buildWebhookEventPayload(event = {}) {
     return {
         embeds: [{
             color,
-            author: buildEventAuthor(target, sourceIconUrl),
+            author: buildEventAuthor(target, sourceIconUrl, { severity, state }),
             title: buildWebhookEventTitle(event, presentation, displayCategory, target),
             description: event.description ? String(event.description) : undefined,
             fields,
@@ -1047,18 +1078,34 @@ function trimRoutineDedupe() {
     }
 }
 
+function shouldSkipDuplicateSummary(entry) {
+    return entry?.severity === "SUCCESS" || entry?.state === "RESOLVED" || entry?.severity === "INFO";
+}
+
+function formatDedupeWindowThai(ttlMs) {
+    const sec = Math.max(1, Math.round(ttlMs / 1000));
+    if (sec >= 60 && sec % 60 === 0) {
+        return `${sec / 60} นาที`;
+    }
+    return `${sec} วินาที`;
+}
+
 function buildDuplicateSummaryPayload(entry, ttlMs, stopping = false) {
+    const summarySeverity = entry.target === "ALERT" && (entry.severity === "CRITICAL" || entry.severity === "ERROR")
+        ? "WARNING"
+        : "INFO";
+    const windowText = stopping ? "ก่อนระบบปิดตัว" : formatDedupeWindowThai(ttlMs);
     return buildWebhookEventPayload({
         target: entry.target,
-        severity: entry.target === "ALERT" ? "ERROR" : "WARNING",
+        severity: summarySeverity,
         category: entry.category || "SYSTEM",
         code: `${entry.eventCode || "webhook.event"}.repeated`,
-        title: "สรุปเหตุการณ์ที่เกิดซ้ำ",
-        description: entry.label,
         state: stopping ? "UPDATE" : undefined,
+        title: "เหตุการณ์เกิดซ้ำ",
+        description: `${entry.label} — เกิดซ้ำเพิ่มอีก **${entry.duplicates} ครั้ง** ในช่วง ${windowText}`,
         context: {
-            "เกิดซ้ำเพิ่ม": `${entry.duplicates} ครั้ง`,
-            "ช่วงเวลา": stopping ? "ก่อนระบบหยุด" : `${Math.round(ttlMs / 1000)} วินาที`
+            "เกิดซ้ำ": `${entry.duplicates} ครั้ง`,
+            "ช่วงเวลา": windowText
         }
     });
 }
@@ -1091,7 +1138,7 @@ function _armDedupeTimer(key, entry, ttlMs) {
         if (routineDedupe.get(key) === entry) {
             routineDedupe.delete(key);
         }
-        if (entry.duplicates > 0) {
+        if (entry.duplicates > 0 && !shouldSkipDuplicateSummary(entry)) {
             sendWebhook(entry.target, buildDuplicateSummaryPayload(entry, ttlMs), entry.options).catch(() => {});
         }
     }, ttlMs);
@@ -1140,6 +1187,8 @@ async function sendDedupedWebhook(target, payload, options) {
             timer: null,
             label: truncate(options.summaryLabel || "routine event", 120),
             category: normalizeEventToken(options.summaryCategory, "SYSTEM"),
+            severity: normalizeEventToken(options.severity, "INFO"),
+            state: options.state ? normalizeEventToken(options.state, "") : null,
             eventCode: normalizeWebhookEventCode(options.eventCode || "webhook.event"),
             options,
             pending: null
@@ -1191,6 +1240,8 @@ function sendWebhookEvent(event, options = {}) {
         dedupeMs: options.dedupeMs || event.dedupeMs,
         summaryLabel: options.summaryLabel || event.summaryLabel || event.title,
         summaryCategory: options.summaryCategory || event.summaryCategory || event.category,
+        severity: options.severity || event.severity,
+        state: options.state || event.state,
         eventCode: options.eventCode || event.eventCode || event.code,
         includeContinuation: options.includeContinuation ?? event.includeContinuation
     };
@@ -1203,7 +1254,7 @@ function sendWebhookEvent(event, options = {}) {
 async function flushWebhookQueue(timeoutMs = 5000) {
     for (const [key, entry] of routineDedupe.entries()) {
         if (entry.timer) clearTimeout(entry.timer);
-        if (entry.duplicates > 0) {
+        if (entry.duplicates > 0 && !shouldSkipDuplicateSummary(entry)) {
             sendWebhook(entry.target, buildDuplicateSummaryPayload(entry, 0, true), entry.options).catch(() => {});
         }
         routineDedupe.delete(key);
@@ -1239,7 +1290,7 @@ function buildStartupNotice({ clientTag, baseUrl, includeShadowPortal = true, ti
         category: "SYSTEM",
         code: "system.ready",
         title: "BOT READY",
-        description: "ระบบเริ่มต้นหลักเสร็จสมบูรณ์และบอทพร้อมให้บริการ",
+        description: "ระบบหลักเริ่มต้นครบและบอทพร้อมทำงานแล้ว",
         context,
         timestamp
     });

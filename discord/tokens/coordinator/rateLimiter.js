@@ -43,14 +43,12 @@ function applyTokenBackoff(coordinator, token, durationMs, options = {}) {
                     category: 'TOKEN',
                     code: 'token.rate_limit_backoff',
                     state: 'OPEN',
-                    title: 'RATE LIMITED (429)',
-                    description: `ตรวจพบการติด Rate Limit (429) ระบบทำการถอยรอชั่วคราว ${backoffSeconds} วินาที`,
+                    title: 'Token ติด Rate Limit (429)',
+                    description: `หยุดพักโทเคนชั่วคราว ${backoffSeconds} วินาที และจะทำงานต่อให้อัตโนมัติ`,
                     fields: [
-                        { name: 'สถานะ', value: 'OPEN' },
-                        { name: 'ผลกระทบ', value: `กิจกรรมของโทเคนนี้จะหยุดพักชั่วคราว ${backoffSeconds} วินาที` },
-                        { name: 'สิ่งที่ควรทำ', value: 'ระบบจะจัดการหน่วงเวลาและทำงานต่อให้อัตโนมัติ' },
-                        { name: 'Token Hash', value: `\`${hash.slice(0, 16)}...\`` },
-                        { name: 'Subsystem', value: String(subsystem || 'general') }
+                        { name: 'Token Hash', value: `\`${hash.slice(0, 16)}...\``, inline: true },
+                        { name: 'Subsystem', value: String(subsystem || 'general'), inline: true },
+                        { name: 'พักรอ', value: `${backoffSeconds} วิ`, inline: true }
                     ],
                     dedupeKey: `token-429:${hash}`,
                     dedupeMs: 60 * 1000

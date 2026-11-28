@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 
 const moderation = require("../commands/moderation");
 
@@ -96,7 +96,7 @@ test("moderation handleClear rejects invalid amount or missing permissions", asy
     // Amount = 0 should reject
     await moderation.handle(interaction);
     assert.ok(replyPayload);
-    assert.equal(replyPayload.ephemeral, true);
+    assert.equal(replyPayload.flags, MessageFlags.Ephemeral);
     assert.match(replyPayload.embeds[0].data.description, /1-1,000/);
 
     // Missing admin permission should reject

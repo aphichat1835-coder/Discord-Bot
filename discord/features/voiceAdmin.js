@@ -1,6 +1,6 @@
 "use strict";
 
-const { ActionRowBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, ChannelSelectMenuBuilder, ChannelType, EmbedBuilder, PermissionFlagsBits } = require("discord.js");
+const { ActionRowBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, ChannelSelectMenuBuilder, ChannelType, EmbedBuilder, MessageFlags, PermissionFlagsBits } = require("discord.js");
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
 const { markCommandAccepted } = require("../guards/commandGuards");
@@ -305,9 +305,8 @@ async function reportPersistenceFailure(operation, context = {}) {
     await sendWebhookEvent({
         severity: "ERROR", category: "VOICE_ADMIN", code: "voiceadmin.persistence_failed", state: "OPEN",
         title: "บันทึก Voice Admin lock ไม่สำเร็จ",
-        description: "ระบบไม่ยืนยันสถานะ lock จากฐานข้อมูล จึงไม่อ้างว่างานสำเร็จ",
-        impact: "สถานะใน Discord และ lock ถาวรอาจต้องตรวจสอบ",
-        action: "ตรวจ MongoDB และลองคำสั่งใหม่หลังระบบกลับมาปกติ",
+        description: "ฐานข้อมูลไม่ยืนยันการบันทึก lock จึงไม่อ้างว่าสำเร็จ",
+        action: "ตรวจ MongoDB แล้วลองสั่งใหม่เมื่อฐานข้อมูลปกติ",
         context: buildPersistenceFailureContext(operation, context),
         dedupeKey: `voiceadmin-persistence:${operation}:${context.guildId || "unknown"}:${context.userId || "unknown"}:${context.type || "unknown"}`,
         dedupeMs: 15 * 60 * 1000
@@ -317,10 +316,9 @@ async function reportEnforcementFailure(operation, context = {}) {
     await sendWebhookEvent({
         severity: "ERROR", category: "VOICE_ADMIN", code: "voiceadmin.enforcement_failed", state: "OPEN",
         title: "บังคับ Voice Admin lock ไม่สำเร็จ",
-        description: "บอตยังยืนยันการปิดสถานะใน Discord ไม่ได้หลังลองซ้ำตามจำนวนที่กำหนด",
-        impact: "lock ยังคงถูกเก็บไว้ แต่สถานะเสียงอาจยังไม่ตรงตาม lock ชั่วคราว",
-        action: "ตรวจสิทธิ์บอตและ Discord API แล้วระบบจะลองอีกครั้งเมื่อมี Voice event ใหม่",
-        context: { "การทำงาน": String(operation), "Guild ID": String(context.guildId || "unknown"), "User ID": String(context.userId || "unknown"), "ประเภท": String(context.type || "unknown"), "รหัสข้อผิดพลาด": String(context.code || "discord_api_failed") },
+        description: "บอทยังปิดสถานะใน Discord ตาม lock ไม่ได้หลังลองซ้ำแล้ว",
+        action: "ตรวจสิทธิ์บอท (ระบบจะลองใหม่เมื่อมี Voice event ถัดไป)",
+        context: { "การทำงาน": String(operation), "Guild ID": String(context.guildId || "unknown"), "User ID": String(context.userId || "unknown"), "ประเภท": String(context.type || "unknown"), "รหัส": String(context.code || "discord_api_failed") },
         dedupeKey: `voiceadmin-enforcement:${operation}:${context.guildId || "unknown"}:${context.userId || "unknown"}:${context.type || "unknown"}`,
         dedupeMs: 15 * 60 * 1000
     }).catch(() => {});
@@ -1031,8 +1029,8 @@ async function runPanelAction(interaction, action, destination = null) {
 }
 async function handleVoiceAdminCommand(interaction) {
     const access = verifyVoiceAdminAccess(interaction.member, interaction.channel);
-    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, ephemeral: true });
-    const reply = await interaction.reply({ ...buildPanel(interaction.channel), ephemeral: true });
+    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, flags: MessageFlags.Ephemeral });
+    const reply = await interaction.reply({ ...buildPanel(interaction.channel), flags: MessageFlags.Ephemeral });
     markCommandAccepted(interaction);
     return reply;
 }
@@ -1083,7 +1081,7 @@ async function _executePanelAction(interaction, action, destination) {
 
 async function handleVoiceAdminInteraction(interaction) {
     const access = verifyVoiceAdminAccess(interaction.member, interaction.channel);
-    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, ephemeral: true });
+    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, flags: MessageFlags.Ephemeral });
     if (interaction.customId === IDS.REFRESH) return interaction.update(buildPanel(interaction.channel));
     await interaction.deferUpdate();
     const action = PANEL_ACTION_MAP[interaction.customId];

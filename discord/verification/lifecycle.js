@@ -425,14 +425,12 @@ async function startVerificationRuntime(options = {}) {
                             category: "VERIFICATION",
                             code: "verification.maintenance_failed",
                             state: "OPEN",
-                            title: "MAINTENANCE FAILED",
-                            description: `การบำรุงรักษาระบบยืนยันตัวตนรอบปกติล้มเหลว: ${lastError}`,
-                            fields: [
-                                { name: "สถานะ", value: "OPEN" },
-                                { name: "ผลกระทบ", value: "การล้างข้อมูลเก่าหรืออัปเดตสิทธิ์ยืนยันตัวตนอาจล่าช้า" },
-                                { name: "สิ่งที่ควรทำ", value: "ตรวจสอบฐานข้อมูลและการเชื่อมต่อ Discord API" },
-                                { name: "รหัสข้อผิดพลาด", value: String(err?.code || err?.name || "maintenance_error") }
-                            ],
+                            title: "บำรุงรักษาระบบ Verify ไม่สำเร็จ",
+                            description: `\`\`\`\n${lastError}\n\`\`\``,
+                            action: "ตรวจฐานข้อมูลและการเชื่อมต่อ Discord API",
+                            context: {
+                                "รหัส": String(err?.code || err?.name || "maintenance_error")
+                            },
                             dedupeKey: "verification-maintenance-failed",
                             dedupeMs: 30 * 60 * 1000
                         });

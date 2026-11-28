@@ -1144,15 +1144,13 @@ async function startRunner({
             category: 'QUEST',
             code: 'quest.runner_system_error',
             state: 'OPEN',
-            title: 'QUEST RUNNER CRASH',
-            description: `เกิดข้อผิดพลาดร้ายแรงใน Quest Runner: ${err.message}`,
-            impact: `Quest Runner ของผู้ใช้ ${username} หยุดการทำงานกะทันหัน`,
-            action: 'ตรวจสอบข้อผิดพลาดและ stack trace ในระบบ Quest',
+            title: 'Quest Runner หยุดทำงานกะทันหัน',
+            description: `\`\`\`\n${err.message}\n\`\`\``,
             context: {
                 'บัญชี': `${username} (${accountId})`,
-                'ผู้สั่งการ': ownerId,
+                'ผู้สั่ง': ownerId,
                 'โหมด': mode,
-                'รหัสข้อผิดพลาด': String(err?.code || err?.name || 'runner_error')
+                'รหัส': String(err?.code || err?.name || 'runner_error')
             },
             dedupeKey: `quest-runner-error:${accountId}:${err.message}`,
             dedupeMs: 5 * 60 * 1000
@@ -1301,12 +1299,12 @@ async function startUserQuestSession({
             severity: 'INFO',
             category: 'QUEST',
             code: 'quest.session.started',
-            title: `${config.emojis?.boost || '🚀'} มีการเริ่มระบบทำ Quest อัตโนมัติ`,
-            description: `ผู้ใช้ <@${invokerId}> ได้ส่งคำขอทำ Discord Quest (โหมด: ${mode})`,
+            title: 'เริ่มทำ Quest อัตโนมัติ',
+            description: `<@${invokerId}> เริ่มทำ Discord Quest (${tokens.length} บัญชี · โหมด ${mode})`,
             context: {
-                'ผู้สั่งการ': `${invokerTag} (${invokerId})`,
+                'ผู้ดำเนินการ': `${invokerTag} (${invokerId})`,
                 'เซิร์ฟเวอร์': guildId ? `Guild ID: ${guildId}` : 'Direct',
-                'จำนวนบัญชี': `${tokens.length} บัญชี`,
+                'จำนวน': `${tokens.length} บัญชี`,
                 'โหมด': mode
             },
             dedupeKey: `quest-started:${invokerId}:${startIndex}`

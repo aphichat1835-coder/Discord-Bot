@@ -4,6 +4,7 @@ const {
     ButtonBuilder,
     ButtonStyle,
     EmbedBuilder,
+    MessageFlags,
     PermissionFlagsBits
 } = require("discord.js");
 const config = require("../config.json");
@@ -868,7 +869,7 @@ async function handleSlashCommand(interaction) {
     if (!isGuildOwner(interaction.user?.id, interaction.guild)) {
         return interaction.reply({
             content: `> ${config.emojis?.no_entry || "⛔"} คำสั่งนี้สงวนไว้สำหรับเจ้าของเซิร์ฟเวอร์หรือ Owner ของบอท`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
     if (!await requireBotPermission(
@@ -879,7 +880,7 @@ async function handleSlashCommand(interaction) {
     )) return null;
 
     markCommandAccepted(interaction);
-    if (!await safeDefer(interaction, { ephemeral: true })) return null;
+    if (!await safeDefer(interaction, { flags: MessageFlags.Ephemeral })) return null;
     const exceptRoleIds = readSlashExceptions(interaction);
     if (exceptRoleIds.some(roleId => !interaction.guild?.roles?.cache?.get?.(roleId))) {
         return interaction.editReply({ content: `> ${config.emojis?.error || "❌"} พบยศยกเว้นที่ไม่มีอยู่ในเซิร์ฟเวอร์` });
@@ -915,14 +916,14 @@ async function handleRoleSweepButton(interaction) {
     if (!pending) {
         return interaction.reply({
             embeds: [buildExpiredEmbed(interaction.guild)],
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         }).catch(() => null);
     }
 
     if (String(interaction.user?.id || "") !== pending.actorId) {
         return interaction.reply({
             content: `> ${config.emojis?.no_entry || "⛔"} เฉพาะผู้ที่เรียกคำสั่งเท่านั้นที่สามารถกดยืนยันหรือยกเลิกได้`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         }).catch(() => null);
     }
 

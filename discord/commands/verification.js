@@ -17,7 +17,7 @@
 ================================================================================
 */
 
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -476,10 +476,9 @@ async function persistVerificationRecovery({ guildId, messageId, settingKey, rol
             category: "VERIFICATION",
             code: "verification.panel.recovery_persistence_failed",
             state: "OPEN",
-            title: "PANEL RECOVERY RECORD FAILED",
-            description: "ระบบกู้คืนแผงไม่สมบูรณ์และไม่สามารถบันทึก Recovery Record ได้",
-            impact: "สถานะแผงใน Discord กับฐานข้อมูลอาจไม่ตรงกัน",
-            action: "ตรวจแผงยืนยันล่าสุดใน Discord แล้วตั้งค่าแผงใหม่หากจำเป็น",
+            title: "กู้คืนแผง Verify และบันทึกข้อมูลไม่สำเร็จ",
+            description: "ระบบกู้คืนแผงไม่สมบูรณ์และบันทึก Recovery Record ไม่ได้",
+            action: "ตรวจแผงยืนยันล่าสุดใน Discord แล้วตั้งค่าใหม่หากจำเป็น",
             context: {
                 "Guild ID": guildId,
                 "Message ID": messageId,
@@ -907,11 +906,11 @@ async function handleSetupVerify(interaction) {
     if (!isConfiguredOwner(config, interaction.user?.id)) {
         return interaction.reply({
             content: `> ${config.emojis?.no_entry || "⛔"} คำสั่งนี้สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await interaction.editReply({ content: `${config.emojis?.loading_circle || config.emojis?.loading || "⏳"} กำลังติดตั้งแผงยืนยันตัวตน...` }).catch(() => {});
 
     const channel = interaction.options.getChannel("channel");
@@ -977,15 +976,12 @@ async function handleSetupVerify(interaction) {
             severity: "SUCCESS",
             category: "VERIFICATION",
             code: "verification.panel.created",
-            title: "PANEL CREATED",
-            description: `ติดตั้งแผงยืนยันตัวตนสำเร็จในห้อง <#${channel.id}>`,
+            title: "ติดตั้งแผง Verify แล้ว",
+            description: `สร้างแผงยืนยันตัวตนในห้อง <#${channel.id}> (${verifyType ? "OAuth2" : "Direct Role"} · ยศ @${role.name})`,
             fields: [
-                { name: "ผู้ดำเนินการ", value: `${interaction.user.tag} (\`${interaction.user.id}\`)` },
-                { name: "เซิร์ฟเวอร์", value: `${interaction.guild.name} (\`${interaction.guild.id}\`)` },
-                { name: "เป้าหมาย", value: `<#${channel.id}>` },
-                { name: "การกระทำ", value: `setup-verify (${verifyType ? "OAuth2" : "Direct Role"})` },
-                { name: "ผลลัพธ์", value: `สำเร็จ (Role: @${role.name})` },
-                { name: "รายละเอียด", value: `Panel Revision: ${panelRevision}` }
+                { name: "ผู้ดำเนินการ", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
+                { name: "เซิร์ฟเวอร์", value: `${interaction.guild.name} (\`${interaction.guild.id}\`)`, inline: true },
+                { name: "Revision", value: String(panelRevision), inline: true }
             ],
             sourceIconUrl: getDiscordGuildIconUrl(interaction.guild)
         }).catch(() => {});
@@ -1013,7 +1009,7 @@ async function executeDirectRoleAssignment(interaction, member, role, roleId) {
         if (member.roles.cache.has(roleId)) {
             return interaction.reply({
                 content: `> ${config.emojis?.check_alt || config.emojis?.success || "✅"} คุณมียศ ${role.toString()} อยู่แล้ว`,
-                ephemeral: true
+                flags: MessageFlags.Ephemeral
             });
         }
 
@@ -1026,7 +1022,7 @@ async function executeDirectRoleAssignment(interaction, member, role, roleId) {
                     .setTitle(`${config.emojis?.check_alt || config.emojis?.success || "✅"} รับยศเรียบร้อย`)
                     .setDescription(`ยศ: ${role.toString()}`)
             ],
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     } catch (err) {
         const errorCode = String(err?.code || err?.name || "unknown")
@@ -1035,7 +1031,7 @@ async function executeDirectRoleAssignment(interaction, member, role, roleId) {
         console.warn(`[VERIFY] role interaction failed: ${errorCode}`);
         return interaction.reply({
             content: `> ${config.emojis?.error || "❌"} ไม่สามารถจัดการยศได้ กรุณาลองใหม่อีกครั้งหรือติดต่อผู้ดูแลระบบ`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 }
@@ -1047,7 +1043,7 @@ async function handleVerifyRoleButton(interaction, roleId) {
     if (!role) {
         return interaction.reply({
             content: `> ${config.emojis?.error || "❌"} ไม่พบยศนี้แล้ว กรุณาแจ้งผู้ดูแลระบบตั้งค่าใหม่`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -1056,7 +1052,7 @@ async function handleVerifyRoleButton(interaction, roleId) {
     if (!roleCheck.ok) {
         return interaction.reply({
             content: `> ${config.emojis?.error || "❌"} ${roleCheck.reason}`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -1067,13 +1063,13 @@ async function handleVerifyRoleButton(interaction, roleId) {
         console.error(`[VERIFY] Direct panel config read failed: ${String(err?.code || err?.name || "database_error").slice(0, 80)}`);
         return interaction.reply({
             content: `> ${config.emojis?.warning || "⚠️"} ไม่สามารถตรวจสอบสถานะแผงล่าสุดได้ กรุณาลองใหม่อีกครั้งในภายหลัง`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
     if (!currentConfig) {
         return interaction.reply({
             content: `> ${config.emojis?.warning || "⚠️"} แผงนี้ไม่ใช่แผงล่าสุดแล้ว กรุณาใช้แผงยืนยันตัวตนล่าสุด`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -1093,7 +1089,7 @@ async function handleVerifyButton(interaction) {
             content:
                 `> ${config.emojis?.warning || "⚠️"} แผงยืนยันนี้เป็นแผงเก่าแล้ว\n` +
                 `> กรุณาให้แอดมินกดส่งแผงใหม่ หรือแก้แผงล่าสุดจากหน้า Dashboard`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 }

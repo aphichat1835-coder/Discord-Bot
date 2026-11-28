@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const { MessageFlags } = require("discord.js");
 
 const { registerCommandsWithRetry } = require("../commands/registration");
 const { markCommandAccepted } = require("../guards/commandGuards");
@@ -101,7 +102,7 @@ test("voice panel rejects a second create while the guild operation is active", 
     };
     try {
         await commands._test.handleVoiceOnlineCommand(interaction);
-        assert.equal(reply.ephemeral, true);
+        assert.equal(reply.flags, MessageFlags.Ephemeral);
         assert.match(reply.content, /กำลังสร้างแผงควบคุม/);
     } finally {
         commands._test.activePanelCreates.delete("guild");

@@ -1,3 +1,4 @@
+const { MessageFlags } = require("discord.js");
 const { MessageEmbed } = require("../core/discordCompat");
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
@@ -75,7 +76,7 @@ function getPanelDeps(deps = {}) {
 }
 
 async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const allSessions = getVisibleVoiceSessions(
         interaction,
@@ -132,7 +133,7 @@ async function handleStatusButton(interaction, customId, shadowMasterId, panelDe
         if (isStatusPage(customId)) {
             return interaction.update({ content, embeds: [], components: [] });
         }
-        return interaction.reply({ content, ephemeral: true });
+        return interaction.reply({ content, flags: MessageFlags.Ephemeral });
     }
 
     const page = getStatusPageIndex(customId, allSessions.length);
@@ -147,7 +148,7 @@ async function handleStatusButton(interaction, customId, shadowMasterId, panelDe
     return interaction.reply({
         embeds: [embed],
         components: [row],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     });
 }
 
@@ -217,7 +218,7 @@ async function handleStatusReconnectButton(interaction, customId, shadowMasterId
     if (!res?.ok) {
         return interaction.followUp({
             content: `> ${config.emojis?.warning || "⚠️"} ไม่สามารถเชื่อมต่อใหม่ได้: ${res?.error || "ข้อผิดพลาดไม่ทราบสาเหตุ"}`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -388,7 +389,7 @@ async function handleModal(interaction, client, deps = {}) {
     if (interaction.customId !== IDS.MODAL_START) return;
 
     const modalDeps = getModalDeps(deps);
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const fields = readStartModalFields(interaction);
     const validationError = validateStartFields(fields) ||

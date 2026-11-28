@@ -119,10 +119,10 @@ test("webhook events route by severity and render one consistent embed", () => {
         timestamp: 1000
     });
     assert.equal(payload.embeds.length, 1);
-    assert.match(payload.embeds[0].author.name, /ACTION REQUIRED/);
+    assert.match(payload.embeds[0].author.name, /แจ้งเตือนระบบ/);
     assert.match(payload.embeds[0].title, /Session เชื่อมต่อกลับไม่ได้/);
     assert.equal(payload.embeds[0].footer, undefined);
-    assert.equal(payload.embeds[0].fields.some(field => field.name === "สิ่งที่ควรทำ"), true);
+    assert.equal(payload.embeds[0].fields.some(field => field.name === "แนะนำ"), true);
     assert.equal(payload.embeds[0].fields.some(field => field.value.includes("\n") || field.value.includes("`")), false);
     const sessionField = payload.embeds[0].fields.find(field => field.name === "Session");
     assert.equal(sessionField.value.includes("\\*admin\\*"), true);
@@ -156,9 +156,9 @@ test("event profile images accept Discord CDN URLs and reject arbitrary hosts", 
 test("legacy text payloads receive the common event presentation", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const logPayload = normalizeLegacyWebhookPayload("LOG", "legacy log");
     const alertPayload = normalizeLegacyWebhookPayload("ALERT", { content: "legacy alert" });
-    assert.match(logPayload.embeds[0].author.name, /ACTIVITY & AUDIT/);
+    assert.match(logPayload.embeds[0].author.name, /บันทึกระบบ/);
     assert.match(logPayload.embeds[0].description, /legacy log/);
-    assert.match(alertPayload.embeds[0].author.name, /ACTION REQUIRED/);
+    assert.match(alertPayload.embeds[0].author.name, /แจ้งเตือนระบบ/);
     assert.match(alertPayload.embeds[0].description, /legacy alert/);
 });
 
@@ -288,7 +288,12 @@ test("routine dedupe remains isolated per dispatcher and summaries use the origi
     const secondCalls = [];
     const firstDispatcher = { enqueue: async (target, payload) => { firstCalls.push({ target, payload }); return true; } };
     const secondDispatcher = { enqueue: async (target, payload) => { secondCalls.push({ target, payload }); return true; } };
-    const options = { dedupeKey: "same-event", dedupeMs: 60_000, summaryLabel: "same event" };
+    const options = {
+        dedupeKey: "same-event",
+        dedupeMs: 60_000,
+        summaryLabel: "same event",
+        severity: "WARNING"
+    };
 
     await sendLogWebhook("first", { ...options, dispatcher: firstDispatcher });
     await sendLogWebhook("duplicate", { ...options, dispatcher: firstDispatcher });
@@ -297,7 +302,7 @@ test("routine dedupe remains isolated per dispatcher and summaries use the origi
     await new Promise(resolve => setImmediate(resolve));
 
     assert.equal(firstCalls.length, 2);
-    assert.match(firstCalls[1].payload.embeds[0].title, /สรุปเหตุการณ์ที่เกิดซ้ำ/);
+    assert.match(firstCalls[1].payload.embeds[0].title, /เหตุการณ์เกิดซ้ำ/);
     assert.equal(firstCalls[1].payload.embeds[0].fields.some(field => /1 ครั้ง/.test(field.value)), true);
     assert.equal(secondCalls.length, 1);
     assert.match(secondCalls[0].payload.embeds[0].description, /second destination/);
@@ -312,6 +317,7 @@ test("deduplication applies independently to alert events", async () => { // NOS
         dedupeMs: 60_000,
         summaryLabel: "critical event",
         summaryCategory: "SYSTEM",
+        severity: "CRITICAL",
         eventCode: "runtime.critical"
     };
     await sendAlertWebhook("first", options);
@@ -358,9 +364,31 @@ test("sendWebhookEvent preserves event-level summary metadata for duplicate repo
 
     assert.equal(calls.length, 2);
     const duplicateEmbed = calls[1].payload.embeds[0];
-    assert.match(duplicateEmbed.title, /สรุปเหตุการณ์ที่เกิดซ้ำ/);
-    assert.equal(duplicateEmbed.description, "เหตุการณ์ทดสอบ");
+    assert.match(duplicateEmbed.title, /เหตุการณ์เกิดซ้ำ/);
+    assert.match(duplicateEmbed.description, /เหตุการณ์ทดสอบ/);
     assert.equal(duplicateEmbed.footer, undefined);
+});
+
+test("deduplication skips noisy summary cards for SUCCESS and RESOLVED events", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const calls = [];
+    const dispatcher = { enqueue: async (target, payload) => { calls.push({ target, payload }); return true; } };
+    const event = {
+        target: "ALERT",
+        severity: "SUCCESS",
+        state: "RESOLVED",
+        category: "DATABASE",
+        code: "database.connection_restored",
+        title: "MongoDB กลับมาเชื่อมต่อแล้ว",
+        dedupeKey: "resolved-no-summary",
+        dedupeMs: 60_000
+    };
+
+    await sendWebhookEvent(event, { dispatcher });
+    await sendWebhookEvent(event, { dispatcher });
+    await flushWebhookQueue(20);
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(calls.length, 1, "RESOLVED/SUCCESS duplicates must not spawn red summary spam cards");
 });
 
 test("normalization enforces Discord payload limits without overriding mentions", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
@@ -588,7 +616,7 @@ test("Phase 1 Webhook Renovation: unified visual system and title formatting", (
         code: "system.ready",
         title: "BOT READY"
     });
-    assert.equal(logPayload.embeds[0].author.name, "PHOMUEANGTAI • ACTIVITY & AUDIT");
+    assert.equal(logPayload.embeds[0].author.name, "PHOMUEANGTAI • บันทึกระบบ");
     assert.equal(logPayload.embeds[0].title, "🟢 SYSTEM · BOT READY");
     assert.equal(logPayload.embeds[0].footer, undefined);
 
@@ -598,7 +626,7 @@ test("Phase 1 Webhook Renovation: unified visual system and title formatting", (
         code: "runtime.uncaught_exception",
         title: "UNCAUGHT EXCEPTION"
     });
-    assert.equal(alertPayload.embeds[0].author.name, "PHOMUEANGTAI • ACTION REQUIRED");
+    assert.equal(alertPayload.embeds[0].author.name, "PHOMUEANGTAI • แจ้งเตือนด่วน");
     assert.equal(alertPayload.embeds[0].title, "🚨 RUNTIME · UNCAUGHT EXCEPTION");
     assert.equal(alertPayload.embeds[0].footer, undefined);
 
@@ -651,9 +679,8 @@ test("Phase 1 Webhook Renovation: canonical field layouts for LOG and ALERT", ()
     });
     const alertFields = alertPayload.embeds[0].fields.map(f => f.name);
     assert.deepEqual(alertFields, [
-        "สถานะ",
         "ผลกระทบ",
-        "สิ่งที่ควรทำ",
+        "แนะนำ",
         "เซิร์ฟเวอร์",
         "รหัสข้อผิดพลาด",
         "รายละเอียด"
@@ -690,7 +717,7 @@ test("Phase 1 Webhook Renovation: renders explicit event.fields with dedupe and 
     assert.deepEqual(alertFieldNames, [
         "สถานะ",
         "ผลกระทบ",
-        "สิ่งที่ควรทำ",
+        "แนะนำ",
         "เซิร์ฟเวอร์",
         "เป้าหมาย",
         "รหัสข้อผิดพลาด",
@@ -699,7 +726,7 @@ test("Phase 1 Webhook Renovation: renders explicit event.fields with dedupe and 
     ]);
 
     // Check that field values are preserved accurately
-    assert.equal(alertEmbed.fields[0].value, "OPEN");
+    assert.equal(alertEmbed.fields[0].value, "กำลังเกิดปัญหา");
     assert.equal(alertEmbed.fields[6].name, "User ID");
     assert.equal(alertEmbed.fields[6].value, "123456789");
 
@@ -784,21 +811,23 @@ test("Phase 2 Webhook Renovation: Field deduplication edge cases (Case A, B, C, 
     assert.equal(stateFieldsC.length, 1, "Field in context matching explicit field must not be duplicated");
     assert.equal(stateFieldsC[0].value, "A", "Explicit field value must win over context");
 
-    // Case D: top-level value vs context -> top-level canonical consumes and eliminates context duplicate
+    // Case D: explicit context state renders cleanly once and omits AI noop action filler
     const payloadCaseD = buildWebhookEventPayload({
         target: "ALERT",
         severity: "ERROR",
         category: "SYSTEM",
         code: "test.case_d",
         state: "OPEN",
+        action: "ไม่ต้องดำเนินการใดๆ ระบบจัดการต่อเนื่องอัตโนมัติ",
         context: {
             "สถานะ": "custom"
         }
     });
     const embedD = payloadCaseD.embeds[0];
     const stateFieldsD = embedD.fields.filter(f => f.name === "สถานะ");
-    assert.equal(stateFieldsD.length, 1, "Top-level canonical must eliminate duplicate in context");
-    assert.equal(stateFieldsD[0].value, "เกิดปัญหา", "Canonical state label should be rendered");
+    assert.equal(stateFieldsD.length, 1, "Explicit context state should be rendered once");
+    assert.equal(stateFieldsD[0].value, "custom");
+    assert.equal(embedD.fields.some(f => f.name === "แนะนำ"), false, "No-op action boilerplate must be omitted");
 
     // Case E: Case and whitespace duplicate between fields and context
     const payloadCaseE = buildWebhookEventPayload({

@@ -7,7 +7,7 @@
 
 const os = require("node:os");
 const mongoose = require("mongoose");
-const { PermissionFlagsBits, UserFlagsBitField } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits, UserFlagsBitField } = require("discord.js");
 const { MessageEmbed, MessageActionRow, MessageButton, getLegacyChannelType } = require("../core/discordCompat");
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
@@ -510,7 +510,7 @@ async function handleServerInfo(interaction) {
     if (!interaction.member?.permissions?.has(PermissionFlagsBits.Administrator)) {
         return interaction.reply({
             content: `> ${config.emojis?.no_entry || "⛔"} คำสั่งนี้จำเป็นต้องใช้สิทธิ์ผู้ดูแลระบบ (Administrator) เท่านั้น`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
     markCommandAccepted(interaction);
@@ -921,7 +921,7 @@ async function handleUserAvatar(interaction) {
         if (!user || typeof user.displayAvatarURL !== "function") {
             return interaction.reply({
                 content: `> ${config.emojis?.error || "❌"} ไม่พบข้อมูลผู้ใช้ที่ระบุ`,
-                ephemeral: true
+                flags: MessageFlags.Ephemeral
             });
         }
 
@@ -938,12 +938,12 @@ async function handleUserAvatar(interaction) {
         if (interaction.deferred || interaction.replied) {
             return interaction.followUp({
                 content: `> ${config.emojis?.error || "❌"} เกิดข้อผิดพลาดในการดึงรูปโปรไฟล์`,
-                ephemeral: true
+                flags: MessageFlags.Ephemeral
             }).catch(() => null);
         }
         return interaction.reply({
             content: `> ${config.emojis?.error || "❌"} เกิดข้อผิดพลาดในการดึงรูปโปรไฟล์`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         }).catch(() => null);
     }
 }
@@ -1147,7 +1147,7 @@ async function handlePing(interaction, client, sessionManager) {
     if (!isConfiguredOwner(config, interaction.user?.id)) {
         return interaction.reply({
             content: `> ${config.emojis?.no_entry || "⛔"} คำสั่งนี้สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 

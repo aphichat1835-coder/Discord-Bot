@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { MessageFlags } = require("discord.js");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -2029,7 +2030,7 @@ test("P2 audit #22: handleJoinPanelCommand rejects creating new panel if campaig
     await handleJoinPanelCommand(mockInteraction, {});
 
     assert.ok(replyData, "Reply must be sent");
-    assert.equal(replyData.ephemeral, true);
+    assert.equal(replyData.flags, MessageFlags.Ephemeral);
     assert.match(replyData.content, /กำลังมีงานดึงสมาชิกทำงานอยู่ในระบบ/);
 });
 
@@ -2454,7 +2455,7 @@ test("P2 audit: handleJoinPanelCommand rejects when active job has INTERRUPTED s
     await handleJoinPanelCommand(mockInteraction, {});
 
     assert.ok(replyData, "Reply must be sent");
-    assert.equal(replyData.ephemeral, true);
+    assert.equal(replyData.flags, MessageFlags.Ephemeral);
     assert.match(replyData.content, /กำลังมีงานดึงสมาชิก.*INTERRUPTED/);
 });
 

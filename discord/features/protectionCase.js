@@ -138,17 +138,16 @@ async function recordProtectionResult({ sessionManager, event, createCase = fals
             category: "DATA",
             code: "protection.case.reconciliation_required",
             state: "OPEN",
-            title: "ผลการป้องกันต้องตรวจสอบกับ ModCase",
-            description: "Discord ดำเนินการลงโทษแล้ว แต่การบันทึก ModCase ไม่สมบูรณ์",
-            impact: "ประวัติการดูแลสมาชิกอาจไม่ตรงกับการดำเนินการจริง",
+            title: "ผลลงโทษยังไม่ตรงกับ ModCase",
+            description: "ลงโทษบน Discord แล้ว แต่บันทึก ModCase ไม่สมบูรณ์",
             action: reconciliationPersisted
-                ? "ตรวจ Reconciliation Record และสร้าง ModCase ให้ครบ"
-                : "ตรวจ Runtime Log และสร้าง ModCase ด้วยตนเองทันที",
+                ? "ตรวจ Reconciliation Record แล้วสร้าง ModCase ให้ครบ"
+                : "ตรวจ Runtime Log แล้วสร้าง ModCase ด้วยตนเองทันที",
             context: {
                 "Guild ID": safeText(event.guildId, 64),
                 "User ID": safeText(event.userId, 64),
-                "บันทึกรายการรอตรวจแล้ว": reconciliationPersisted,
-                "รหัสข้อผิดพลาด": code
+                "รอตรวจแล้ว": reconciliationPersisted,
+                "รหัส": code
             },
             sourceIconUrl: event.sourceIconUrl,
             thumbnailUrl: event.thumbnailUrl,

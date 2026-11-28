@@ -32,15 +32,12 @@ async function handleGuildCreateEvent(guild) {
         severity: "INFO",
         category: "GUILD",
         code: "guild.joined",
-        title: "BOT JOINED GUILD",
-        description: `บอทเข้าร่วมเซิร์ฟเวอร์ใหม่: **${guild.name}**`,
+        title: "เข้าเซิร์ฟเวอร์ใหม่แล้ว",
+        description: `บอทเข้าร่วม **${guild.name}** (${guild.memberCount} สมาชิก)`,
         fields: [
-            { name: "ผู้ดำเนินการ", value: "Discord System" },
-            { name: "เซิร์ฟเวอร์", value: `${guild.name} (\`${guild.id}\`)` },
-            { name: "เป้าหมาย", value: `สมาชิก ${guild.memberCount} คน` },
-            { name: "การกระทำ", value: "bot joined guild" },
-            { name: "ผลลัพธ์", value: "พร้อมให้บริการ" },
-            inviteStr ? { name: "รายละเอียด", value: `ลิงก์เชิญ: ${inviteStr}` } : null
+            { name: "เซิร์ฟเวอร์", value: `${guild.name} (\`${guild.id}\`)`, inline: true },
+            { name: "สมาชิก", value: `${guild.memberCount.toLocaleString()} คน`, inline: true },
+            inviteStr ? { name: "ลิงก์เชิญ", value: inviteStr, inline: false } : null
         ].filter(Boolean),
         sourceIconUrl: getDiscordGuildIconUrl(guild)
     }).catch(() => {});

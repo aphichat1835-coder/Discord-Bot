@@ -1,3 +1,4 @@
+const { MessageFlags } = require("discord.js");
 const { hasResolvedPermission } = require("../core/discordPermissions");
 const config = require("../config.json");
 const BLOCKED_MESSAGE_PATTERNS = [
@@ -66,13 +67,13 @@ async function requireElevatedMentionPermission(interaction, permissionTarget, a
     const content = actor === "bot"
         ? `> ${config.emojis?.error || "❌"} บอทไม่มีสิทธิ์ Mention @everyone, @here หรือยศที่ไม่ได้เปิดให้ Mention`
         : `> ${config.emojis?.no_entry || "⛔"} คุณไม่มีสิทธิ์ Mention @everyone, @here หรือยศที่ไม่ได้เปิดให้ Mention`;
-    await safeReply(interaction, { content, ephemeral: true });
+    await safeReply(interaction, { content, flags: MessageFlags.Ephemeral });
     return false;
 }
 
 async function requireMemberPermission(interaction, permissions, content, options = {}) {
     if (!hasPermission(interaction.member, permissions, options.mode)) {
-        await safeReply(interaction, { content, ephemeral: true });
+        await safeReply(interaction, { content, flags: MessageFlags.Ephemeral });
         return false;
     }
     return requireElevatedMentionPermission(interaction, interaction.member, "member");
@@ -85,7 +86,7 @@ async function requireBotPermission(interaction, permissions, content, channel =
         : botMember;
 
     if (!hasPermission(permissionTarget, permissions, options.mode)) {
-        await safeReply(interaction, { content, ephemeral: true });
+        await safeReply(interaction, { content, flags: MessageFlags.Ephemeral });
         return false;
     }
     return requireElevatedMentionPermission(interaction, permissionTarget, "bot");

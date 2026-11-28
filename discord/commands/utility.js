@@ -5,7 +5,7 @@ const {
     MessageActionRow,
     MessageButton
 } = require("../core/discordCompat");
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 const config = require("../config.json");
 const {
     requireMemberPermission,
@@ -44,12 +44,12 @@ async function handleSay(interaction) {
     const msg = sanitizeUserMessage(rawMsg, { maxLength: 2000 });
     if (!msg) return interaction.reply({
         content: `> ${config.emojis?.error || "❌"} ข้อความว่างหรือถูกบล็อกทั้งหมด`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     });
 
     markCommandAccepted(interaction);
 
-    if (!await safeDefer(interaction, { ephemeral: true })) return null;
+    if (!await safeDefer(interaction, { flags: MessageFlags.Ephemeral })) return null;
     await interaction.channel.send({
         content: msg,
         allowedMentions: { parse: ["users", "roles", "everyone"], repliedUser: false }
@@ -127,7 +127,7 @@ async function validateEmbedCreateTarget(interaction) {
     if (!targetChannel || typeof targetChannel.send !== "function") {
         await interaction.reply({
             content: `> ${config.emojis.error} ช่องเป้าหมายต้องเป็นห้องข้อความที่ส่งข้อความได้`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
         return null;
     }
@@ -186,30 +186,30 @@ async function handleEmbedCreate(interaction) {
     if (buttonLabel && !buttonUrl) {
         return interaction.reply({
             content: `> ${config.emojis.error} หากต้องการใส่ปุ่ม ต้องระบุทั้ง \`button_label\` และ \`button_url\``,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
     if (!buttonLabel && buttonUrl) {
         return interaction.reply({
             content: `> ${config.emojis.error} หากต้องการใส่ปุ่ม ต้องระบุทั้ง \`button_label\` และ \`button_url\``,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
     if (buttonUrl && !isValidHttpUrl(buttonUrl)) {
         return interaction.reply({
             content: `> ${config.emojis.error} \`button_url\` ต้องเป็น URL ที่ถูกต้อง (ขึ้นต้นด้วย http:// หรือ https://)`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
     const payload = buildEmbedCreatePayload(interaction);
     if (!payload) {
-        return interaction.reply({ content: `> ${config.emojis?.error || "❌"} เนื้อหาหลักของ Embed (description) ต้องไม่ว่างเปล่า`, ephemeral: true });
+        return interaction.reply({ content: `> ${config.emojis?.error || "❌"} เนื้อหาหลักของ Embed (description) ต้องไม่ว่างเปล่า`, flags: MessageFlags.Ephemeral });
     }
 
     markCommandAccepted(interaction);
 
-    if (!await safeDefer(interaction, { ephemeral: true })) return null;
+    if (!await safeDefer(interaction, { flags: MessageFlags.Ephemeral })) return null;
 
     try {
         const sentMsg = await targetChannel.send(payload);
@@ -633,7 +633,7 @@ async function handleSteal(interaction, { delayMs = 1200 } = {}) {
 
     const validation = validateStealInput(interaction, interaction.options.getString("emojis"));
     if (!validation.ok) {
-        return interaction.reply({ embeds: [validation.noticeEmbed], ephemeral: true });
+        return interaction.reply({ embeds: [validation.noticeEmbed], flags: MessageFlags.Ephemeral });
     }
 
     if (typeof interaction.guild?.emojis?.fetch === "function") {
@@ -651,7 +651,7 @@ async function handleSteal(interaction, { delayMs = 1200 } = {}) {
             guild: interaction.guild,
             user: interaction.user
         });
-        return interaction.reply({ embeds: [noticeEmbed], ephemeral: true });
+        return interaction.reply({ embeds: [noticeEmbed], flags: MessageFlags.Ephemeral });
     }
 
     markCommandAccepted(interaction);

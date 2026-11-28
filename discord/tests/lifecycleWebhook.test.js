@@ -124,7 +124,7 @@ test("tokenCoordinator dispatches alerts on quarantine, release, and heavy backo
         assert.equal(dispatched[0].severity, "ERROR");
         assert.equal(dispatched[0].category, "TOKEN");
         assert.equal(dispatched[0].code, "token.quarantined");
-        assert.equal(dispatched[0].title, "QUARANTINED");
+        assert.match(dispatched[0].title, /กักกัน Token/);
 
         // 2. Release quarantine -> should dispatch LOG
         coordinator.releaseQuarantine(testToken);
@@ -133,7 +133,7 @@ test("tokenCoordinator dispatches alerts on quarantine, release, and heavy backo
         assert.equal(dispatched[1].severity, "SUCCESS");
         assert.equal(dispatched[1].category, "TOKEN");
         assert.equal(dispatched[1].code, "token.quarantine_released");
-        assert.equal(dispatched[1].title, "QUARANTINE RELEASED");
+        assert.match(dispatched[1].title, /ปลดกักกัน Token/);
 
         // 3. Heavy backoff (>= 15s) -> should dispatch ALERT (warning)
         coordinator.applyTokenBackoff(testToken, 20000, { subsystem: "voiceWorker", reason: "429_burst" });
@@ -142,8 +142,44 @@ test("tokenCoordinator dispatches alerts on quarantine, release, and heavy backo
         assert.equal(dispatched[2].severity, "WARNING");
         assert.equal(dispatched[2].category, "TOKEN");
         assert.equal(dispatched[2].code, "token.rate_limit_backoff");
-        assert.equal(dispatched[2].title, "RATE LIMITED (429)");
+        assert.match(dispatched[2].title, /429/);
     } finally {
         webhooks.sendWebhookEvent = originalSendWebhookEvent;
+    }
+});
+
+test("sessionManager suppresses short MongoDB disconnects within grace window and alerts on prolonged outage", async () => {
+    const originalSendWebhookEvent = webhooks.sendWebhookEvent;
+    const originalGrace = process.env.MONGO_ALERT_GRACE_MS;
+    const dispatched = [];
+    webhooks.sendWebhookEvent = async event => {
+        dispatched.push(event);
+        return true;
+    };
+    process.env.MONGO_ALERT_GRACE_MS = "40";
+
+    try {
+        // Short blip (< 40ms): neither lost nor restored alert should fire
+        mongoose.connection.emit("disconnected");
+        assert.equal(dispatched.length, 0);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        mongoose.connection.emit("connected");
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.equal(dispatched.length, 0, "Brief reconnect within grace window must suppress alert spam");
+
+        // Prolonged outage (> 40ms): lost alert fires, then restored alert includes downtime
+        mongoose.connection.emit("disconnected");
+        await new Promise(resolve => setTimeout(resolve, 70));
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0].code, "database.connection_lost");
+
+        mongoose.connection.emit("connected");
+        assert.equal(dispatched.length, 2);
+        assert.equal(dispatched[1].code, "database.connection_restored");
+        assert.equal(dispatched[1].state, "RESOLVED");
+    } finally {
+        webhooks.sendWebhookEvent = originalSendWebhookEvent;
+        if (originalGrace === undefined) delete process.env.MONGO_ALERT_GRACE_MS;
+        else process.env.MONGO_ALERT_GRACE_MS = originalGrace;
     }
 });

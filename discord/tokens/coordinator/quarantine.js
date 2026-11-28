@@ -81,15 +81,13 @@ function quarantineToken(coordinator, token, reason = 'Token Invalid or Revoked'
                     category: 'TOKEN',
                     code: 'token.quarantined',
                     state: 'OPEN',
-                    title: 'QUARANTINED',
-                    description: `ตรวจพบโทเคนหมดอายุหรือไม่ถูกต้อง ระบบได้กักกันและหยุดการทำงานที่เกี่ยวข้องอย่างปลอดภัย`,
+                    title: 'กักกัน Token ชั่วคราว',
+                    description: `โทเคนใช้ไม่ได้หรือหมดอายุ จึงระงับงานที่ใช้โทเคนนี้ไว้ก่อน`,
                     fields: [
-                        { name: 'สถานะ', value: 'OPEN' },
-                        { name: 'ผลกระทบ', value: 'เซสชันหรือกิจกรรมที่ใช้โทเคนนี้จะถูกระงับชั่วคราว' },
-                        { name: 'สิ่งที่ควรทำ', value: 'ตรวจสอบความถูกต้องของโทเคนหรือเปลี่ยนโทเคนใหม่ใน Dashboard' },
-                        { name: 'Token Hash', value: `\`${hash.slice(0, 16)}...\`` },
-                        { name: 'เหตุผล', value: safeReason }
+                        { name: 'Token Hash', value: `\`${hash.slice(0, 16)}...\``, inline: true },
+                        { name: 'สาเหตุ', value: safeReason, inline: true }
                     ],
+                    action: 'เช็กโทเคนหรือเปลี่ยนใหม่ใน Dashboard',
                     dedupeKey: `token-quarantine:${hash}`,
                     dedupeMs: coordinator.alertCooldownMs
                 }).catch(() => {});
@@ -127,13 +125,11 @@ function releaseQuarantine(coordinator, token) {
                     severity: 'SUCCESS',
                     category: 'TOKEN',
                     code: 'token.quarantine_released',
-                    title: 'QUARANTINE RELEASED',
-                    description: `ปลดการกักกันโทเคนสำเร็จ โทเคนสามารถกลับมาใช้งานได้ตามปกติ`,
+                    title: 'ปลดกักกัน Token แล้ว',
+                    description: `โทเคนกลับมาใช้งานได้ตามปกติ`,
                     fields: [
-                        { name: 'ผู้ดำเนินการ', value: 'Token Coordinator' },
-                        { name: 'เป้าหมาย', value: `\`${hash.slice(0, 16)}...\`` },
-                        { name: 'การกระทำ', value: 'release quarantine' },
-                        { name: 'ผลลัพธ์', value: 'ปลดกักกันสำเร็จ' }
+                        { name: 'Token Hash', value: `\`${hash.slice(0, 16)}...\``, inline: true },
+                        { name: 'ผู้ดำเนินการ', value: 'Token Coordinator', inline: true }
                     ]
                 }).catch(() => {});
             }

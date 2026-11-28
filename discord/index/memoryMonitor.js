@@ -260,15 +260,16 @@ async function runEmergencyCleanup({ monitorConfig, voiceWorker, sessionManager 
     const currentHeap = lastHeapUsed || monitorConfig.criticalMb;
 
     await sendWebhookEvent({
-        target: "ALERT",
+        target: "LOG",
         severity: "WARNING",
         category: "RUNTIME",
         code: "runtime.memory.emergency_cleanup",
-        state: "UPDATE",
-        title: "MEMORY EMERGENCY CLEANUP",
-        description: `หน่วยความจำ Heap สูง (${currentHeap}MB / Limit: ${monitorConfig.criticalMb}MB) ระบบได้ทำการล้างแคชและคืนหน่วยความจำเรียบร้อยแล้วโดยคงสถานะทำงานต่อเนื่อง`,
-        impact: "ระบบยังคงทำงานต่อเนื่อง แคชและหน่วยความจำส่วนเกินถูกล้างแล้ว",
-        action: "ไม่ต้องดำเนินการใดๆ ระบบจัดการทรัพยากรให้อัตโนมัติ",
+        title: "ล้างแคชลดหน่วยความจำฉุกเฉินแล้ว",
+        description: `Heap แตะระดับสูง (${currentHeap}MB / เพดาน ${monitorConfig.criticalMb}MB) ระบบเคลียร์แคชเรียบร้อยแล้ว`,
+        context: {
+            "Heap ปัจจุบัน": `${currentHeap} MB`,
+            "เพดาน": `${monitorConfig.criticalMb} MB`
+        },
         dedupeKey: "memory-emergency-cleanup",
         dedupeMs: 15 * 60 * 1000
     }).catch(() => {});

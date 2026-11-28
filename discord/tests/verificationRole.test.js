@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 
 process.env.ENCRYPTION_KEY ||= "test-key-for-unit-tests-only";
 process.env.API_SECRET ||= "test-api-secret";
@@ -291,7 +291,7 @@ test("handleVerifyButton rejects legacy verify_oauth_ buttons", async () => {
     };
     await handleVerifyButton(interaction);
     assert.ok(replyPayload);
-    assert.equal(replyPayload.ephemeral, true);
+    assert.equal(replyPayload.flags, MessageFlags.Ephemeral);
     assert.match(replyPayload.content, /แผงเก่าแล้ว/);
 });
 
@@ -368,7 +368,7 @@ test("verification handle rejects non-owners for setup-verify", async () => {
     };
     await handle(interaction);
     assert.ok(replyPayload);
-    assert.equal(replyPayload.ephemeral, true);
+    assert.equal(replyPayload.flags, MessageFlags.Ephemeral);
     assert.match(replyPayload.content, /เจ้าของบอท/);
 });
 
