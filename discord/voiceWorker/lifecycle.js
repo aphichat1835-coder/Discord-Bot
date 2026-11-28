@@ -1325,6 +1325,28 @@ async function autoResume() {
     console.log(`[WORKER] ✅ Auto-resume complete: active=${activeToResume} resumed=${resumed} failed=${failed} skipped=${skipped} total=${sessions.size}`);
 }
 
+function withDefaultRecoveryDeps(deps = {}) {
+    return {
+        connectToVoice,
+        resolveOrLoginSessionClient,
+        verifyTargetVoiceChannel,
+        handlePreflightFailure,
+        ...deps
+    };
+}
+
+function recoverSessionConnectionWithDefaults(sessionId, tokenHash, deps = {}) {
+    return recoverSessionConnection(sessionId, tokenHash, withDefaultRecoveryDeps(deps));
+}
+
+function scheduleHealthRecoveryWithDefaults(sessionId, session, tokenHash, now, deps = {}) {
+    return scheduleHealthRecovery(sessionId, session, tokenHash, now, withDefaultRecoveryDeps(deps));
+}
+
+function forceReconnectSessionWithDefaults(sessionId, deps = {}) {
+    return forceReconnectSession(sessionId, withDefaultRecoveryDeps(deps));
+}
+
 async function healthCheck() {
     if (st.isShuttingDown) return;
     if (st.healthCheckRunning) {
@@ -1337,10 +1359,11 @@ async function healthCheck() {
     try {
         const sessions = sessionManager.getAllSessions();
         const now = Date.now();
+        const recoveryDeps = withDefaultRecoveryDeps();
 
         for (const [sessionId, session] of sessions) {
             if (st.isShuttingDown) break;
-            processSessionHealthCheck(sessionId, session, now);
+            processSessionHealthCheck(sessionId, session, now, recoveryDeps);
         }
     } finally {
         st.healthCheckRunning = false;
@@ -1368,9 +1391,9 @@ module.exports = {
     stopAll,
     pauseAll,
     autoResume,
-    recoverSessionConnection,
-    forceReconnectSession,
-    scheduleHealthRecovery,
+    recoverSessionConnection: recoverSessionConnectionWithDefaults,
+    forceReconnectSession: forceReconnectSessionWithDefaults,
+    scheduleHealthRecovery: scheduleHealthRecoveryWithDefaults,
     healthCheck,
     cleanupIdleSessions,
     clearHibernateTimer,

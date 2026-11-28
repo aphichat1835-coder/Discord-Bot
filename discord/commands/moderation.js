@@ -21,6 +21,7 @@ const BULK_DELETE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const BULK_DELETE_SAFETY_MS = 60 * 1000;
 const PARALLEL_BATCH_SIZE = 5;
 const BATCH_DELAY_MS = 250;
+const CLEAR_MAX_DURATION_MS = 13 * 60 * 1000;
 
 // ════════════════════════════════════════════════════════════════════════════
 //  🛡️  MAIN HANDLER
@@ -40,15 +41,43 @@ function isBulkDeletableMessage(message, now = Date.now()) {
     return createdAt > 0 && now - createdAt < BULK_DELETE_MAX_AGE_MS - BULK_DELETE_SAFETY_MS;
 }
 
+function hasReachedClearDeadline(deadlineMs) {
+    return Number.isFinite(deadlineMs) && Date.now() >= deadlineMs;
+}
+
+function isExpiredInteractionTokenError(err) {
+    const code = Number(err?.code);
+    if (code === 50027 || code === 10062) return true;
+    return /Invalid Webhook Token|Unknown interaction/i.test(String(err?.message || ""));
+}
+
+async function safeClearEditReply(interaction, payload) {
+    try {
+        return await interaction.editReply(payload);
+    } catch (err) {
+        if (isExpiredInteractionTokenError(err)) {
+            console.warn(`[CLEAR] ⚠️ Interaction webhook token expired before editReply could finish (code=${err?.code || "unknown"}).`);
+            return null;
+        }
+        throw err;
+    }
+}
+
 async function deleteMessagesIndividually(messages, options = {}) {
     const batchSize = Math.max(1, Number(options.batchSize) || PARALLEL_BATCH_SIZE);
     const defaultDelay = process.env.NODE_ENV === "test" ? 0 : BATCH_DELAY_MS;
     const delayMs = typeof options.delayMs === "number" ? options.delayMs : defaultDelay;
+    const deadlineMs = options.deadlineMs;
 
     let deleted = 0;
     let failed = 0;
+    let timedOut = false;
 
     for (let i = 0; i < messages.length; i += batchSize) {
+        if (hasReachedClearDeadline(deadlineMs)) {
+            timedOut = true;
+            break;
+        }
         const chunk = messages.slice(i, i + batchSize);
         const results = await Promise.allSettled(chunk.map(msg => msg.delete()));
         for (const res of results) {
@@ -59,10 +88,14 @@ async function deleteMessagesIndividually(messages, options = {}) {
             }
         }
         if (i + batchSize < messages.length && delayMs > 0) {
+            if (hasReachedClearDeadline(deadlineMs)) {
+                timedOut = true;
+                break;
+            }
             await new Promise(r => setTimeout(r, delayMs));
         }
     }
-    return { deleted, failed };
+    return { deleted, failed, timedOut };
 }
 
 async function executeBatchDeletion(channel, messages, now, options) {
@@ -85,12 +118,13 @@ async function executeBatchDeletion(channel, messages, now, options) {
     const toDeleteIndividually = [...remainingRecent, ...historical];
     const individualResult = toDeleteIndividually.length > 0
         ? await deleteMessagesIndividually(toDeleteIndividually, options)
-        : { deleted: 0, failed: 0 };
+        : { deleted: 0, failed: 0, timedOut: false };
 
     return {
         batchBulkDeleted,
         individualResult,
-        recentCount: recent.length
+        recentCount: recent.length,
+        timedOut: Boolean(individualResult.timedOut)
     };
 }
 
@@ -129,15 +163,30 @@ async function deleteChannelMessages(channel, amount, now = Date.now(), options 
         totalFetched: 0,
         totalFailed: 0
     };
+    const deadlineMs = typeof options.maxDurationMs === "number" && options.maxDurationMs > 0
+        ? Date.now() + options.maxDurationMs
+        : options.deadlineMs;
+    const batchOptions = Number.isFinite(deadlineMs) ? { ...options, deadlineMs } : options;
     let lastMessageId = null;
+    let timedOut = false;
 
     while (stats.totalBulkDeleted + stats.totalIndividualDeleted + stats.totalFailed < amount) {
+        if (hasReachedClearDeadline(deadlineMs)) {
+            timedOut = true;
+            break;
+        }
         const remaining = amount - (stats.totalBulkDeleted + stats.totalIndividualDeleted + stats.totalFailed);
         const messages = await fetchMessageBatch(channel, remaining, lastMessageId);
         if (messages.length === 0) break;
 
-        const { batchBulkDeleted, individualResult, recentCount } = await executeBatchDeletion(channel, messages, now, options);
+        const { batchBulkDeleted, individualResult, recentCount, timedOut: batchTimedOut } =
+            await executeBatchDeletion(channel, messages, now, batchOptions);
         applyBatchDeletionStats(stats, { batchBulkDeleted, individualResult, messagesLength: messages.length });
+
+        if (batchTimedOut) {
+            timedOut = true;
+            break;
+        }
 
         lastMessageId = resolveNextDeletionCursor(messages, individualResult, batchBulkDeleted, recentCount);
 
@@ -152,7 +201,8 @@ async function deleteChannelMessages(channel, amount, now = Date.now(), options 
         bulkDeleted: stats.totalBulkDeleted,
         individualDeleted: stats.totalIndividualDeleted,
         deleted: stats.totalBulkDeleted + stats.totalIndividualDeleted,
-        failed: stats.totalFailed
+        failed: stats.totalFailed,
+        timedOut
     };
 }
 
@@ -182,6 +232,11 @@ function buildClearResultEmbed(interaction, result) {
     if (result.failed > 0) {
         embed.addFields([
             { name: `${config.emojis?.warning || "⚠️"} ลบไม่ได้`, value: `\`${result.failed.toLocaleString()}\` ข้อความ`, inline: true }
+        ]);
+    }
+    if (result.timedOut) {
+        embed.addFields([
+            { name: `${config.emojis?.loading || "⏳"} หยุดตามกรอบเวลา`, value: "ถึงขีดจำกัดเวลาคำสั่ง (13 นาที) เพื่อป้องกัน token หมดอายุ สามารถสั่ง `/clear` ต่อได้", inline: false }
         ]);
     }
 
@@ -277,13 +332,15 @@ async function handleClear(interaction) {
     markCommandAccepted(interaction);
     try {
         if (!await safeDefer(interaction, { ephemeral: true })) return null;
-        await interaction.editReply({ embeds: [buildClearLoadingEmbed(interaction, amt)] }).catch(() => {});
-        const result = await deleteChannelMessages(interaction.channel, amt);
+        await safeClearEditReply(interaction, { embeds: [buildClearLoadingEmbed(interaction, amt)] }).catch(() => {});
+        const result = await deleteChannelMessages(interaction.channel, amt, Date.now(), {
+            maxDurationMs: CLEAR_MAX_DURATION_MS
+        });
         _sendClearSuccessWebhook(interaction, result);
-        return interaction.editReply({ embeds: [buildClearResultEmbed(interaction, result)] });
+        return await safeClearEditReply(interaction, { embeds: [buildClearResultEmbed(interaction, result)] });
     } catch (e) {
         _sendClearFailureWebhook(interaction, e);
-        return interaction.editReply({ embeds: [buildClearErrorEmbed(e)] });
+        return await safeClearEditReply(interaction, { embeds: [buildClearErrorEmbed(e)] });
     } finally {
         activeClearChannels.delete(interaction.channel.id);
     }

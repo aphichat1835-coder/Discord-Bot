@@ -210,3 +210,80 @@ test("moderation handleClear handles errors and formats code 50013", async () =>
     assert.match(editReplyPayload.embeds[0].data.description, /ไม่มีสิทธิ์ลบข้อความ/);
     assert.equal(moderation.getRuntimeDiagnostics().activeClearChannels, 0);
 });
+
+test("moderation handleClear ignores expired interaction token (50027) on final editReply", async () => {
+    const expiredErr = new Error("Invalid Webhook Token");
+    expiredErr.code = 50027;
+    const messages = [
+        { id: "m1", createdTimestamp: Date.now() - 1000, delete: async () => {} },
+        { id: "m2", createdTimestamp: Date.now() - 2000, delete: async () => {} }
+    ];
+
+    let editAttempts = 0;
+    const interaction = {
+        commandName: "clear",
+        channel: {
+            id: "ch_clear_50027",
+            messages: {
+                fetch: async () => messages
+            },
+            bulkDelete: async (msgs) => ({
+                size: msgs.length,
+                keys: () => msgs.map(m => m.id)
+            })
+        },
+        member: {
+            permissions: {
+                has: () => true
+            }
+        },
+        options: {
+            getInteger: (name) => (name === "amount" ? 2 : null)
+        },
+        guild: {
+            id: "guild_clear_50027",
+            name: "Guild Clear 50027",
+            iconURL: () => null,
+            members: {
+                me: {
+                    permissionsIn: () => ({
+                        has: () => true
+                    })
+                }
+            }
+        },
+        user: { id: "user_mod", tag: "Mod#0001" },
+        reply: async () => {},
+        deferReply: async () => {},
+        editReply: async () => {
+            editAttempts++;
+            if (editAttempts >= 2) {
+                throw expiredErr;
+            }
+            return {};
+        }
+    };
+
+    const res = await moderation.handle(interaction);
+    assert.equal(res, null);
+    assert.equal(moderation.getRuntimeDiagnostics().activeClearChannels, 0);
+});
+
+test("moderation deleteChannelMessages stops cleanly when deadlineMs has passed", async () => {
+    const now = Date.now();
+    const result = await moderation._test.deleteChannelMessages(
+        {
+            messages: {
+                fetch: async () => {
+                    throw new Error("fetch must not run after deadline");
+                }
+            }
+        },
+        10,
+        now,
+        { deadlineMs: now - 1 }
+    );
+
+    assert.equal(result.deleted, 0);
+    assert.equal(result.timedOut, true);
+});

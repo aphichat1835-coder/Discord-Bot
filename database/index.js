@@ -36,7 +36,9 @@ async function initialize(options = {}) {
     };
 
     // 1. Connect MongoDB (Authoritative Core)
-    if (options.connectMongo !== false && (process.env.MONGO_URI || options.mongoUri)) {
+    if (options.connectMongo === false) {
+        mongo.setExternalConnectionOwner(true);
+    } else if (process.env.MONGO_URI || options.mongoUri) {
         await mongo.connectMongo(options.mongoUri);
         results.mongo = mongo.getMongoStatus();
     }

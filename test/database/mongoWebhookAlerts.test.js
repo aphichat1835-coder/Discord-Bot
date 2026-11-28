@@ -114,6 +114,16 @@ describe("Database Webhooks Alert Lifecycle Suite", () => {
         assert.equal(lostAlerts.length, 0);
     });
 
+    test("MongoDB alerts are suppressed when external connection owner manages lifecycle alerts", () => {
+        mongo.setExternalConnectionOwner(true);
+        mongo.mongoose.connection.emit("connected");
+        assert.equal(mongo.isMongoConnected(), false, "readyState is still 0 in mock test, state updated safely");
+        mongo.mongoose.connection.emit("disconnected");
+        mongo.mongoose.connection.emit("connected");
+
+        assert.equal(getPrimaryAlerts().length, 0, "No duplicate DATA alerts should fire when sessionManager owns Mongo alerts");
+    });
+
     // ─── 2. SQLITE DEEP INTEGRITY CORRUPTION ALERT ──────────────────────────
 
     test("notifyIntegrityCorrupted dispatches CRITICAL alert and respects 15m throttle", async () => {

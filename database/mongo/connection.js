@@ -13,14 +13,26 @@ const MONGO_POOL_CONFIG = Object.freeze({
 let dbConnected = false;
 let wasPreviouslyConnected = false;
 let isExplicitShutdown = false;
+let externalConnectionOwner = false;
+
+function shouldSuppressMongoAlerts() {
+    return externalConnectionOwner || mongoose.connection?.__mongoConnectionAlertsOwnedBy === "sessionManager";
+}
+
+function setExternalConnectionOwner(enabled = true) {
+    externalConnectionOwner = Boolean(enabled);
+}
 
 mongoose.connection.on("connected", () => {
-    console.log("[DATABASE] 🟢 MongoDB Connection Active.");
+    const suppressAlerts = shouldSuppressMongoAlerts();
+    if (!suppressAlerts) {
+        console.log("[DATABASE] 🟢 MongoDB Connection Active.");
+    }
     const isReconnected = wasPreviouslyConnected && !dbConnected;
     dbConnected = true;
     wasPreviouslyConnected = true;
 
-    if (isReconnected) {
+    if (isReconnected && !suppressAlerts) {
         try {
             sendWebhookEvent({
                 target: "ALERT",
@@ -42,11 +54,14 @@ mongoose.connection.on("connected", () => {
 });
 
 mongoose.connection.on("disconnected", () => {
-    console.error("[DATABASE] 🔴 MongoDB Connection Lost.");
+    const suppressAlerts = shouldSuppressMongoAlerts();
+    if (!suppressAlerts) {
+        console.error("[DATABASE] 🔴 MongoDB Connection Lost.");
+    }
     const hadConnection = dbConnected;
     dbConnected = false;
 
-    if (hadConnection && !isExplicitShutdown) {
+    if (hadConnection && !isExplicitShutdown && !suppressAlerts) {
         try {
             sendWebhookEvent({
                 target: "ALERT",
@@ -68,11 +83,14 @@ mongoose.connection.on("disconnected", () => {
 });
 
 mongoose.connection.on("error", (err) => {
-    console.error(`[DATABASE] ❌ MongoDB Error: ${err.message}`);
+    const suppressAlerts = shouldSuppressMongoAlerts();
+    if (!suppressAlerts) {
+        console.error(`[DATABASE] ❌ MongoDB Error: ${err.message}`);
+    }
     const hadConnection = dbConnected;
     dbConnected = false;
 
-    if (hadConnection && !isExplicitShutdown) {
+    if (hadConnection && !isExplicitShutdown && !suppressAlerts) {
         try {
             sendWebhookEvent({
                 target: "ALERT",
@@ -97,6 +115,8 @@ async function connectMongo(customUri = null) {
     if (!uri) {
         throw new Error("[DATABASE] ❌ FATAL: Missing MONGO_URI Environment Variable. System cannot start.");
     }
+
+    externalConnectionOwner = false;
 
     if (mongoose.connection.readyState === 1) {
         dbConnected = true;
@@ -143,6 +163,7 @@ function _resetStateForTesting() {
     dbConnected = false;
     wasPreviouslyConnected = false;
     isExplicitShutdown = false;
+    externalConnectionOwner = false;
 }
 
 module.exports = {
@@ -152,6 +173,7 @@ module.exports = {
     disconnectDB: disconnectMongo,
     isMongoConnected,
     getMongoStatus,
+    setExternalConnectionOwner,
     _resetStateForTesting,
     MONGO_POOL_CONFIG,
     mongoose

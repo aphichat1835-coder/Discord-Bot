@@ -171,4 +171,71 @@ test("stopSession on already-failed session force-deletes cleanly without STOP_F
     assert.equal(sessionManager.getAllSessions().has(testSessionId), false);
 });
 
+test("lifecycle.recoverSessionConnection injects default connectToVoice when deps omit it", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const session = recoverySession();
+    session.client = { isReady: () => true };
+    const originalError = console.error;
+    const errors = [];
+    console.error = (...args) => errors.push(args.join(" "));
+
+    try {
+        await lifecycle.recoverSessionConnection(session.sessionId, "token-hash", {
+            getSession: () => session,
+            isShuttingDown: () => false,
+            isSessionRunnable: () => true,
+            recordRecoveryAttempt: async () => ({ attempts: 1 }),
+            maxReconnectAttempts: 3,
+            randomInt: () => 0,
+            delay: async () => {},
+            unlockSession: () => {}
+        });
+    } finally {
+        console.error = originalError;
+    }
+
+    assert.equal(
+        errors.some(line => line.includes("connect is not a function")),
+        false,
+        "Default connectToVoice dependency must be wired when omitted"
+    );
+    assert.equal(
+        errors.some(line => line.includes("GUILD_NOT_FOUND")),
+        true,
+        "Recovery should invoke real connectToVoice and reach guild lookup"
+    );
+});
+
+test("lifecycle.healthCheck passes default recovery dependencies without connect is not a function", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const sessionManager = require("../voiceWorker/sessionManager");
+    const sessionId = "vc_healthcheck_default_deps_test";
+    const session = {
+        sessionId,
+        serverId: "guild-missing",
+        voiceId: "voice-missing",
+        tokenHash: "token-hash-healthcheck",
+        state: "active",
+        reconnecting: false,
+        client: { isReady: () => true },
+        connection: null
+    };
+    const originalError = console.error;
+    const errors = [];
+    console.error = (...args) => errors.push(args.join(" "));
+
+    sessionManager.getAllSessions().set(sessionId, session);
+    try {
+        await lifecycle.healthCheck();
+        await new Promise(resolve => setTimeout(resolve, 150));
+    } finally {
+        sessionManager.getAllSessions().delete(sessionId);
+        console.error = originalError;
+    }
+
+    assert.equal(
+        errors.some(line => line.includes("connect is not a function")),
+        false,
+        "healthCheck recovery must never fail with connect is not a function"
+    );
+});
+
 

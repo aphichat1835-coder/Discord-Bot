@@ -37,6 +37,8 @@ test("sessionManager dispatches alerts on MongoDB connection loss and recovery",
         assert.equal(dispatched[1].category, "DATABASE");
         assert.equal(dispatched[1].code, "database.connection_restored");
         assert.equal(dispatched[1].state, "RESOLVED");
+        assert.equal(dispatched[1].dedupeKey, "database-connection-restored");
+        assert.equal(dispatched[1].dedupeMs, 60 * 1000);
 
         // 4. Simulate independent error while connected -> should emit ERROR alert
         mongoose.connection.emit("error", new Error("Simulated independent command timeout"));

@@ -337,7 +337,9 @@ mongoose.connection.on("connected", () => {
             title: "CONNECTION RESTORED",
             description: "การเชื่อมต่อกับ MongoDB กลับมาใช้งานได้ตามปกติแล้ว",
             impact: "ระบบกลับมาทำงานและบันทึกข้อมูลได้ตามปกติ",
-            action: "ไม่ต้องดำเนินการใดๆ ระบบจัดการต่อเนื่องอัตโนมัติ"
+            action: "ไม่ต้องดำเนินการใดๆ ระบบจัดการต่อเนื่องอัตโนมัติ",
+            dedupeKey: "database-connection-restored",
+            dedupeMs: 60 * 1000
         }).catch(() => {});
     }
 });
@@ -392,6 +394,8 @@ async function connectDB() {
     if (!process.env.MONGO_URI) {
         throw new Error("[DATABASE] ❌ FATAL: Missing MONGO_URI Environment Variable. System cannot start.");
     }
+
+    mongoose.connection.__mongoConnectionAlertsOwnedBy = "sessionManager";
 
     await mongoose.connect(process.env.MONGO_URI, {
         serverSelectionTimeoutMS: MONGO_POOL_CONFIG.serverSelectionTimeoutMS,
