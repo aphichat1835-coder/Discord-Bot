@@ -19,7 +19,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const https = require("node:https");
 const { PermissionFlagsBits } = require("discord.js");
-const { MessageActionRow, MessageButton, MessageEmbed } = require("../../core/discordCompat");
+const { MessageActionRow, MessageButton, MessageEmbed } = require("../../core/discordBuilders");
 
 const { sanitizeLogText } = require("./safeLogger");
 const dmService = require("../../dm");

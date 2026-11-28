@@ -8,7 +8,7 @@ const {
     MessageSelectMenu,
     Modal,
     TextInputComponent
-} = require('../core/discordCompat');
+} = require('../core/discordBuilders');
 const config = require('../config.json');
 const { IDS } = require('./customIds');
 const { isConfiguredOwner } = require('../core/env');

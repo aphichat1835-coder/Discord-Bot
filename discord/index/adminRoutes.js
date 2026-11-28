@@ -2,7 +2,7 @@
 
 const crypto = require("node:crypto");
 const auth = require("./auth");
-const { resolveActivityType } = require("../core/discordCompat");
+const { resolveActivityType } = require("../core/discordMappings");
 const { delay: awaitedDelay } = require("../core/timers");
 const {
     buildCommandStatusPayload,

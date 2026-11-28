@@ -1,6 +1,6 @@
 'use strict';
 
-const { MessageEmbed } = require('../core/discordCompat');
+const { MessageEmbed } = require('../core/discordBuilders');
 const { buildUserHeaders } = require('../quest/core/clientProfile');
 const tokenCoordinator = require('../tokens/tokenCoordinator');
 const config = require('../config.json');

@@ -1,15 +1,35 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
-const { ActivityType, ChannelType } = require("discord.js");
+const { ActivityType, ChannelType, GatewayIntentBits } = require("discord.js");
 const {
+    AttachmentBuilder,
+    MessageActionRow,
     MessageButton,
     MessageEmbed,
+    MessageSelectMenu,
+    Modal,
+    TextInputComponent
+} = require("../core/discordBuilders");
+const {
+    Intents,
     getLegacyChannelType,
     resolveActivityType,
     resolveChannelType
-} = require("../core/discordCompat");
+} = require("../core/discordMappings");
+
+test("Discord v14 split modules remove discordCompat.js cleanly", () => {
+    assert.equal(fs.existsSync(path.resolve(__dirname, "../core/discordCompat.js")), false);
+    assert.equal(typeof AttachmentBuilder, "function");
+    assert.equal(typeof MessageActionRow, "function");
+    assert.equal(typeof MessageSelectMenu, "function");
+    assert.equal(typeof Modal, "function");
+    assert.equal(typeof TextInputComponent, "function");
+    assert.equal(Intents.FLAGS.GUILDS, GatewayIntentBits.Guilds);
+});
 
 test("Discord v14 compatibility preserves existing component and embed payloads", () => {
     const button = new MessageButton()

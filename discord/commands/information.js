@@ -8,7 +8,8 @@
 const os = require("node:os");
 const mongoose = require("mongoose");
 const { MessageFlags, PermissionFlagsBits, UserFlagsBitField } = require("discord.js");
-const { MessageEmbed, MessageActionRow, MessageButton, getLegacyChannelType } = require("../core/discordCompat");
+const { MessageEmbed, MessageActionRow, MessageButton } = require("../core/discordBuilders");
+const { getLegacyChannelType } = require("../core/discordMappings");
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
 const { markCommandAccepted } = require("../guards/commandGuards");

@@ -4,7 +4,7 @@ const {
     MessageEmbed,
     MessageActionRow,
     MessageButton
-} = require("../core/discordCompat");
+} = require("../core/discordBuilders");
 const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 const config = require("../config.json");
 const {

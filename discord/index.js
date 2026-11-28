@@ -18,7 +18,7 @@ const { setupTelemetryRouter, initializeSystemHooks, shutdownSystemHooks, isProt
 const crypto  = require("node:crypto");
 const express = require("express");
 const { Client, Events } = require("discord.js");
-const { resolveActivityType } = require("./core/discordCompat");
+const { resolveActivityType } = require("./core/discordMappings");
 const { buildMainClientOptions } = require("./core/mainClientOptions");
 const config         = require("./config.json");
 const { isConfiguredOwner, resolveOwnerIds, validateRequiredEnv } = require("./core/env");

@@ -268,7 +268,7 @@ transactional integrity, and update the binding Owner policy when instructed.
 ## Database and migration
 
 Normal runtime uses exactly one Mongoose connection from
-`discord/sessionManager.js`. Verification models attach to that connection.
+`discord/voiceWorker/sessionManager.js`. Verification models attach to that connection.
 
 `scripts/migrateVerificationSnapshots.js`:
 
@@ -342,6 +342,7 @@ npm run check:memory-trend < diagnostics.json
 npm run test:discord
 npm run test:voice
 npm run test:verification
+npm run test:database
 npm audit --audit-level=high
 ```
 

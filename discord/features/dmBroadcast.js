@@ -6,7 +6,7 @@ const {
     GatewayIntentBits,
     WebhookClient
 } = require('discord.js');
-const { MessageEmbed } = require('../core/discordCompat');
+const { MessageEmbed } = require('../core/discordBuilders');
 const { delay, withTimeoutReject } = require('../core/timers');
 const { isDiscordSnowflake } = require('../core/snowflakes');
 const tokenCoordinator = require('../tokens/tokenCoordinator');

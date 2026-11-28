@@ -31,7 +31,7 @@ require a new explicit owner decision.
 - **Voice Lean Mode & Memory Monitoring** (`discord/index/memoryMonitor.js`):
   Bounded cache limits (`SELF_CLIENT_CACHE_LIMITS`), aggressive pruning of non-target guild channels/members/states, and 1:1 paired AutoDeaf and Natural timers, keeping production RSS steady at ~210–230MB under 13+ concurrent sessions.
 - **Comprehensive Test Suite & Quality Gates**:
-  500 automated tests across 63 suites passing 100%, with 9 automated safety and AST compatibility checks (`npm run check`).
+  2,039 automated tests across 4 suites (201 test files) passing 100%, with 11 automated safety, architecture, and AST compatibility checks (`npm run check`).
 - Moved active verification models/routes/utilities/views/assets into
   `discord/verification/`.
 - Mounted `/auth/callback`, `/verification`, and guild management APIs on the

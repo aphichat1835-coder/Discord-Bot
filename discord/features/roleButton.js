@@ -5,7 +5,7 @@
  * สำหรับอนาคต: multi-role panels, role menus
  */
 const { MessageFlags, PermissionFlagsBits } = require("discord.js");
-const { MessageEmbed, MessageActionRow, MessageButton, MessageSelectMenu } = require('../core/discordCompat');
+const { MessageEmbed, MessageActionRow, MessageButton, MessageSelectMenu } = require('../core/discordBuilders');
 const config = require('../config.json');
 
 const MAX_BUTTONS_PER_ROW = 5;

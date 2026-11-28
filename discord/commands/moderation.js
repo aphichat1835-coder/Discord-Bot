@@ -12,7 +12,7 @@ const {
 } = require("../guards/commandGuards");
 const { handleModerationCommand } = require("./moderationWorkflow");
 
-const { MessageEmbed } = require("../core/discordCompat");
+const { MessageEmbed } = require("../core/discordBuilders");
 const { sendWebhookEvent, getDiscordGuildIconUrl } = require("../core/webhooks");
 
 // Race Condition Guards

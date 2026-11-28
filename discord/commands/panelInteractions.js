@@ -1,5 +1,5 @@
 const { MessageFlags } = require("discord.js");
-const { MessageEmbed } = require("../core/discordCompat");
+const { MessageEmbed } = require("../core/discordBuilders");
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
 const sessionManager = require("../voiceWorker/sessionManager");

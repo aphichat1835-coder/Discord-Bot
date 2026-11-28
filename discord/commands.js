@@ -22,7 +22,7 @@ const joinCampaign = require("./features/joinCampaign/index");
 
 const { MessageFlags } = require("discord.js");
 const { slashCommandsData, validateSlashCommandsData } = require("./commands/registry");
-const { AttachmentBuilder } = require("./core/discordCompat");
+const { AttachmentBuilder } = require("./core/discordBuilders");
 const {
     buildControlPanelEmbed,
     buildControlPanelRow,

@@ -1,6 +1,6 @@
 "use strict";
 
-const { MessageEmbed, MessageActionRow, MessageButton } = require("../core/discordCompat");
+const { MessageEmbed, MessageActionRow, MessageButton } = require("../core/discordBuilders");
 const { IDS } = require("../commands/customIds");
 const config = require("../config.json");
 const { getSessionShortId } = require("./session");

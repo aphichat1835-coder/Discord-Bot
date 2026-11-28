@@ -7,7 +7,7 @@ const {
     MessageButton,
     Modal,
     TextInputComponent
-} = require('../core/discordCompat');
+} = require('../core/discordBuilders');
 const config = require('../config.json');
 const { IDS } = require('./customIds');
 const { safeReply, safeDefer, markCommandAccepted } = require('../guards/commandGuards');
