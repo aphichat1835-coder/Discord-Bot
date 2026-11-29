@@ -317,7 +317,7 @@ migration but does not replace an external backup for whole-database loss.
 
 ## Validation
 
-The project enforces zero-regression quality gates with 100% pass baseline across 2,039 automated tests (201 test files):
+The project enforces zero-regression quality gates with 100% pass baseline across 2,050 automated tests (202 test files):
 
 ```bash
 npm run check
@@ -339,10 +339,10 @@ npm audit --audit-level=high
 10. `check:sqlite`: SQLite database schema, PRAGMAs, migrations (v14), and integrity health probe.
 11. `check:architecture`: Enforces clean `discordBuilders`/`discordMappings` separation, `discord.js-selfbot-v13` isolation in `discord/voiceWorker/`, SQL repository boundaries, and production file-size ceilings.
 
-Automated test suites (2,039 tests passing across 201 test files):
+Automated test suites (2,050 tests passing across 202 test files):
 
 ```bash
-npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (874 tests / 100 files)
+npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (885 tests / 101 files)
 npm run test:voice         # Voice worker, session manager, and voice cache tests (225 tests / 21 files)
 npm run test:verification  # Single-process verification runtime and OAuth contracts (712 tests / 52 files)
 npm run test:database      # SQLite and MongoDB persistence, audit, and recovery tests (228 tests / 28 files)

@@ -511,7 +511,7 @@ function createCanonicalFieldExtractor(deduplicatedExplicit, explicitMap, contex
             if (lowerNames.includes(lower) && explicitMap.has(lower)) {
                 const entry = explicitMap.get(lower);
                 consumeAllAliases();
-                return { value: entry.value, inline: entry.inline };
+                return { value: entry.value, inline: entry.inline, raw: entry.raw === true };
             }
         }
 
@@ -536,7 +536,7 @@ function createCanonicalFieldExtractor(deduplicatedExplicit, explicitMap, contex
 function _appendCanonical(fields, extractCanonicalField, name, fallbackVal, defaultInline = true, aliases = []) {
     const field = extractCanonicalField(name, fallbackVal, aliases);
     if (field) {
-        appendEventField(fields, name, field.value, field.inline ?? defaultInline);
+        appendEventField(fields, name, field.value, field.inline ?? defaultInline, field.raw === true);
     }
 }
 
@@ -554,13 +554,13 @@ function appendAlertCanonicalFields(fields, event, state, extractCanonicalField)
     if (explicitStateField && explicitStateField.value) {
         const normalizedState = normalizeEventToken(explicitStateField.value, "");
         const displayState = EVENT_STATE_LABELS[normalizedState] || explicitStateField.value;
-        appendEventField(fields, "สถานะ", displayState, explicitStateField.inline ?? true);
+        appendEventField(fields, "สถานะ", displayState, explicitStateField.inline ?? true, explicitStateField.raw === true);
     }
 
     _appendCanonical(fields, extractCanonicalField, "ผลกระทบ", event.impact, false);
     const actionField = extractCanonicalField("แนะนำ", event.action, ["สิ่งที่ควรทำ"]);
     if (actionField && !isNoopActionText(actionField.value)) {
-        appendEventField(fields, "แนะนำ", actionField.value, actionField.inline ?? false);
+        appendEventField(fields, "แนะนำ", actionField.value, actionField.inline ?? false, actionField.raw === true);
     }
     _appendCanonical(fields, extractCanonicalField, "เซิร์ฟเวอร์", serverVal, true);
     _appendCanonical(fields, extractCanonicalField, "เป้าหมาย", targetVal, true, ["ผู้ใช้เป้าหมาย"]);

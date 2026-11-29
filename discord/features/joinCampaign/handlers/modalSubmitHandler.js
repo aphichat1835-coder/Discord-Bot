@@ -123,6 +123,7 @@ async function _handleStartModalSubmit(interaction, client, repository) {
         requestedAmount: amountRaw || null,
         webhookUrl: webhookUrl || null,
         startedByUserId: interaction.user.id,
+        guildId: panel.guildId || interaction.guildId || null,
         channelId: interaction.channelId
     });
 

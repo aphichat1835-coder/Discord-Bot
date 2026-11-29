@@ -683,7 +683,12 @@ class CampaignWorker {
             const targetGuild = client?.guilds?.cache?.get?.(targetGuildId) || null;
             const targetUrl = buildDiscordGuildUrl(targetGuildId);
             const targetLink = formatBlueLink(targetGuildName || targetGuildId, targetUrl, targetGuildName || targetGuildId);
-            const panelUrl = job.startedByChannelId ? buildDiscordChannelUrl(job.guildId || targetGuildId, job.startedByChannelId) : null;
+            const panelRecord = job.startedByChannelId ? repository?.findPanelByChannelId?.(job.startedByChannelId) : null;
+            const panelGuildId = job.guildId ||
+                panelRecord?.guildId ||
+                (job.startedByChannelId ? client?.channels?.cache?.get?.(job.startedByChannelId)?.guildId : null) ||
+                targetGuildId;
+            const panelUrl = job.startedByChannelId ? buildDiscordChannelUrl(panelGuildId, job.startedByChannelId) : null;
             const actorUser = job.startedByUserId ? client?.users?.cache?.get?.(job.startedByUserId) : null;
 
             sendWebhookEvent({

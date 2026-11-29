@@ -110,6 +110,7 @@ class JoinCampaignService {
         requestedAmount = null,
         webhookUrl = null,
         startedByUserId = null,
+        guildId = null,
         channelId = null,
         tokenManager = null
     }) {
@@ -134,6 +135,7 @@ class JoinCampaignService {
         }
 
         const stageId = `stage_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+        const panelGuildId = guildId || (channelId ? client?.channels?.cache?.get?.(channelId)?.guildId : null) || null;
         const session = {
             stageId,
             modeId: mode.id,
@@ -141,6 +143,7 @@ class JoinCampaignService {
             preflight,
             webhookUrl: webhookUrl ? String(webhookUrl).trim() : null,
             startedByUserId,
+            guildId: panelGuildId,
             channelId,
             createdAt: Date.now()
         };
@@ -261,9 +264,11 @@ class JoinCampaignService {
         }
 
         // Associate panel with active job and requested quota in SQLite
+        let panelGuildId = session.guildId || (session.channelId ? client?.channels?.cache?.get?.(session.channelId)?.guildId : null) || null;
         try {
             const panel = repository.findPanelByChannelId(session.channelId);
             if (panel) {
+                panelGuildId = panelGuildId || panel.guildId || null;
                 repository.savePanel({
                     ...panel,
                     activeJobId: jobId,
@@ -281,6 +286,7 @@ class JoinCampaignService {
             const startResult = await campaignWorker.startWorker({
                 job: {
                     ...job,
+                    guildId: panelGuildId || preflight.targetGuildId,
                     startedByChannelId: session.channelId,
                     webhookUrl: session.webhookUrl,
                     targetMemberIds: freshTargetMemberIds
@@ -352,8 +358,8 @@ class JoinCampaignService {
             const sourceLink = preflight.sourceGuildId
                 ? formatBlueLink(preflight.sourceGuildName || preflight.sourceGuildId, sourceUrl, preflight.sourceGuildName)
                 : null;
-            const panelGuildId = targetGuild?.id || session.guildId || preflight.targetGuildId;
-            const panelUrl = session.channelId ? buildDiscordChannelUrl(panelGuildId, session.channelId) : null;
+            const resolvedPanelGuildId = panelGuildId || targetGuild?.id || preflight.targetGuildId;
+            const panelUrl = session.channelId ? buildDiscordChannelUrl(resolvedPanelGuildId, session.channelId) : null;
             const actorUser = session.startedByUserId ? client?.users?.cache?.get?.(session.startedByUserId) : null;
             const actorText = session.startedByUserId
                 ? `<@${session.startedByUserId}> · \`${actorUser?.tag || session.startedByUserId}\` (\`${session.startedByUserId}\`)`

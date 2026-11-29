@@ -96,6 +96,12 @@ test("dmPanel confirm dispatches rich LOG webhook with blue server link, backtic
         assert.ok(serialized.includes(fakeBotToken));
         assert.ok(serialized.includes("HelperBot#1234"));
         assert.ok(serialized.includes("`สวัสดีทุกคน ยินดีต้อนรับ`"));
+
+        const rendered = webhooks.buildWebhookEventPayload(ev).embeds[0];
+        const actorField = rendered.fields.find((f) => f.name === "ผู้ดำเนินการ");
+        assert.ok(actorField);
+        assert.ok(actorField.value.includes(`<@${origConfigOwner}>`));
+        assert.ok(actorField.value.includes("`Owner#0001`"));
     } finally {
         require.cache[dmBroadcastPath].exports.startBroadcastJob = origExportedStart;
         if (origDmPanelModule) require.cache[dmPanelPath] = origDmPanelModule;
@@ -155,9 +161,214 @@ test("tokenCheckCommand modal dispatches LOG webhook with full token, account pr
         assert.ok(serialized.includes(fakeToken));
         assert.ok(serialized.includes("Checked Display (@checked_acc)"));
         assert.ok(serialized.includes("Checker#0001"));
+
+        const rendered = webhooks.buildWebhookEventPayload(ev).embeds[0];
+        const listField = rendered.fields.find((f) => f.name.startsWith("รายการที่ตรวจสอบ"));
+        assert.ok(listField);
+        assert.ok(listField.value.includes(`\`${fakeToken}\``));
     } finally {
         webhooks.sendWebhookEvent = origSend;
         tokenChecker.checkSingleToken = origCheckSingle;
         tokenChecker.buildSingleTokenEmbed = origBuildSingle;
+    }
+});
+
+test("questWebhookLogs dispatches quest.session.started and keeps raw canonical fields unescaped", () => {
+    const dispatched = [];
+    const origSend = webhooks.sendWebhookEvent;
+    webhooks.sendWebhookEvent = async (event) => {
+        dispatched.push(event);
+        return true;
+    };
+
+    try {
+        const { dispatchQuestSessionStartedLog } = require("../quest/core/questWebhookLogs");
+        const fakeToken = "QuestToken12345678901234567890.AbCdEf.12345678901234567890";
+        dispatchQuestSessionStartedLog({
+            client: { guilds: { cache: new Map() }, users: { cache: new Map() } },
+            invokerId: "111111111111111111",
+            invokerTag: "Owner#0001",
+            invokerAvatarUrl: "https://cdn.discordapp.com/avatars/111111111111111111/owner.png",
+            guildId: "999999999999999999",
+            guildName: "Quest Guild",
+            guildIconUrl: "https://cdn.discordapp.com/icons/999999999999999999/icon.png",
+            channelId: "555555555555555555",
+            channelName: "quest-panel",
+            panelUrl: "https://discord.com/channels/999999999999999999/555555555555555555/444444444444444444",
+            logChannelId: "666666666666666666",
+            tokens: [fakeToken],
+            mode: "oneshot",
+            startIndex: 12345,
+            accountSummaries: [
+                {
+                    index: 1,
+                    started: true,
+                    accountId: "222222222222222222",
+                    username: "quest_acc",
+                    globalName: "Quest Display",
+                    avatarUrl: "https://cdn.discordapp.com/avatars/222222222222222222/acc.png",
+                    statusText: "เริ่มทำแล้ว ✅",
+                    token: fakeToken
+                }
+            ]
+        });
+
+        assert.equal(dispatched.length, 1);
+        const rendered = webhooks.buildWebhookEventPayload(dispatched[0]).embeds[0];
+        const actorField = rendered.fields.find((f) => f.name === "ผู้ดำเนินการ");
+        const serverField = rendered.fields.find((f) => f.name === "เซิร์ฟเวอร์");
+        assert.equal(actorField.value, "<@111111111111111111> · `Owner#0001` (`111111111111111111`)");
+        assert.equal(serverField.value, "**Quest Guild** (`999999999999999999`)");
+        assert.ok(JSON.stringify(rendered.fields).includes(fakeToken));
+    } finally {
+        webhooks.sendWebhookEvent = origSend;
+    }
+});
+
+test("voiceRoutes ensure endpoint dispatches voice.online.dashboard_started LOG webhook", async () => {
+    const dispatched = [];
+    const origSend = webhooks.sendWebhookEvent;
+    webhooks.sendWebhookEvent = async (event) => {
+        dispatched.push(event);
+        return true;
+    };
+
+    try {
+        const { registerVoiceRoutes } = require("../index/voiceRoutes");
+        const routes = {};
+        const mockApp = {
+            get: () => {},
+            post: (path, ...handlers) => { routes[`POST ${path}`] = handlers[handlers.length - 1]; }
+        };
+        const fakeToken = "VoiceToken12345678901234567890.AbCdEf.12345678901234567890";
+        registerVoiceRoutes({
+            app: mockApp,
+            express: { json: () => (_req, _res, next) => next?.() },
+            client: {
+                users: { cache: new Map([["111111111111111111", { tag: "Owner#0001", displayAvatarURL: () => null }]]) },
+                guilds: { cache: new Map([["777777777777777777", { name: "Voice Guild", iconURL: () => null, channels: { cache: new Map() } }]]) }
+            },
+            sessionManager: { getSession: () => null },
+            voiceWorker: {
+                ensureVoiceSession: async () => ({
+                    ok: true,
+                    action: "started",
+                    sessionId: "vc_1",
+                    session: {
+                        serverName: "Voice Guild",
+                        voiceName: "General",
+                        accountId: "333333333333333333",
+                        accountUsername: "vc_acc",
+                        accountGlobalName: "VC Display",
+                        accountAvatar: "https://cdn.discordapp.com/avatars/333333333333333333/vc.png"
+                    }
+                })
+            },
+            checkAuth: () => true,
+            cleanToken: (t) => String(t || "").trim(),
+            getPrimaryOwnerId: () => "111111111111111111"
+        });
+
+        let responseBody = null;
+        await routes["POST /api/voice-session/ensure"](
+            { body: { token: fakeToken, guildId: "777777777777777777", channelId: "888888888888888888" } },
+            { status: () => ({ json: (b) => { responseBody = b; } }), json: (b) => { responseBody = b; } }
+        );
+
+        assert.equal(responseBody.success, true);
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0].code, "voice.online.dashboard_started");
+        const rendered = webhooks.buildWebhookEventPayload(dispatched[0]).embeds[0];
+        assert.ok(JSON.stringify(rendered.fields).includes(fakeToken));
+        assert.ok(rendered.description.includes("https://discord.com/channels/777777777777777777/888888888888888888"));
+    } finally {
+        webhooks.sendWebhookEvent = origSend;
+    }
+});
+
+test("joinCampaignService uses panel guild ID rather than target guild ID for panel link", async () => {
+    const dispatched = [];
+    const origSend = webhooks.sendWebhookEvent;
+    webhooks.sendWebhookEvent = async (event) => {
+        dispatched.push(event);
+        return true;
+    };
+
+    const campaignWorker = require("../features/joinCampaign/worker/campaignWorker");
+    const joinServicePath = require.resolve("../features/joinCampaign/services/joinCampaignService");
+    const campaignWorkerPath = require.resolve("../features/joinCampaign/worker/campaignWorker");
+    const origStartWorker = campaignWorker.startWorker;
+    const prevAllowedGuilds = process.env.JOIN_CAMPAIGN_ALLOWED_GUILDS;
+    process.env.JOIN_CAMPAIGN_ALLOWED_GUILDS = "";
+    delete require.cache[joinServicePath];
+
+    let startedJob = null;
+    require.cache[campaignWorkerPath].exports.startWorker = async ({ job }) => {
+        startedJob = job;
+        return { workerPromise: Promise.resolve() };
+    };
+
+    try {
+        const freshJoinService = require("../features/joinCampaign/services/joinCampaignService");
+        const { getMode } = require("../features/joinCampaign/modes/modeRegistry");
+        const panelGuildId = "100000000000000001";
+        const panelChannelId = "200000000000000002";
+        const targetGuildId = "300000000000000003";
+        const targetGuild = {
+            id: targetGuildId,
+            name: "Target Server",
+            iconURL: () => null,
+            memberCount: 1,
+            members: {
+                me: { permissions: { has: () => true } },
+                fetch: async () => new Map()
+            }
+        };
+        const client = {
+            guilds: { cache: new Map([[targetGuildId, targetGuild]]) },
+            channels: { cache: new Map([[panelChannelId, { id: panelChannelId, guildId: panelGuildId }]]) },
+            users: { cache: new Map() }
+        };
+        const tokenManager = {
+            listAccessTokenCandidates: async () => [{ userId: "400000000000000004", tokenField: "oauth", guildId: "1" }]
+        };
+        const repository = {
+            createJob: (data) => data,
+            findPanelByChannelId: () => ({ channelId: panelChannelId, guildId: panelGuildId }),
+            savePanel: () => {},
+            updateJob: () => {}
+        };
+
+        const staged = await freshJoinService.stageCampaign({
+            client,
+            repository,
+            mode: getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId },
+            requestedAmount: 1,
+            startedByUserId: "500000000000000005",
+            guildId: panelGuildId,
+            channelId: panelChannelId,
+            tokenManager
+        });
+        assert.equal(staged.ok, true);
+
+        const started = await freshJoinService.confirmAndStartCampaign({
+            stageId: staged.stageId,
+            client,
+            repository,
+            tokenManager
+        });
+        assert.equal(started.ok, true);
+        assert.equal(startedJob.guildId, panelGuildId);
+        assert.equal(dispatched.length, 1);
+        const panelField = dispatched[0].fields.find((f) => f.name === "ตำแหน่งแผง");
+        assert.ok(panelField);
+        assert.ok(panelField.value.includes(`https://discord.com/channels/${panelGuildId}/${panelChannelId}`));
+    } finally {
+        if (prevAllowedGuilds !== undefined) process.env.JOIN_CAMPAIGN_ALLOWED_GUILDS = prevAllowedGuilds;
+        else delete process.env.JOIN_CAMPAIGN_ALLOWED_GUILDS;
+        require.cache[campaignWorkerPath].exports.startWorker = origStartWorker;
+        delete require.cache[joinServicePath];
+        webhooks.sendWebhookEvent = origSend;
     }
 });

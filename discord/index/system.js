@@ -52,6 +52,7 @@ const TOGGLE_COOLDOWN_MAX_KEYS = readFiniteInteger(process.env.TOGGLE_COOLDOWN_M
 //  📜  LOG CAPTURE — Ring Buffer (กัน RAM บวม)
 // ════════════════════════════════════════════════════════════════════════════
 function isMutedLogLine(line) {
+    const upperLine = String(line || "").toUpperCase();
     if (line.includes("[WEBHOOK]") || line.includes("ALERT delivery unavailable")) return true;
     if (line.includes("[SHADOW")) return true;
     if (
@@ -97,18 +98,18 @@ function isMutedLogLine(line) {
             line.includes("Automated backup exception:")
         )) ||
         (line.includes("[VERIFICATION]") && line.includes("maintenance failed:")) ||
-        (line.includes("[VerificationWebhook]") && (
+        (upperLine.includes("[VERIFICATIONWEBHOOK]") && (
             line.includes("Error recovering active job") ||
             line.includes("performStartupRecovery failed:") ||
             line.includes("Delivery failed for id=")
         )) ||
-        (line.includes("[VerificationWebhookManager]") && line.includes("Worker error for guild=")) ||
+        (upperLine.includes("[VERIFICATIONWEBHOOKMANAGER]") && line.includes("Worker error for guild=")) ||
         (line.includes("[OAUTH_MANAGER]") && line.includes("background sweep error:")) ||
         (line.includes("[COMMANDS]") && (
             line.includes("Slash command registration remains degraded") ||
             line.includes("Slash command registration could not start")
         )) ||
-        (line.includes("[JoinCampaign]") && (
+        (upperLine.includes("[JOINCAMPAIGN]") && (
             line.includes("ถูกกู้คืนเกินขีดจำกัด") ||
             line.includes("ไม่พบเซิร์ฟเวอร์ปลายทาง") ||
             line.includes("ไม่สามารถดึงรายชื่อสมาชิก") ||
@@ -150,6 +151,8 @@ const SUBSYSTEM_LABELS = Object.freeze({
     PANEL: "Panel",
     CLEAR: "Clear",
     VERIFY: "Verification",
+    VERIFICATIONWEBHOOK: "Verification Webhook",
+    VERIFICATIONWEBHOOKMANAGER: "Verification Webhook",
     OAUTH_MANAGER: "OAuth Manager",
     QUEST: "Quest",
     SCHEDULEDRUNNER: "Quest Scheduler",
@@ -313,24 +316,6 @@ function firstStackFrame(error) {
 
 function criticalFingerprint(type, error) {
     return [type, safeError(error), sanitizeLogText(firstStackFrame(error))].join("|");
-}
-
-function buildCriticalSummaryPayload(entry, cooldownMs) {
-    const windowSec = Math.round(cooldownMs / 1000);
-    return buildWebhookEventPayload({
-        target: "ALERT",
-        severity: "WARNING",
-        category: "SYSTEM",
-        code: `runtime.${entry.type}.repeated`,
-        state: "UPDATE",
-        title: "ข้อผิดพลาดระดับวิกฤตเกิดซ้ำ",
-        description: `\`\`\`\n${String(entry.message || "").slice(0, 800)}\n\`\`\``,
-        context: {
-            "ชนิด": entry.type,
-            "เกิดซ้ำ": `${entry.duplicates} ครั้ง`,
-            "ช่วงเวลา": `${windowSec} วินาที`
-        }
-    });
 }
 
 class CriticalAlertDispatcher {

@@ -76,17 +76,18 @@ channel routing, queues, reconciliation, and dashboard are not part of runtime.
 
 Webhook producers use a shared event envelope with a stable event code,
 category, severity, optional lifecycle state, impact, action, and bounded
-context. `WEBHOOK_LOG_URL` receives informational, successful, and recoverable
-warning events; `ALERT_WEBHOOK_URL` receives errors, critical failures, and
-events requiring Owner action. Duplicate fingerprints are isolated by target
-and summarized after a bounded window. Voice notifications distinguish an
-individual session outcome from an Owner-level system incident: reconnect,
-recovery, and terminal exhaustion stay in the session DM/Dashboard flow, while
-an unacknowledged database state transition reaches the action-required
-webhook. Join Campaign sends only start and finish summaries; live progress
-remains in the Owner Dashboard. When an event has a real Discord subject, its
-embed uses the relevant guild icon and/or account avatar; system-only events do
-not invent a profile image.
+context. `WEBHOOK_LOG_URL` receives operational command/activity logs and
+recoverable audit events; `ALERT_WEBHOOK_URL` receives errors, critical
+failures, action-required incidents, and system/gateway/memory/SQLite lifecycle
+alerts. Duplicate fingerprints are isolated by target and suppressed silently
+within a bounded cooldown window. Voice notifications distinguish an individual
+session outcome from an Owner-level system incident: reconnect, recovery, and
+terminal exhaustion stay in the session DM/Dashboard flow, while an
+unacknowledged database state transition reaches the action-required webhook.
+Join Campaign sends only start and finish summaries; live progress remains in
+the Owner Dashboard. When an event has a real Discord subject, its embed uses the
+relevant guild icon and/or account avatar, falling back to the bot profile
+avatar once initialized.
 
 Owner-only internal events preserve configured values without a fixed field,
 depth, array, or string-truncation boundary. A record beyond the safe setting
@@ -102,19 +103,19 @@ continuation payloads when one Discord message cannot hold the full event.
 │   ├── index.js                  single runtime entry
 │   ├── commands.js               slash command router facade
 │   ├── commands/                 19 slash commands & panel handlers
-│   ├── core/                     env, HTTP, feature flags, safe logging, webhooks, discordBuilders, discordMappings, dal/
-│   ├── tokens/                   Token Hub: coordinator/ + oauth/ + facades (tokenCoordinator.js, oauthTokenManager.js)
+│   ├── core/                     env, HTTP, feature flags, safe logging, webhooks, webhookFormatters, discordBuilders, discordMappings, dal/
+│   ├── tokens/                   Token Hub: coordinator/ (incl. tokenProfileHelper) + oauth/ + facades (tokenCoordinator.js, oauthTokenManager.js)
 │   ├── dm/                       shared DM design, volatile outage recovery, durable outbox, and retry
 │   ├── features/                 protection, role button, voiceAdmin, dmBroadcast, tokenChecker, joinCampaign/
 │   ├── guards/                   command/dashboard guards
 │   ├── index/                    Owner web/API modules, events/ subhandlers, memoryMonitor, crash shield (system.js)
 │   ├── logging/                  moderation cases and reconciliation
 │   ├── sessions/                 voice session helpers
-│   ├── quest/                    Discord Quest automation subsystem (engine, crypto, DM throttler, logs)
+│   ├── quest/                    Discord Quest automation subsystem (engine, crypto, DM throttler, questWebhookLogs, logs)
 │   ├── voiceWorker/              isolated Self-Client voice worker + sessionManager.js + runtime persistence
 │   ├── systemProvider.js & /     owner-locked provider & subsystem (digest-verified, do not edit without approval)
 │   ├── verification/             OAuth callback, owner guild workspace, models/, routes/, services/, utils/, views/
-│   └── tests/                    Node built-in tests (100 non-voice Discord test files + 21 voice/session test files)
+│   └── tests/                    Node built-in tests (101 non-voice Discord test files + 21 voice/session test files)
 ├── database/
 │   ├── index.js                  shared database lifecycle facade
 │   ├── mongo/                    MongoDB connection, models/, shared schemas
@@ -580,7 +581,7 @@ Do not commit real values.
 
 ## 11. Validation
 
-The project enforces zero-regression quality gates with 100% pass baseline across 2,039 automated tests (4 suites / 201 test files):
+The project enforces zero-regression quality gates with 100% pass baseline across 2,050 automated tests (4 suites / 202 test files):
 
 ```bash
 npm run check
@@ -590,7 +591,7 @@ npm audit --audit-level=high
 ```
 
 Individual test suites:
-- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (874 tests across 100 test files).
+- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (885 tests across 101 test files).
 - `npm run test:voice`: Voice worker, session manager, and voice cache tests (225 tests across 21 test files).
 - `npm run test:verification`: Single-process verification runtime and OAuth contracts (712 tests across 52 test files).
 - `npm run test:database`: SQLite and MongoDB persistence, telemetry, and recovery tests (228 tests across 28 test files).

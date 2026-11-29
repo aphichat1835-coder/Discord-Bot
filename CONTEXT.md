@@ -78,7 +78,7 @@ booleans only; detailed diagnostics remain behind Owner authentication.
 | Runtime orchestration & events | `discord/index.js`, `discord/index/system.js`, `discord/index/events/` |
 | Main HTTP APIs and health | `discord/index/server.js`, `discord/index/databaseRoutes.js`, `discord/index/joinCampaignRoutes.js`, `discord/index/voiceRoutes.js` |
 | Bot-control pages/auth | `discord/index/views.js`, `discord/index/viewStyles.js`, `discord/index/auth.js`, `discord/index/databaseCenterPage.js`, `discord/index/joinCampaignPage.js` |
-| Core utilities, DAL & Discord UI/mapping split | `discord/core/`, `discord/core/dal/`, `discord/core/discordBuilders.js`, `discord/core/discordMappings.js`, `discord/core/webhooks.js` |
+| Core utilities, DAL & Discord UI/mapping split | `discord/core/`, `discord/core/dal/`, `discord/core/discordBuilders.js`, `discord/core/discordMappings.js`, `discord/core/webhooks.js`, `discord/core/webhookFormatters.js` |
 | Command & dashboard guards | `discord/guards/commandGuards.js`, `discord/guards/dashboardGuards.js` |
 | Token Hub & Admin routes | `discord/index/adminRoutes.js`, `discord/tokens/index.js` |
 | Token Coordinator | `discord/tokens/coordinator/` (facade: `discord/tokens/tokenCoordinator.js`) |
@@ -98,7 +98,7 @@ booleans only; detailed diagnostics remain behind Owner authentication.
 | OAuth/IP/device/crypto helpers | `discord/verification/utils/` |
 | Verification management UI | `discord/verification/page.js`, `guildPage.js`, `ownerStyles.js`, `public/js/guild-dashboard.js` |
 | Public callback UI | `discord/verification/views/callback.html`, `public/css/`, `public/js/callback.js` |
-| Automated test suites | `discord/tests/` (121 files: 100 Discord + 21 Voice/Session), `verification-tests/` (52 files), `test/database/` (28 files) |
+| Automated test suites | `discord/tests/` (122 files: 101 Discord + 21 Voice/Session), `verification-tests/` (52 files), `test/database/` (28 files) |
 | Migration/guards & DB CLI | `scripts/`, `scripts/db/` |
 
 ## Public and Owner verification flow

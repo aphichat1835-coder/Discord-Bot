@@ -185,14 +185,21 @@ test("systemAlertForwarding: initLogCapture mutes normalized duplicate-alert lin
         console.error("[OAUTH_MANAGER] background sweep error: timeout");
         console.error("[WORKER] 💀 Max reconnect attempts (5) reached for sess_1. Aborting.");
         console.error("[BOOT] [❌ FAIL] [COMMANDS] Slash command registration could not start");
+        console.error("[VerificationWebhook] Error recovering active job job_1:", new Error("boom"));
+        console.error("[VerificationWebhook] performStartupRecovery failed:", new Error("boom"));
+        console.error("[VerificationWebhook] Delivery failed for id=deliv_1:", "500");
+        console.error("[VerificationWebhookManager] Worker error for guild=123:", new Error("boom"));
+        console.warn("[JoinCampaign] ⚠️ งาน job_1 ถูกกู้คืนเกินขีดจำกัด (5 ครั้ง)");
+        console.error("[JoinCampaign] ❌ ไม่สามารถกู้คืนงานเดิมได้:", "timeout");
 
         assert.equal(dispatched.length, 0, "Duplicate/per-session error lines must be muted after normalization");
 
-        // Must not steal [BOOT] as subsystem label, and [DB_SCHEDULER] must resolve to DATABASE
+        // Must not steal [BOOT] as subsystem label, and [DB_SCHEDULER] / [VerificationWebhook] must resolve clean labels
         console.error("[BOOT] [❌ FAIL] [ROUTES] Owner verification routes failed");
         console.error("[DB_SCHEDULER] ❌ WAL Checkpoint failed: SQLITE_BUSY");
+        console.error("[VerificationWebhook] Unexpected queue corruption detected");
 
-        assert.equal(dispatched.length, 2);
+        assert.equal(dispatched.length, 3);
 
         const bootEmbed = dispatched[0].embeds[0];
         assert.match(bootEmbed.title, /RUNTIME · ข้อผิดพลาด \(Routes\)/);
@@ -200,6 +207,9 @@ test("systemAlertForwarding: initLogCapture mutes normalized duplicate-alert lin
 
         const dbEmbed = dispatched[1].embeds[0];
         assert.match(dbEmbed.title, /DATABASE · ข้อผิดพลาด \(DB Scheduler\)/);
+
+        const verifyWebhookEmbed = dispatched[2].embeds[0];
+        assert.match(verifyWebhookEmbed.title, /VERIFICATION · ข้อผิดพลาด \(Verification Webhook\)/);
     } finally {
         console.error = origConsoleError;
         console.warn = origConsoleWarn;

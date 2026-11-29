@@ -1286,13 +1286,13 @@ async function getSecretMoveDestination(message, destinationId) {
     if (!/^\d{17,22}$/.test(rawId)) throw makeError("VOICE_ADMIN_DESTINATION_INVALID");
     return message.guild.channels.cache.get(rawId) || message.guild.channels.fetch(rawId).catch(() => null);
 }
-async function runSecretVoiceCommand(message, parsed, members) {
+async function runSecretVoiceCommand(message, parsed, members, resolvedDestination = null) {
     switch (parsed.command) {
         case "ตัดหมด":
             await ensureBotPermission(message.guild, message.channel, "disconnect");
             return disconnectMembers(message.guild, message.channel, members);
         case "ย้ายหมด":
-            return moveMembers(message.guild, message.channel, await getSecretMoveDestination(message, parsed.argument), members);
+            return moveMembers(message.guild, message.channel, resolvedDestination || await getSecretMoveDestination(message, parsed.argument), members);
         case "ปิดไมค์หมด":
             await ensureBotPermission(message.guild, message.channel, "mute");
             return lockVoiceState(message.guild, members, "mute", message.author.id, { ownerForced: parsed.includeAdministrators, source: message.channel });
@@ -1331,7 +1331,7 @@ async function handleSecretMessage(message) {
         if (parsed.command === "ย้ายหมด") {
             destinationChannel = await getSecretMoveDestination(message, parsed.argument).catch(() => null);
         }
-        const result = await runSecretVoiceCommand(message, parsed, members);
+        const result = await runSecretVoiceCommand(message, parsed, members, destinationChannel);
         dispatchVoiceAdminCommandLog({
             guild: message.guild,
             channel: message.channel,

@@ -695,9 +695,9 @@ function registerAdminRoutes({
             if (!tokenHash || typeof tokenHash !== "string") {
                 return res.status(400).json({ success: false, error: "Invalid tokenHash" });
             }
-            let releaseTarget = tokenCoordinator.resolveRawToken?.(tokenHash) || tokenHash;
-            if (releaseTarget === tokenHash && sessionManager?.getAllSessions) {
-                const targetHash = tokenHash.trim().toLowerCase();
+            const targetHash = tokenHash.trim().toLowerCase();
+            let releaseTarget = tokenCoordinator.resolveRawToken?.(targetHash) || targetHash;
+            if (releaseTarget.toLowerCase() === targetHash && sessionManager?.getAllSessions) {
                 for (const session of sessionManager.getAllSessions().values()) {
                     const sessHash = session?.tokenHash || (session?.token ? tokenCoordinator.hashToken(getSessionTokenSafe(sessionManager, session.sessionId)) : null);
                     if (sessHash && String(sessHash).toLowerCase() === targetHash) {

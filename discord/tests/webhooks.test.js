@@ -1105,5 +1105,39 @@ test("defaultBotProfile falls back on embeds without avatars and raw fields keep
     }
 });
 
+test("canonical LOG and ALERT fields preserve raw: true formatting without markdown escaping", () => {
+    const logPayload = buildWebhookEventPayload({
+        target: "LOG",
+        severity: "INFO",
+        category: "COMMAND",
+        code: "command.canonical_raw",
+        title: "ทดสอบ Canonical Raw",
+        fields: [
+            { name: "ผู้ดำเนินการ", value: "<@123456789012345678> · `User#0001` (`123456789012345678`)", inline: false, raw: true },
+            { name: "เซิร์ฟเวอร์", value: "**My Guild** (`987654321098765432`)", inline: true, raw: true }
+        ]
+    });
+    const logFields = logPayload.embeds[0].fields;
+    assert.equal(logFields[0].name, "ผู้ดำเนินการ");
+    assert.equal(logFields[0].value, "<@123456789012345678> · `User#0001` (`123456789012345678`)");
+    assert.equal(logFields[1].name, "เซิร์ฟเวอร์");
+    assert.equal(logFields[1].value, "**My Guild** (`987654321098765432`)");
+
+    const alertPayload = buildWebhookEventPayload({
+        target: "ALERT",
+        severity: "WARNING",
+        category: "RUNTIME",
+        code: "runtime.canonical_raw",
+        title: "ทดสอบ Alert Canonical Raw",
+        fields: [
+            { name: "รายละเอียด", value: "`timeout` at <@123456789012345678>", inline: false, raw: true },
+            { name: "แนะนำ", value: "[เปิดคู่มือ](https://discord.com/channels/123456789012345678)", inline: false, raw: true }
+        ]
+    });
+    const alertFields = alertPayload.embeds[0].fields;
+    assert.equal(alertFields[0].value, "[เปิดคู่มือ](https://discord.com/channels/123456789012345678)");
+    assert.equal(alertFields[1].value, "`timeout` at <@123456789012345678>");
+});
+
 
 
