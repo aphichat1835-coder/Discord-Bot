@@ -22,9 +22,8 @@ const {
 } = require("../core/discordMappings");
 
 test("Discord v14 split modules remove discordCompat.js cleanly", () => {
-    // nosemgrep -- fixed literal directory for module split assertion.
     // eslint-disable-next-line security/detect-non-literal-fs-filename
-    const coreFiles = fs.readdirSync(path.resolve(__dirname, "../core"));
+    const coreFiles = fs.readdirSync(path.resolve(__dirname, "../core")); // nosemgrep -- fixed literal directory for module split assertion.
     assert.equal(coreFiles.includes("discordCompat.js"), false);
     assert.equal(typeof AttachmentBuilder, "function");
     assert.equal(typeof MessageActionRow, "function");

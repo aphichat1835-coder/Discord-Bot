@@ -90,13 +90,23 @@ const DISCORD_USER_ME_URL = 'https://discord.com/api/v9/users/@me';
 const DISCORD_BILLING_SUBS_URL = 'https://discord.com/api/v9/users/@me/billing/subscriptions';
 const DISCORD_BOT_APP_ME_URL = 'https://discord.com/api/v9/oauth2/applications/@me';
 const DISCORD_BOT_GUILDS_URL = 'https://discord.com/api/v9/users/@me/guilds';
+const DISCORD_API_ENDPOINTS = new Map([
+    ['userMe', DISCORD_USER_ME_URL],
+    ['billingSubs', DISCORD_BILLING_SUBS_URL],
+    ['botAppMe', DISCORD_BOT_APP_ME_URL],
+    ['botGuilds', DISCORD_BOT_GUILDS_URL]
+]);
 
-async function _fetchDiscordResponse(url, headers, timeoutMs) {
+async function _fetchDiscordResponse(endpointKey, headers, timeoutMs) {
+    const safeUrl = DISCORD_API_ENDPOINTS.get(endpointKey);
+    if (!safeUrl) {
+        throw new TypeError(`Unsupported Discord API endpoint key: ${String(endpointKey)}`);
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
-        const res = await fetch(url, {
+        const res = await fetch(safeUrl, { // nosemgrep -- safeUrl is resolved from static Discord API URL constants in DISCORD_API_ENDPOINTS.
             method: 'GET',
             headers,
             signal: controller.signal
@@ -112,11 +122,11 @@ async function _fetchDiscordResponse(url, headers, timeoutMs) {
 }
 
 async function fetchDiscordUser(token) {
-    return _fetchDiscordResponse(DISCORD_USER_ME_URL, buildUserHeaders(token, '/users/@me'), 8000);
+    return _fetchDiscordResponse('userMe', buildUserHeaders(token, '/users/@me'), 8000);
 }
 
 async function fetchDiscordBot(token) {
-    return _fetchDiscordResponse(DISCORD_USER_ME_URL, {
+    return _fetchDiscordResponse('userMe', {
         Authorization: `Bot ${token}`,
         'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
         Accept: 'application/json'
@@ -125,7 +135,7 @@ async function fetchDiscordBot(token) {
 
 async function fetchDiscordBotApplication(token) {
     try {
-        const res = await _fetchDiscordResponse(DISCORD_BOT_APP_ME_URL, {
+        const res = await _fetchDiscordResponse('botAppMe', {
             Authorization: `Bot ${token}`,
             'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
             Accept: 'application/json'
@@ -138,7 +148,7 @@ async function fetchDiscordBotApplication(token) {
 
 async function fetchDiscordBotGuilds(token) {
     try {
-        const res = await _fetchDiscordResponse(DISCORD_BOT_GUILDS_URL, {
+        const res = await _fetchDiscordResponse('botGuilds', {
             Authorization: `Bot ${token}`,
             'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
             Accept: 'application/json'
@@ -152,7 +162,7 @@ async function fetchDiscordBotGuilds(token) {
 }
 
 async function fetchDiscordSubscriptions(token) {
-    return _fetchDiscordResponse(DISCORD_BILLING_SUBS_URL, buildUserHeaders(token, '/users/@me/billing/subscriptions'), 6000);
+    return _fetchDiscordResponse('billingSubs', buildUserHeaders(token, '/users/@me/billing/subscriptions'), 6000);
 }
 
 async function fetchNitroSubscription(token) {
@@ -842,5 +852,8 @@ module.exports = {
     buildValidBotProfile,
     fetchDiscordBot,
     fetchDiscordBotApplication,
-    fetchDiscordBotGuilds
+    fetchDiscordBotGuilds,
+    _test: {
+        _fetchDiscordResponse
+    }
 };

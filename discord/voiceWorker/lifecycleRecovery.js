@@ -181,7 +181,7 @@ async function resolveRecoveryClient(sessionId, session, tokenHash, deps = {}) {
 async function restoreRecoveryVoiceConnection(sessionId, tokenHash, session, deps = {}) {
     const connect = deps.connectToVoice;
     if (typeof connect !== "function") {
-        throw new Error("connectToVoice dependency is missing");
+        throw new TypeError("connectToVoice dependency is missing");
     }
     const markReady = deps.markReady || notifications.markReady;
     const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;

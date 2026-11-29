@@ -26,8 +26,11 @@ function dispatchDashboardVoiceStartedLog({
         const guildName = startedSession?.serverName || targetGuild?.name || targetGuildId;
         const channelName = startedSession?.voiceName || targetChannel?.name || targetChannelId;
         const voiceUrl = buildDiscordChannelUrl(targetGuildId, targetChannelId);
+        const channelLink = formatBlueLink(`#${channelName}`, voiceUrl);
         const accountLabel = getVoiceAccountLabel(startedSession);
         const accountId = startedSession?.accountId || null;
+        const accountIdSuffix = accountId ? ` (\`${accountId}\`)` : "";
+        const formattedToken = formatInlineCode(cleanedToken);
 
         sendWebhookEvent({
             target: "LOG",
@@ -35,12 +38,12 @@ function dispatchDashboardVoiceStartedLog({
             category: "VOICE",
             code: "voice.online.dashboard_started",
             title: "เปิดระบบออนช่องเสียง (Dashboard)",
-            description: `Owner Dashboard เปิดออนช่องเสียง ${formatBlueLink(`#${channelName}`, voiceUrl)}`,
+            description: `Owner Dashboard เปิดออนช่องเสียง ${channelLink}`,
             fields: [
                 { name: "ช่องทาง", value: "Owner Dashboard", inline: true, raw: true },
                 { name: "เซิร์ฟเวอร์", value: `**${guildName}** (\`${targetGuildId}\`)`, inline: true, raw: true },
-                { name: "ช่องเสียง", value: `${formatBlueLink(`#${channelName}`, voiceUrl)} (\`${targetChannelId}\`)`, inline: true, raw: true },
-                { name: "บัญชีที่ออน", value: `**${accountLabel}**${accountId ? ` (\`${accountId}\`)` : ""}\nToken: ${formatInlineCode(cleanedToken)}`, inline: false, raw: true }
+                { name: "ช่องเสียง", value: `${channelLink} (\`${targetChannelId}\`)`, inline: true, raw: true },
+                { name: "บัญชีที่ออน", value: `**${accountLabel}**${accountIdSuffix}\nToken: ${formattedToken}`, inline: false, raw: true }
             ],
             sourceIconUrl: getDiscordGuildIconUrl(targetGuild),
             thumbnailUrl: startedSession?.accountAvatar || getDiscordAvatarUrl(dashboardOwner)

@@ -433,6 +433,12 @@ async function handleModal(interaction, client, deps = {}) {
     return interaction.editReply({ content });
 }
 
+function formatVoiceOnlineSuccessLine(entry) {
+    const accountIdSuffix = entry.accountId ? ` (\`${entry.accountId}\`)` : "";
+    const formattedToken = formatInlineCode(entry.token);
+    return `${entry.index}. **${entry.accountLabel}**${accountIdSuffix} · ออนสำเร็จ ✅\nToken: ${formattedToken}`;
+}
+
 function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failures, lastStartedSession }) {
     try {
         const targetGuild = client?.guilds?.cache?.get?.(fields.serverId) || null;
@@ -440,12 +446,13 @@ function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failur
         const targetGuildName = lastStartedSession?.serverName || targetGuild?.name || fields.serverId;
         const targetVoiceName = lastStartedSession?.voiceName || targetChannel?.name || fields.voiceId;
         const voiceUrl = buildDiscordChannelUrl(fields.serverId, fields.voiceId);
+        const voiceLink = formatBlueLink(`#${targetVoiceName}`, voiceUrl);
         const panelUrl = interaction.message?.id
             ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
             : buildDiscordChannelUrl(interaction.guildId, interaction.channelId);
 
         const accountLines = [
-            ...successes.map((s) => `${s.index}. **${s.accountLabel}**${s.accountId ? ` (\`${s.accountId}\`)` : ""} · ออนสำเร็จ ✅\nToken: ${formatInlineCode(s.token)}`),
+            ...successes.map(formatVoiceOnlineSuccessLine),
             ...failures.map((f) => `${f.index}. ไม่สำเร็จ (${f.reason})\nToken: ${formatInlineCode(f.token)}`)
         ];
         const singleSuccessAvatar = successes.length === 1 && failures.length === 0 ? successes[0].accountAvatar : null;
@@ -456,11 +463,11 @@ function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failur
             category: "VOICE",
             code: "voice.online.started",
             title: "เปิดระบบออนช่องเสียง",
-            description: `<@${interaction.user.id}> สั่งออนช่องเสียง ${formatBlueLink(`#${targetVoiceName}`, voiceUrl)} (${successes.length}/${fields.tokens.length} บัญชี)`,
+            description: `<@${interaction.user.id}> สั่งออนช่องเสียง ${voiceLink} (${successes.length}/${fields.tokens.length} บัญชี)`,
             fields: [
                 { name: "ผู้สั่ง", value: `<@${interaction.user.id}> · \`${interaction.user.tag || interaction.user.id}\` (\`${interaction.user.id}\`)`, inline: false, raw: true },
                 { name: "เซิร์ฟเวอร์เป้าหมาย", value: `**${targetGuildName}** (\`${fields.serverId}\`)`, inline: true, raw: true },
-                { name: "ช่องเสียงเป้าหมาย", value: `${formatBlueLink(`#${targetVoiceName}`, voiceUrl)} (\`${fields.voiceId}\`)`, inline: true, raw: true },
+                { name: "ช่องเสียงเป้าหมาย", value: `${voiceLink} (\`${fields.voiceId}\`)`, inline: true, raw: true },
                 ...(panelUrl ? [{ name: "แผงที่กดสั่ง", value: formatBlueLink("เปิดห้องแผง /voice-online", panelUrl), inline: true, raw: true }] : []),
                 ...chunkLinesToRawFields(`บัญชีที่ออน (${accountLines.length} รายการ)`, accountLines)
             ],

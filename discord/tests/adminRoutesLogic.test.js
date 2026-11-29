@@ -614,3 +614,24 @@ test('registerAdminRoutes: quarantine release resolves raw token from sessionMan
     }
 });
 
+test('resolveQuarantineReleaseTarget resolves from coordinator first, then sessionManager, then returns hash', () => {
+    const { _test } = require('../index/adminRoutes');
+    const hash = 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890';
+    assert.equal(
+        _test.resolveQuarantineReleaseTarget({ resolveRawToken: () => 'raw-from-hub' }, null, hash),
+        'raw-from-hub'
+    );
+    assert.equal(
+        _test.resolveQuarantineReleaseTarget(
+            { resolveRawToken: () => hash, hashToken: () => hash },
+            { getAllSessions: () => new Map([['s1', { sessionId: 's1', token: 'enc' }]]), getSessionToken: () => 'raw-from-session' },
+            hash
+        ),
+        'raw-from-session'
+    );
+    assert.equal(
+        _test.resolveQuarantineReleaseTarget({ resolveRawToken: () => hash }, null, hash),
+        hash
+    );
+});
+

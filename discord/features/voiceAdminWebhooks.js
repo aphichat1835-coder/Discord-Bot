@@ -106,21 +106,32 @@ function formatVoiceAdminLogResultSummary(result) {
     return parts.join(" · ");
 }
 
+function formatChannelReference(channel, guildId) {
+    if (!channel?.id) return "ไม่ระบุห้อง";
+    const channelTitle = `#${channel.name || channel.id}`;
+    const channelUrl = guildId ? buildDiscordChannelUrl(guildId, channel.id) : null;
+    const channelLink = formatBlueLink(channelTitle, channelUrl);
+    return `${channelLink} (\`${channel.id}\`)`;
+}
+
+function formatVoiceAdminActorText(actor) {
+    if (!actor?.id) return "ไม่ระบุ";
+    const actorTag = actor.tag || actor.username || actor.id;
+    return `<@${actor.id}> · \`${actorTag}\` (\`${actor.id}\`)`;
+}
+
 function dispatchVoiceAdminCommandLog({ guild, channel, destination = null, actor, commandLabel, sourceType, result = null, errorDetail = null }) {
     try {
-        const guildUrl = guild?.id ? buildDiscordChannelUrl(guild.id, channel?.id) : null;
-        const channelText = channel?.id
-            ? `${formatBlueLink(`#${channel.name || channel.id}`, guildUrl)} (\`${channel.id}\`)`
-            : "ไม่ระบุห้อง";
+        const channelText = formatChannelReference(channel, guild?.id);
+        const actorMention = actor?.id ? `<@${actor.id}>` : "ผู้ดูแล";
         const fields = [
-            { name: "ผู้ใช้งาน", value: actor?.id ? `<@${actor.id}> · \`${actor.tag || actor.username || actor.id}\` (\`${actor.id}\`)` : "ไม่ระบุ", inline: false, raw: true },
+            { name: "ผู้ใช้งาน", value: formatVoiceAdminActorText(actor), inline: false, raw: true },
             { name: "คำสั่ง", value: `\`${commandLabel}\` (${sourceType})`, inline: true, raw: true },
             { name: "เซิร์ฟเวอร์", value: guild?.name ? `**${guild.name}** (\`${guild.id}\`)` : "ไม่ระบุ", inline: true, raw: true },
             { name: "ห้องเสียง", value: channelText, inline: true, raw: true }
         ];
         if (destination?.id && guild?.id) {
-            const destUrl = buildDiscordChannelUrl(guild.id, destination.id);
-            fields.push({ name: "ย้ายไปห้อง", value: `${formatBlueLink(`#${destination.name || destination.id}`, destUrl)} (\`${destination.id}\`)`, inline: true, raw: true });
+            fields.push({ name: "ย้ายไปห้อง", value: formatChannelReference(destination, guild.id), inline: true, raw: true });
         }
         if (result) {
             fields.push({ name: "ผลลัพธ์", value: formatVoiceAdminLogResultSummary(result), inline: true, raw: true });
@@ -135,7 +146,7 @@ function dispatchVoiceAdminCommandLog({ guild, channel, destination = null, acto
             category: "VOICE_ADMIN",
             code: outcome.code,
             title: outcome.title,
-            description: `${actor?.id ? `<@${actor.id}>` : "ผู้ดูแล"} เรียกใช้ \`${commandLabel}\` ใน ${channelText}`,
+            description: `${actorMention} เรียกใช้ \`${commandLabel}\` ใน ${channelText}`,
             fields,
             sourceIconUrl: getDiscordGuildIconUrl(guild),
             thumbnailUrl: getDiscordAvatarUrl(actor)

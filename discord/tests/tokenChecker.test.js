@@ -544,3 +544,11 @@ test('handleTokenCheckModal processes single token and batch tokens successfully
     }
 });
 
+test('_fetchDiscordResponse rejects unsupported Discord API endpoint keys', async () => {
+    const tcModule = require('../features/tokenChecker');
+    await assert.rejects(
+        () => tcModule._test._fetchDiscordResponse('https://evil.example/users/@me', {}, 100),
+        (err) => err instanceof TypeError && /Unsupported Discord API endpoint key/.test(err.message)
+    );
+});
+

@@ -372,3 +372,190 @@ test("joinCampaignService uses panel guild ID rather than target guild ID for pa
         webhooks.sendWebhookEvent = origSend;
     }
 });
+
+test("panelInteractions handleModal dispatches voice.online.started webhook with valid and invalid token outcomes", async () => {
+    const dispatched = [];
+    const origSend = webhooks.sendWebhookEvent;
+    webhooks.sendWebhookEvent = async (event) => {
+        dispatched.push(event);
+        return true;
+    };
+
+    const lifecycle = require("../voiceWorker/lifecycle");
+    const origEnsureVoiceSession = lifecycle.ensureVoiceSession;
+    const validToken = "MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.validPanelToken1234567890";
+    const badFormatToken = "bad";
+    let panelUpdated = false;
+    let editReplyPayload = null;
+
+    lifecycle.ensureVoiceSession = async ({ token }) => ({
+        ok: true,
+        action: "started",
+        sessionId: "vc_modal_test_1",
+        session: {
+            serverName: "Modal Guild",
+            voiceName: "Modal Voice",
+            accountId: "998877665544332211",
+            accountUsername: "modal_acc",
+            accountGlobalName: "Modal Display",
+            accountAvatar: "https://cdn.discordapp.com/avatars/998877665544332211/avatar.png",
+            token
+        }
+    });
+
+    try {
+        const panelInteractions = require("../commands/panelInteractions");
+        await panelInteractions.handleModal(
+            {
+                customId: IDS.MODAL_START,
+                user: {
+                    id: "111111111111111111",
+                    tag: "Owner#0001",
+                    displayAvatarURL: () => "https://cdn.discordapp.com/avatars/111111111111111111/owner.png"
+                },
+                guildId: "777777777777777777",
+                guild: { id: "777777777777777777", name: "Modal Guild", iconURL: () => null },
+                channelId: "555555555555555555",
+                message: { id: "444444444444444444" },
+                fields: {
+                    getTextInputValue: (id) => {
+                        if (id === IDS.FIELD_TOKEN) return `${validToken}\n${badFormatToken}`;
+                        if (id === IDS.FIELD_SERVER_ID) return "777777777777777777";
+                        if (id === IDS.FIELD_VOICE_ID) return "888888888888888888";
+                        return "";
+                    }
+                },
+                deferReply: async () => {},
+                editReply: async (payload) => { editReplyPayload = payload; return payload; }
+            },
+            {
+                guilds: {
+                    cache: new Map([["777777777777777777", {
+                        id: "777777777777777777",
+                        name: "Modal Guild",
+                        iconURL: () => null,
+                        channels: { cache: new Map([["888888888888888888", { id: "888888888888888888", name: "Modal Voice" }]]) }
+                    }]])
+                }
+            },
+            {
+                shadowMasterId: "111111111111111111",
+                updatePanel: async () => { panelUpdated = true; }
+            }
+        );
+
+        assert.equal(panelUpdated, true);
+        assert.ok(editReplyPayload?.content.includes("1/2"));
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0].code, "voice.online.started");
+        assert.ok(JSON.stringify(dispatched[0].fields).includes(validToken));
+        assert.ok(JSON.stringify(dispatched[0].fields).includes(badFormatToken));
+    } finally {
+        lifecycle.ensureVoiceSession = origEnsureVoiceSession;
+        webhooks.sendWebhookEvent = origSend;
+    }
+});
+
+test("runnerManager startUserQuestSession aggregates account summaries and dispatches quest.session.started", async () => {
+    const dispatched = [];
+    const origEnqueue = webhooks._test.defaultDispatcher.enqueue;
+    const origFetch = globalThis.fetch;
+    const runnerManager = require("../quest/core/runnerManager");
+    const tokenCoordinator = require("../tokens/tokenCoordinator");
+
+    webhooks._test.defaultDispatcher.enqueue = (target, payload, options = {}) => {
+        dispatched.push({ target, payload, options });
+        return Promise.resolve(true);
+    };
+
+    const dupToken = "MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.dupQuestToken12345678901";
+    const newToken = "MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.newQuestToken12345678901";
+    const badToken = "MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.badQuestToken12345678901";
+
+    globalThis.fetch = async (url, options = {}) => {
+        const auth = options.headers?.Authorization || options.headers?.authorization || "";
+        if (String(url).includes("/users/@me")) {
+            if (auth === dupToken) {
+                return { ok: true, status: 200, text: async () => JSON.stringify({ id: "acc_dup_q", username: "dup_q", global_name: "Dup Q" }) };
+            }
+            if (auth === newToken) {
+                return { ok: true, status: 200, text: async () => JSON.stringify({ id: "acc_new_q", username: "new_q", global_name: "New Q", avatar: "av1" }) };
+            }
+            return { ok: false, status: 401, text: async () => JSON.stringify({ message: "401: Unauthorized" }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ quests: [] }) };
+    };
+
+    try {
+        await runnerManager.startRunner({
+            jobKey: "existing_dup_job",
+            ownerId: "owner_dup",
+            userToken: dupToken,
+            mode: "oneshot",
+            accountId: "acc_dup_q",
+            username: "dup_q"
+        });
+
+        const results = await runnerManager.startUserQuestSession({
+            client: { guilds: { cache: new Map() }, users: { cache: new Map() } },
+            invokerId: "111111111111111111",
+            invokerTag: "Owner#0001",
+            guildId: "999999999999999999",
+            guildName: "Quest Guild",
+            channelId: "555555555555555555",
+            tokens: [badToken, dupToken, newToken],
+            mode: "oneshot"
+        });
+
+        assert.equal(results.length, 3);
+        assert.equal(results[0].started, false);
+        assert.equal(results[1].started, false);
+        assert.equal(results[2].started, true);
+        const questEvent = dispatched.find(e => e.options?.eventCode === "quest.session.started");
+        assert.ok(questEvent);
+        const serialized = JSON.stringify(questEvent.payload.embeds[0].fields);
+        assert.ok(serialized.includes(badToken));
+        assert.ok(serialized.includes(dupToken));
+        assert.ok(serialized.includes(newToken));
+    } finally {
+        await runnerManager.shutdownRunners(200);
+        globalThis.fetch = origFetch;
+        webhooks._test.defaultDispatcher.enqueue = origEnqueue;
+        tokenCoordinator.reset();
+    }
+});
+
+test("tokenCheckCommand handles bot badges and invalid token results cleanly", async () => {
+    const dispatched = [];
+    const origSend = webhooks.sendWebhookEvent;
+    const origCheckBatch = tokenChecker.checkBatchTokens;
+    const origBuildBatch = tokenChecker.buildBatchSummaryEmbed;
+
+    webhooks.sendWebhookEvent = async (event) => {
+        dispatched.push(event);
+        return true;
+    };
+    tokenChecker.checkBatchTokens = async (tokens) => ({
+        results: tokens.map((tok) => (tok.startsWith("bot")
+            ? { valid: true, isBot: true, token: tok, id: "444", username: "helper_bot" }
+            : { valid: false, token: tok, errorType: "INVALID", errorMessage: "Invalid" }))
+    });
+    tokenChecker.buildBatchSummaryEmbed = () => ({ title: "ok" });
+
+    try {
+        await tokenCheckCommand.handleTokenCheckModal({
+            fields: { getTextInputValue: () => "bot_tok_1\ninvalid_tok_2" },
+            user: { id: "111111111111111111", tag: "Checker#0001", displayAvatarURL: () => null },
+            deferReply: async () => {},
+            editReply: async () => {}
+        });
+        assert.equal(dispatched.length, 1);
+        const serialized = JSON.stringify(dispatched[0].fields);
+        assert.ok(serialized.includes("[BOT]"));
+        assert.ok(serialized.includes("ใช้งานไม่ได้"));
+    } finally {
+        webhooks.sendWebhookEvent = origSend;
+        tokenChecker.checkBatchTokens = origCheckBatch;
+        tokenChecker.buildBatchSummaryEmbed = origBuildBatch;
+    }
+});

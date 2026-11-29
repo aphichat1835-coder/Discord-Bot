@@ -506,3 +506,75 @@ test('fetchTokenProfileLive keeps abort deadline active while reading response b
     }
 });
 
+test('tokenProfileHelper handles bot fallback, Nitro categories, avatar URLs, and account fields', async () => {
+    const {
+        fetchTokenProfileLive,
+        resolveDiscordUserAvatarUrl,
+        buildTokenAccountFields
+    } = require('../tokens/coordinator/tokenProfileHelper');
+    const originalFetch = global.fetch;
+
+    assert.equal(await fetchTokenProfileLive('invalid'), null);
+    assert.equal(resolveDiscordUserAvatarUrl(null), null);
+    assert.equal(
+        resolveDiscordUserAvatarUrl({ id: '123456789012345678', avatar: 'a_animated' }),
+        'https://cdn.discordapp.com/avatars/123456789012345678/a_animated.gif?size=256'
+    );
+    assert.equal(
+        resolveDiscordUserAvatarUrl({ id: '123456789012345678', avatar: 'static_hash' }),
+        'https://cdn.discordapp.com/avatars/123456789012345678/static_hash.png?size=256'
+    );
+    assert.equal(
+        resolveDiscordUserAvatarUrl({ id: 'not-a-bigint' }),
+        'https://cdn.discordapp.com/embed/avatars/0.png'
+    );
+
+    const hashOnly = 'a'.repeat(64);
+    const hashFields = buildTokenAccountFields(hashOnly, null, [
+        { name: 'Note', value: 'kept', inline: true },
+        { name: 'Empty', value: '' }
+    ]);
+    assert.equal(hashFields.length, 2);
+    assert.match(hashFields[0].name, /Token Hash/);
+    assert.equal(hashFields[1].name, 'Note');
+
+    try {
+        // 1. 401 on User endpoint -> falls back to Bot token
+        global.fetch = async (_url, opts) => {
+            const auth = opts?.headers?.Authorization || '';
+            if (auth.startsWith('Bot ')) {
+                return { ok: true, status: 200, json: async () => ({ id: '555', username: 'BotAcc', bot: true }) };
+            }
+            return { ok: false, status: 401 };
+        };
+        const botProfile = await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.botFallbackToken1234567');
+        assert.equal(botProfile.isBot, true);
+        assert.equal(botProfile.nitroPlan, 'Bot Account');
+        assert.equal(botProfile.category, 'bot');
+
+        // 2. Nitro Classic (1), Boost (2), Basic (3), and non-401 error
+        for (const [premiumType, expectedPlan, expectedCategory] of [
+            [1, 'Nitro Classic', 'nitro'],
+            [2, 'Nitro (Boost)', 'boost'],
+            [3, 'Nitro Basic', 'nitro']
+        ]) {
+            global.fetch = async () => ({
+                ok: true,
+                status: 200,
+                json: async () => ({ id: '777', username: 'NitroAcc', premium_type: premiumType })
+            });
+            const p = await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.nitroCheckToken12345678');
+            assert.equal(p.nitroPlan, expectedPlan);
+            assert.equal(p.category, expectedCategory);
+        }
+
+        global.fetch = async () => ({ ok: false, status: 403 });
+        assert.equal(await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.forbiddenToken123456789'), null);
+
+        global.fetch = async () => { throw new Error('network down'); };
+        assert.equal(await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.networkErrorToken123456'), null);
+    } finally {
+        global.fetch = originalFetch;
+    }
+});
+

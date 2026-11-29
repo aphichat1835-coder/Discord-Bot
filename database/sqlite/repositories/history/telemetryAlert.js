@@ -27,7 +27,9 @@ function notifyBufferDropped(repoName, dropCount, maxCap, totalDropped) {
                 { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
             ]
         }).catch(() => {});
-    } catch (_) {}
+    } catch (_) {
+        // Best-effort alert webhook dispatch for telemetry buffer drop
+    }
 }
 
 function notifyP1Dropped(repoName, p1DropCount, totalDropped) {
@@ -53,7 +55,9 @@ function notifyP1Dropped(repoName, p1DropCount, totalDropped) {
                 { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
             ]
         }).catch(() => {});
-    } catch (_) {}
+    } catch (_) {
+        // Best-effort alert webhook dispatch for telemetry buffer drop
+    }
 }
 
 function formatAlertDetails(details) {

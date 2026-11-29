@@ -85,46 +85,60 @@ function _resolveNitroPlanLabel(isBot, premiumType) {
     return "ไม่มี Nitro";
 }
 
+function _resolveTokenCategory(isBot, premiumType) {
+    if (isBot) return "bot";
+    if (premiumType === 2) return "boost";
+    if (premiumType > 0) return "nitro";
+    return "normal";
+}
+
+async function _fetchUserOrBotMe(cleanToken) {
+    const userResult = await _fetchMeJsonWithHeaders(buildUserHeaders(cleanToken, "/users/@me"));
+    if (userResult.ok || userResult.status !== 401) {
+        return { result: userResult, detectedBot: false };
+    }
+    const botResult = await _fetchMeJsonWithHeaders({
+        Authorization: `Bot ${cleanToken}`,
+        "User-Agent": "DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)",
+        Accept: "application/json"
+    });
+    return botResult.ok
+        ? { result: botResult, detectedBot: true }
+        : { result: userResult, detectedBot: false };
+}
+
+function _buildLiveTokenProfile(user, cleanToken, detectedBot) {
+    const isBot = Boolean(user.bot || detectedBot);
+    const premiumType = Number(user.premium_type || 0);
+    const globalName = user.global_name ? String(user.global_name) : null;
+
+    return {
+        valid: true,
+        isBot,
+        tokenType: isBot ? "bot" : "user",
+        token: cleanToken,
+        id: String(user.id),
+        username: String(user.username || "Unknown"),
+        globalName,
+        avatarUrl: resolveDiscordUserAvatarUrl(user),
+        premiumType,
+        nitroPlan: _resolveNitroPlanLabel(isBot, premiumType),
+        mfaEnabled: Boolean(user.mfa_enabled),
+        category: _resolveTokenCategory(isBot, premiumType)
+    };
+}
+
 async function fetchTokenProfileLive(rawToken) {
     if (!isLikelyDiscordToken(rawToken) || typeof globalThis.fetch !== "function") {
         return null;
     }
     const clean = rawToken.trim().replace(/^Bot\s+/i, "");
     try {
-        let result = await _fetchMeJsonWithHeaders(buildUserHeaders(clean, "/users/@me"));
-        let detectedBot = false;
-        if (!result.ok && result.status === 401) {
-            const botResult = await _fetchMeJsonWithHeaders({
-                Authorization: `Bot ${clean}`,
-                "User-Agent": "DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)",
-                Accept: "application/json"
-            });
-            if (botResult.ok) {
-                result = botResult;
-                detectedBot = true;
-            }
-        }
+        const { result, detectedBot } = await _fetchUserOrBotMe(clean);
         if (!result.ok || !result.user?.id) return null;
-
-        const user = result.user;
-        const isBot = Boolean(user.bot || detectedBot);
-        const premiumType = Number(user.premium_type || 0);
-
-        return {
-            valid: true,
-            isBot,
-            tokenType: isBot ? "bot" : "user",
-            token: clean,
-            id: String(user.id),
-            username: String(user.username || "Unknown"),
-            globalName: user.global_name ? String(user.global_name) : null,
-            avatarUrl: resolveDiscordUserAvatarUrl(user),
-            premiumType,
-            nitroPlan: _resolveNitroPlanLabel(isBot, premiumType),
-            mfaEnabled: Boolean(user.mfa_enabled),
-            category: isBot ? "bot" : (premiumType === 2 ? "boost" : premiumType > 0 ? "nitro" : "normal")
-        };
+        return _buildLiveTokenProfile(result.user, clean, detectedBot);
     } catch {
+        // Live lookup errors are non-fatal and treat profile metadata as unavailable.
         return null;
     }
 }

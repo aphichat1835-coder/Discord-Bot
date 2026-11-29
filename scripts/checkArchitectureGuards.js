@@ -43,25 +43,23 @@ function resolveRepositoryPath(relativePath) {
 
 function pathExists(relativePath) {
     const resolved = resolveRepositoryPath(relativePath);
-    // nosemgrep -- resolveRepositoryPath enforces REPOSITORY_ROOT containment.
     // eslint-disable-next-line security/detect-non-literal-fs-filename
-    return fs.existsSync(resolved);
+    return fs.existsSync(resolved); // nosemgrep -- resolveRepositoryPath enforces REPOSITORY_ROOT containment.
 }
 
 function readText(relativePath) {
     const resolved = resolveRepositoryPath(relativePath);
-    // nosemgrep -- resolveRepositoryPath constrains reads strictly beneath REPOSITORY_ROOT.
     // eslint-disable-next-line security/detect-non-literal-fs-filename
-    return fs.readFileSync(resolved, "utf8");
+    return fs.readFileSync(resolved, "utf8"); // nosemgrep -- resolveRepositoryPath constrains reads strictly beneath REPOSITORY_ROOT.
 }
 
 function walkJavaScriptFiles(rootDirectory, { includeTests = false } = {}) {
     const resolvedDir = resolveRepositoryPath(rootDirectory);
     if (!pathExists(rootDirectory)) return [];
     const normalizedRoot = rootDirectory.replaceAll("\\", "/");
-    // nosemgrep -- resolvedDir is verified inside REPOSITORY_ROOT.
     // eslint-disable-next-line security/detect-non-literal-fs-filename
-    return fs.readdirSync(resolvedDir, { withFileTypes: true }).flatMap(entry => {
+    const entries = fs.readdirSync(resolvedDir, { withFileTypes: true }); // nosemgrep -- resolvedDir is verified inside REPOSITORY_ROOT.
+    return entries.flatMap(entry => {
         const relative = `${normalizedRoot}/${entry.name}`;
         if (relative === "discord/systemProvider" || relative.includes("/node_modules") || relative.includes("/coverage")) {
             return [];
@@ -180,7 +178,7 @@ function main() {
     console.log("[ARCHITECTURE] module split, self-client isolation, SQL layer boundary, and file-size guards verified.");
 }
 
-if (require.main === module) main();
+if (require.main === module) main(); // NOSONAR -- Node.js CommonJS entry-point guard; S3403 false positive.
 
 module.exports = {
     LEGACY_LARGE_FILE_CEILINGS,
@@ -188,5 +186,9 @@ module.exports = {
     checkCommandDatabaseBoundary,
     checkProductionBoundaries,
     checkRemovedCompatModule,
-    checkSplitCompatFiles
+    checkSplitCompatFiles,
+    countLines,
+    main,
+    pathExists,
+    resolveRepositoryPath
 };

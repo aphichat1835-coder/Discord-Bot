@@ -302,6 +302,21 @@ async function handleApprovedGuildKick({
     }
 }
 
+function resolveQuarantineReleaseTarget(tokenCoordinator, sessionManager, targetHash) {
+    const resolved = tokenCoordinator.resolveRawToken?.(targetHash) || targetHash;
+    if (resolved.toLowerCase() !== targetHash || !sessionManager?.getAllSessions) {
+        return resolved;
+    }
+    for (const session of sessionManager.getAllSessions().values()) {
+        const sessHash = session?.tokenHash || (session?.token ? tokenCoordinator.hashToken(getSessionTokenSafe(sessionManager, session.sessionId)) : null);
+        if (sessHash && String(sessHash).toLowerCase() === targetHash) {
+            const decrypted = getSessionTokenSafe(sessionManager, session.sessionId);
+            if (decrypted) return decrypted;
+        }
+    }
+    return resolved;
+}
+
 function registerAdminRoutes({
     app,
     express,
@@ -696,19 +711,7 @@ function registerAdminRoutes({
                 return res.status(400).json({ success: false, error: "Invalid tokenHash" });
             }
             const targetHash = tokenHash.trim().toLowerCase();
-            let releaseTarget = tokenCoordinator.resolveRawToken?.(targetHash) || targetHash;
-            if (releaseTarget.toLowerCase() === targetHash && sessionManager?.getAllSessions) {
-                for (const session of sessionManager.getAllSessions().values()) {
-                    const sessHash = session?.tokenHash || (session?.token ? tokenCoordinator.hashToken(getSessionTokenSafe(sessionManager, session.sessionId)) : null);
-                    if (sessHash && String(sessHash).toLowerCase() === targetHash) {
-                        const decrypted = getSessionTokenSafe(sessionManager, session.sessionId);
-                        if (decrypted) {
-                            releaseTarget = decrypted;
-                            break;
-                        }
-                    }
-                }
-            }
+            const releaseTarget = resolveQuarantineReleaseTarget(tokenCoordinator, sessionManager, targetHash);
             const released = tokenCoordinator.releaseQuarantine(releaseTarget, { releasedBy: "Owner Dashboard" });
             res.json({ success: true, released });
         } catch (e) {
@@ -747,6 +750,7 @@ module.exports = {
         persistCommandToggle,
         recordCommandToggleAudit,
         handleCommandToggle,
-        handleApprovedGuildKick
+        handleApprovedGuildKick,
+        resolveQuarantineReleaseTarget
     }
 };

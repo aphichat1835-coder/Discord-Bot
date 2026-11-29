@@ -289,7 +289,7 @@ async function runEmergencyCleanup({ monitorConfig, voiceWorker, sessionManager 
             "เพดาน": `${monitorConfig.criticalMb} MB`,
             ...(cleanupError ? { "สาเหตุ": cleanupError.message || "unknown" } : {})
         },
-        dedupeKey: "memory-emergency-cleanup",
+        dedupeKey: cleanupError ? "memory-emergency-cleanup-failed" : "memory-emergency-cleanup",
         dedupeMs: 15 * 60 * 1000
     }).catch(() => {});
 }

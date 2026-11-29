@@ -326,4 +326,75 @@ test("moderation buildClearResultEmbed includes timeout field even when deleted 
     );
     const fields = embed.toJSON().fields || [];
     assert.ok(fields.some(f => f.name.includes("หยุดตามกรอบเวลา")));
+
+    const noFetchTimeoutEmbed = moderation._test.buildClearResultEmbed(
+        { channel: { id: "ch_zero_nofetch" } },
+        { requested: 50, fetched: 0, deleted: 0, failed: 0, timedOut: true }
+    );
+    assert.match(noFetchTimeoutEmbed.toJSON().description, /ก่อนเริ่มลบข้อความ/);
+
+    const partialTimeoutEmbed = moderation._test.buildClearResultEmbed(
+        { channel: { id: "ch_partial_timeout" } },
+        { requested: 50, fetched: 3, deleted: 2, failed: 1, timedOut: true }
+    );
+    assert.equal(partialTimeoutEmbed.toJSON().fields.length, 2);
+});
+
+test("moderation deleteMessagesIndividually stops on deadline across chunks and records failures", async () => {
+    const now = Date.now();
+    const res = await moderation._test.deleteMessagesIndividually(
+        [
+            { id: "m1", delete: async () => {} },
+            { id: "m2", delete: async () => { throw new Error("fail delete"); } },
+            { id: "m3", delete: async () => {} }
+        ],
+        { batchSize: 2, delayMs: 25, deadlineMs: now + 10 }
+    );
+    assert.equal(res.deleted, 1);
+    assert.equal(res.failed, 1);
+    assert.equal(res.timedOut, true);
+});
+
+test("moderation handleClear reports failed count in success webhook when partial deletion occurs", async () => {
+    const webhooks = require("../core/webhooks");
+    const origEnqueue = webhooks._test.defaultDispatcher.enqueue;
+    const dispatched = [];
+    webhooks._test.defaultDispatcher.enqueue = (target, payload, options = {}) => {
+        dispatched.push({ target, payload, options });
+        return Promise.resolve(true);
+    };
+
+    let editPayload = null;
+    try {
+        await moderation.handle({
+            commandName: "clear",
+            channel: {
+                id: "ch_partial_hook",
+                messages: {
+                    fetch: async () => [
+                        { id: "m1", createdTimestamp: Date.now() - 20 * 24 * 60 * 60 * 1000, delete: async () => {} },
+                        { id: "m2", createdTimestamp: Date.now() - 20 * 24 * 60 * 60 * 1000, delete: async () => { throw new Error("50013"); } }
+                    ]
+                }
+            },
+            member: { permissions: { has: () => true } },
+            options: { getInteger: (n) => (n === "amount" ? 2 : null) },
+            guild: {
+                id: "guild_partial",
+                name: "Partial Guild",
+                iconURL: () => null,
+                members: { me: { permissionsIn: () => ({ has: () => true }) } }
+            },
+            user: { id: "u_mod", tag: "Mod#0001" },
+            reply: async () => {},
+            deferReply: async () => {},
+            editReply: async (p) => { editPayload = p; return p; }
+        });
+        assert.ok(editPayload);
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0].options.eventCode, "moderation.clear");
+        assert.match(dispatched[0].payload.embeds[0].description, /ลบไม่ได้ 1/);
+    } finally {
+        webhooks._test.defaultDispatcher.enqueue = origEnqueue;
+    }
 });

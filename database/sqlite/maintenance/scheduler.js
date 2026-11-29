@@ -219,7 +219,9 @@ async function runAutoBackup() {
                         { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
                     ]
                 }).catch(() => {});
-            } catch (_) {}
+            } catch (_) {
+                // Best-effort alert webhook dispatch during backup failure reporting
+            }
         }
     } catch (err) {
         diagnostics.backup.lastStatus = "error";
@@ -239,7 +241,9 @@ async function runAutoBackup() {
                     { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
                 ]
             }).catch(() => {});
-        } catch (_) {}
+        } catch (_) {
+            // Best-effort alert webhook dispatch during backup exception reporting
+        }
     } finally {
         diagnostics.backup.lastDurationMs = Date.now() - start;
         isBackupRunning = false;

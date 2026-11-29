@@ -6,7 +6,7 @@ const GuildConfig = require("../../models/GuildConfig");
 const VerifyLog = require("../../models/VerifyLog");
 const OAuthUser = require("../../models/OAuthUser");
 const { verificationWebhookRepository } = require("../../../../database/sqlite/repositories/core/VerificationWebhookRepository");
-const { validateWebhookUrl, sendWebhookEvent } = require("../../../core/webhooks");
+const { DISCORD_WEBHOOK_HOSTS, validateWebhookUrl, sendWebhookEvent } = require("../../../core/webhooks");
 const { decryptToken, decryptIP } = require("../../utils/crypto");
 
 const alertDedupMap = new Map();
@@ -641,12 +641,37 @@ async function _handleWebhook429(webhookUrl, body, retryAfterSeconds, attempt) {
     throw new Error(`rate_limited_retry_exhausted:${retryAfterSeconds}`);
 }
 
+function assertSafeWebhookTargetUrl(webhookUrl) {
+    let parsed;
+    try {
+        parsed = new URL(String(webhookUrl || "").trim());
+    } catch {
+        const err = new Error("invalid_webhook_url");
+        err.code = "invalid_webhook_url";
+        throw err;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    const validPath = /^\/api(?:\/v\d+)?\/webhooks\/[^/]+\/[^/]+$/.test(parsed.pathname);
+    if (
+        parsed.protocol !== "https:" ||
+        !DISCORD_WEBHOOK_HOSTS.has(hostname) ||
+        Boolean(parsed.username || parsed.password) ||
+        !validPath
+    ) {
+        const err = new Error("disallowed_webhook_url");
+        err.code = "disallowed_webhook_url";
+        throw err;
+    }
+    return parsed.toString();
+}
+
 /**
  * Sends a single webhook message with automatic 429 retry backoff and fetch timeout.
  */
 async function postWebhookMessage(webhookUrl, body, attempt = 1) {
+    const safeWebhookUrl = assertSafeWebhookTargetUrl(webhookUrl);
     const now = Date.now();
-    const backoffUntil = urlBackoffUntil.get(webhookUrl);
+    const backoffUntil = urlBackoffUntil.get(safeWebhookUrl);
     if (backoffUntil && backoffUntil > now) {
         const waitMs = Math.min(60000, backoffUntil - now);
         await sleep(waitMs);
@@ -659,7 +684,7 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
 
     let retryAfterSeconds = null;
     try {
-        const res = await fetch(webhookUrl, {
+        const res = await fetch(safeWebhookUrl, { // nosemgrep -- safeWebhookUrl is validated for HTTPS, official Discord webhook hosts, no credentials, and webhook path.
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -690,10 +715,10 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
     }
 
     if (retryAfterSeconds !== null) {
-        return _handleWebhook429(webhookUrl, body, retryAfterSeconds, attempt);
+        return _handleWebhook429(safeWebhookUrl, body, retryAfterSeconds, attempt);
     }
 
-    urlBackoffUntil.delete(webhookUrl);
+    urlBackoffUntil.delete(safeWebhookUrl);
     return true;
 }
 
@@ -710,7 +735,12 @@ function isPermanentWebhookError(err) {
     if (status && [400, 401, 403, 404, 405, 410].includes(status)) {
         return true;
     }
-    if (err.code === "destination_changed_during_delivery" || err.message === "destination_changed_during_delivery") {
+    if (
+        err.code === "destination_changed_during_delivery" ||
+        err.message === "destination_changed_during_delivery" ||
+        err.code === "invalid_webhook_url" ||
+        err.code === "disallowed_webhook_url"
+    ) {
         return true;
     }
     return false;

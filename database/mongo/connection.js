@@ -57,7 +57,9 @@ mongoose.connection.on("connected", () => {
                 dedupeKey: `mongo-connection-restored:${incidentId}`,
                 dedupeMs: 60 * 1000
             }).catch(() => {});
-        } catch (_) {}
+        } catch (_) {
+            // Best-effort alert webhook dispatch; must not interrupt MongoDB lifecycle listener
+        }
     } else if (isReconnected) {
         currentMongoIncidentId = 0;
     }
@@ -92,7 +94,9 @@ mongoose.connection.on("disconnected", () => {
                 dedupeKey: "mongo-connection-lost",
                 dedupeMs: 5 * 60 * 1000
             }).catch(() => {});
-        } catch (_) {}
+        } catch (_) {
+            // Best-effort alert webhook dispatch; must not interrupt MongoDB disconnect listener
+        }
     }
 });
 
@@ -125,7 +129,9 @@ mongoose.connection.on("error", (err) => {
                 dedupeKey: "mongo-connection-error",
                 dedupeMs: 5 * 60 * 1000
             }).catch(() => {});
-        } catch (_) {}
+        } catch (_) {
+            // Best-effort alert webhook dispatch; must not interrupt MongoDB disconnect listener
+        }
     }
 });
 

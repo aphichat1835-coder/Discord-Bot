@@ -555,7 +555,7 @@ function appendAlertCanonicalFields(fields, event, state, extractCanonicalField)
 
     // Only emit explicit สถานะ if the caller included it in fields/context, avoiding noisy OPEN/RESOLVED boilerplate
     const explicitStateField = extractCanonicalField("สถานะ", null);
-    if (explicitStateField && explicitStateField.value) {
+    if (explicitStateField?.value) {
         const normalizedState = normalizeEventToken(explicitStateField.value, "");
         const displayState = EVENT_STATE_LABELS[normalizedState] || explicitStateField.value;
         appendEventField(fields, "สถานะ", displayState, explicitStateField.inline ?? true, explicitStateField.raw === true);
@@ -647,10 +647,10 @@ function resolveEventTimestamp(value) {
     return Number.isNaN(timestamp.getTime()) ? new Date() : timestamp;
 }
 
-function buildEventAuthor(target, sourceIconUrl, { severity = "INFO", state = null } = {}) {
+function buildEventAuthor(target, sourceIconUrl, { severity = "INFO", state = "" } = {}) {
     let targetLabel = "บันทึกระบบ";
     if (target === "ALERT") {
-        if (state === "RESOLVED" || severity === "SUCCESS") {
+        if (String(state || "") === "RESOLVED" || severity === "SUCCESS") {
             targetLabel = "ระบบกลับมาปกติ";
         } else if (severity === "CRITICAL") {
             targetLabel = "แจ้งเตือนด่วน";

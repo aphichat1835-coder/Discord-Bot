@@ -1,6 +1,7 @@
 'use strict';
 
-const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require('../../core/webhooks');
+const webhooks = require('../../core/webhooks');
+const { getDiscordAvatarUrl, getDiscordGuildIconUrl } = webhooks;
 const {
     buildDiscordChannelUrl,
     formatBlueLink,
@@ -49,7 +50,7 @@ function dispatchQuestSessionStartedLog({
     const validAccountCount = accountSummaries.filter((a) => a.accountId).length;
     const resolvedInvokerAvatar = invokerAvatarUrl || getDiscordAvatarUrl(client?.users?.cache?.get?.(invokerId));
 
-    sendWebhookEvent({
+    webhooks.sendWebhookEvent({
         target: 'LOG',
         severity: startedCount > 0 ? 'INFO' : 'WARNING',
         category: 'QUEST',

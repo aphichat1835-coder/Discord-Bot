@@ -2171,6 +2171,41 @@ test("Webhook Manager & Delivery Engine Integration Suite", async (t) => {
     });
 });
 
+test("postWebhookMessage enforces Discord HTTPS webhook allowlist before fetch", async () => {
+    const originalFetch = global.fetch;
+    let fetchCalled = false;
+    global.fetch = async () => {
+        fetchCalled = true;
+        return { ok: true, status: 204 };
+    };
+
+    try {
+        await assert.rejects(
+            () => postWebhookMessage("not-a-valid-url", { content: "hi" }),
+            (err) => err.code === "invalid_webhook_url" && isPermanentWebhookError(err) === true
+        );
+        await assert.rejects(
+            () => postWebhookMessage("https://evil.example/api/webhooks/1/2", { content: "hi" }),
+            (err) => err.code === "disallowed_webhook_url" && isPermanentWebhookError(err) === true
+        );
+        await assert.rejects(
+            () => postWebhookMessage("http://discord.com/api/webhooks/1/2", { content: "hi" }),
+            (err) => err.code === "disallowed_webhook_url"
+        );
+        await assert.rejects(
+            () => postWebhookMessage("https://user:pass@discord.com/api/webhooks/1/2", { content: "hi" }),
+            (err) => err.code === "disallowed_webhook_url"
+        );
+        await assert.rejects(
+            () => postWebhookMessage("https://discord.com/api/v10/users/@me", { content: "hi" }),
+            (err) => err.code === "disallowed_webhook_url"
+        );
+        assert.equal(fetchCalled, false, "fetch must not be invoked for invalid or disallowed webhook targets");
+    } finally {
+        global.fetch = originalFetch;
+    }
+});
+
 
 
 

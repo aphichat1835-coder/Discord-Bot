@@ -63,6 +63,17 @@ async function safeClearEditReply(interaction, payload) {
     }
 }
 
+async function _deleteChunkAndCount(chunk) {
+    const results = await Promise.allSettled(chunk.map(msg => msg.delete()));
+    let deleted = 0;
+    let failed = 0;
+    for (const res of results) {
+        if (res.status === "fulfilled") deleted++;
+        else failed++;
+    }
+    return { deleted, failed };
+}
+
 async function deleteMessagesIndividually(messages, options = {}) {
     const batchSize = Math.max(1, Number(options.batchSize) || PARALLEL_BATCH_SIZE);
     const defaultDelay = process.env.NODE_ENV === "test" ? 0 : BATCH_DELAY_MS;
@@ -78,22 +89,15 @@ async function deleteMessagesIndividually(messages, options = {}) {
             timedOut = true;
             break;
         }
-        const chunk = messages.slice(i, i + batchSize);
-        const results = await Promise.allSettled(chunk.map(msg => msg.delete()));
-        for (const res of results) {
-            if (res.status === "fulfilled") {
-                deleted++;
-            } else {
-                failed++;
-            }
+        const chunkCounts = await _deleteChunkAndCount(messages.slice(i, i + batchSize));
+        deleted += chunkCounts.deleted;
+        failed += chunkCounts.failed;
+        if (i + batchSize >= messages.length || delayMs <= 0) continue;
+        if (hasReachedClearDeadline(deadlineMs)) {
+            timedOut = true;
+            break;
         }
-        if (i + batchSize < messages.length && delayMs > 0) {
-            if (hasReachedClearDeadline(deadlineMs)) {
-                timedOut = true;
-                break;
-            }
-            await new Promise(r => setTimeout(r, delayMs));
-        }
+        await new Promise(r => setTimeout(r, delayMs));
     }
     return { deleted, failed, timedOut };
 }
@@ -165,6 +169,17 @@ function applyBatchDeletionStats(stats, batchResult) {
     stats.totalFailed += individualResult.failed;
 }
 
+function _resolveClearDeadlineMs(options) {
+    if (typeof options.maxDurationMs === "number" && options.maxDurationMs > 0) {
+        return Date.now() + options.maxDurationMs;
+    }
+    return options.deadlineMs;
+}
+
+function _processedClearCount(stats) {
+    return stats.totalBulkDeleted + stats.totalIndividualDeleted + stats.totalFailed;
+}
+
 async function deleteChannelMessages(channel, amount, now = Date.now(), options = {}) {
     const stats = {
         totalBulkDeleted: 0,
@@ -172,20 +187,17 @@ async function deleteChannelMessages(channel, amount, now = Date.now(), options 
         totalFetched: 0,
         totalFailed: 0
     };
-    const deadlineMs = typeof options.maxDurationMs === "number" && options.maxDurationMs > 0
-        ? Date.now() + options.maxDurationMs
-        : options.deadlineMs;
+    const deadlineMs = _resolveClearDeadlineMs(options);
     const batchOptions = Number.isFinite(deadlineMs) ? { ...options, deadlineMs } : options;
     let lastMessageId = null;
     let timedOut = false;
 
-    while (stats.totalBulkDeleted + stats.totalIndividualDeleted + stats.totalFailed < amount) {
+    while (_processedClearCount(stats) < amount) {
         if (hasReachedClearDeadline(deadlineMs)) {
             timedOut = true;
             break;
         }
-        const remaining = amount - (stats.totalBulkDeleted + stats.totalIndividualDeleted + stats.totalFailed);
-        const messages = await fetchMessageBatch(channel, remaining, lastMessageId);
+        const messages = await fetchMessageBatch(channel, amount - _processedClearCount(stats), lastMessageId);
         if (messages.length === 0) break;
         if (hasReachedClearDeadline(deadlineMs)) {
             timedOut = true;
@@ -200,12 +212,8 @@ async function deleteChannelMessages(channel, amount, now = Date.now(), options 
             timedOut = true;
             break;
         }
-
+        if (batchBulkDeleted === 0 && individualResult.deleted === 0) break;
         lastMessageId = resolveNextDeletionCursor(messages, individualResult, batchBulkDeleted, recentCount);
-
-        if (batchBulkDeleted === 0 && individualResult.deleted === 0) {
-            break;
-        }
     }
 
     return {
@@ -307,13 +315,14 @@ async function _validateClearRequest(interaction) {
 
 function _sendClearSuccessWebhook(interaction, result) {
     if (result.deleted <= 0) return;
+    const failedSuffix = result.failed > 0 ? ` (ลบไม่ได้ ${result.failed})` : "";
     sendWebhookEvent({
         target: "LOG",
         severity: "SUCCESS",
         category: "MODERATION",
         code: "moderation.clear",
         title: "ล้างข้อความในช่องแล้ว",
-        description: `ลบข้อความใน <#${interaction.channel.id}> ไปแล้ว **${result.deleted.toLocaleString()}** ข้อความ${result.failed > 0 ? ` (ลบไม่ได้ ${result.failed})` : ""}`,
+        description: `ลบข้อความใน <#${interaction.channel.id}> ไปแล้ว **${result.deleted.toLocaleString()}** ข้อความ${failedSuffix}`,
         fields: [
             { name: "ผู้ดำเนินการ", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
             { name: "เซิร์ฟเวอร์", value: `${interaction.guild.name} (\`${interaction.guild.id}\`)`, inline: true },

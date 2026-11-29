@@ -137,7 +137,9 @@ function dispatchTokenCheckLog(interaction, results) {
         const lines = list.map((r, idx) => {
             if (r?.valid) {
                 const display = formatAccountDisplayName(r);
-                const badge = r.isBot ? ' `[BOT]`' : (r.nitroPlan ? ` · ${r.nitroPlan}` : '');
+                let badge = '';
+                if (r.isBot) badge = ' `[BOT]`';
+                else if (r.nitroPlan) badge = ` · ${r.nitroPlan}`;
                 return `${idx + 1}. **${display}**${badge} (\`${r.id}\`)\nToken: ${formatInlineCode(r.token)}`;
             }
             return `${idx + 1}. ใช้งานไม่ได้ (${r?.errorMessage || r?.errorType || 'INVALID'})\nToken: ${formatInlineCode(r?.token || '')}`;
