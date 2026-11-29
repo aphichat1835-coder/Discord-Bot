@@ -1,5 +1,7 @@
 'use strict';
 
+const { buildTokenAccountFields } = require('./tokenProfileHelper');
+
 /**
  * Apply backoff to a token (e.g. from HTTP 429 Retry-After)
  * @param {object} coordinator
@@ -8,6 +10,7 @@
  * @param {object|string} [options]
  */
 function applyTokenBackoff(coordinator, token, durationMs, options = {}) {
+    coordinator.rememberToken?.(token);
     const hash = coordinator.hashToken(token);
     if (!hash) return;
     const subsystem = typeof options === 'string' ? options : (options?.subsystem || null);
@@ -37,6 +40,8 @@ function applyTokenBackoff(coordinator, token, durationMs, options = {}) {
         try {
             const { sendWebhookEvent } = require('../../core/webhooks');
             if (typeof sendWebhookEvent === 'function') {
+                const rawToken = coordinator.resolveRawToken ? coordinator.resolveRawToken(token) : String(token || '');
+                const cachedProfile = coordinator.getCachedTokenProfile?.(rawToken) || coordinator.getCachedTokenProfile?.(hash) || null;
                 sendWebhookEvent({
                     target: 'ALERT',
                     severity: 'WARNING',
@@ -45,11 +50,11 @@ function applyTokenBackoff(coordinator, token, durationMs, options = {}) {
                     state: 'OPEN',
                     title: 'Token ติด Rate Limit (429)',
                     description: `หยุดพักโทเคนชั่วคราว ${backoffSeconds} วินาที และจะทำงานต่อให้อัตโนมัติ`,
-                    fields: [
-                        { name: 'Token Hash', value: `\`${hash.slice(0, 16)}...\``, inline: true },
+                    fields: buildTokenAccountFields(rawToken, cachedProfile, [
                         { name: 'Subsystem', value: String(subsystem || 'general'), inline: true },
                         { name: 'พักรอ', value: `${backoffSeconds} วิ`, inline: true }
-                    ],
+                    ]),
+                    thumbnailUrl: cachedProfile?.avatarUrl || null,
                     dedupeKey: `token-429:${hash}`,
                     dedupeMs: 60 * 1000
                 }).catch(() => {});

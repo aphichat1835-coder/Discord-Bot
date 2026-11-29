@@ -185,7 +185,7 @@ async function runAutoBackup() {
 
             try {
                 sendWebhookEvent({
-                    target: "LOG",
+                    target: "ALERT",
                     severity: "SUCCESS",
                     category: "DATA",
                     code: "sqlite.backup.success",
@@ -258,7 +258,7 @@ function sendEmergencyOutcomeWebhook(trim, initialReason, isResolved) {
             : "คืนพื้นที่ได้บางส่วน แต่ขนาดข้อมูลยังอยู่ในช่วงเฝ้าระวัง (Soft Quota)";
 
         sendWebhookEvent({
-            target: isResolved ? "LOG" : "ALERT",
+            target: "ALERT",
             severity,
             category: "DATA",
             code,

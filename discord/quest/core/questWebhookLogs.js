@@ -1,0 +1,70 @@
+'use strict';
+
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require('../../core/webhooks');
+const {
+    buildDiscordChannelUrl,
+    formatBlueLink,
+    formatInlineCode,
+    chunkLinesToRawFields,
+    formatAccountDisplayName
+} = require('../../core/webhookFormatters');
+
+function dispatchQuestSessionStartedLog({
+    client,
+    invokerId,
+    invokerTag,
+    invokerAvatarUrl = null,
+    guildId = null,
+    guildName = null,
+    guildIconUrl = null,
+    channelId = null,
+    channelName = null,
+    panelUrl = null,
+    logChannelId = null,
+    tokens = [],
+    mode = 'oneshot',
+    startIndex = Date.now(),
+    accountSummaries = []
+}) {
+    const resolvedGuild = guildId ? client?.guilds?.cache?.get?.(guildId) : null;
+    const resolvedGuildName = guildName || resolvedGuild?.name || (guildId ? `Guild ${guildId}` : 'Direct');
+    const resolvedPanelUrl = panelUrl || (channelId ? buildDiscordChannelUrl(guildId, channelId) : null);
+    const panelLink = resolvedPanelUrl
+        ? formatBlueLink(channelName ? `เปิดแผง (#${channelName})` : 'เปิดแผง Quest', resolvedPanelUrl)
+        : 'Direct / ไม่ระบุห้อง';
+    const logUrl = logChannelId ? buildDiscordChannelUrl(guildId, logChannelId) : null;
+    const accountLines = accountSummaries.map((acc) => {
+        if (acc.accountId) {
+            return `${acc.index}. **${formatAccountDisplayName(acc)}** (\`${acc.accountId}\`) · ${acc.statusText}\nToken: ${formatInlineCode(acc.token)}`;
+        }
+        return `${acc.index}. บัญชีลำดับที่ ${acc.index} · ${acc.statusText}\nToken: ${formatInlineCode(acc.token)}`;
+    });
+    const startedCount = accountSummaries.filter((a) => a.started).length;
+    const singleValidAccount = accountSummaries.filter((a) => a.accountId).length === 1
+        ? accountSummaries.find((a) => a.accountId)
+        : null;
+    const resolvedInvokerAvatar = invokerAvatarUrl || getDiscordAvatarUrl(client?.users?.cache?.get?.(invokerId));
+
+    sendWebhookEvent({
+        target: 'LOG',
+        severity: startedCount > 0 ? 'INFO' : 'WARNING',
+        category: 'QUEST',
+        code: 'quest.session.started',
+        title: 'เริ่มทำ Quest อัตโนมัติ',
+        description: `<@${invokerId}> สั่งเริ่ม Discord Quest (${startedCount}/${tokens.length} บัญชี · ${mode === 'scheduled' ? 'Auto Daily' : 'One-Shot'})`,
+        fields: [
+            { name: 'ผู้ดำเนินการ', value: `<@${invokerId}> · \`${invokerTag}\` (\`${invokerId}\`)`, inline: false, raw: true },
+            { name: 'เซิร์ฟเวอร์', value: guildId ? `**${resolvedGuildName}** (\`${guildId}\`)` : 'Direct', inline: true, raw: true },
+            { name: 'ตำแหน่งแผง', value: panelLink, inline: true, raw: true },
+            ...(logUrl ? [{ name: 'ห้องส่งสถานะ', value: formatBlueLink(`#${logChannelId}`, logUrl), inline: true, raw: true }] : []),
+            ...chunkLinesToRawFields(`บัญชีที่ใช้งาน (${accountSummaries.length} บัญชี)`, accountLines)
+        ],
+        sourceIconUrl: guildIconUrl || getDiscordGuildIconUrl(resolvedGuild),
+        thumbnailUrl: singleValidAccount?.avatarUrl || resolvedInvokerAvatar,
+        dedupeKey: `quest-started:${invokerId}:${startIndex}`
+    }).catch(() => {});
+}
+
+module.exports = {
+    dispatchQuestSessionStartedLog
+};

@@ -260,7 +260,7 @@ async function runEmergencyCleanup({ monitorConfig, voiceWorker, sessionManager 
     const currentHeap = lastHeapUsed || monitorConfig.criticalMb;
 
     await sendWebhookEvent({
-        target: "LOG",
+        target: "ALERT",
         severity: "WARNING",
         category: "RUNTIME",
         code: "runtime.memory.emergency_cleanup",

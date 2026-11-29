@@ -320,6 +320,12 @@ function formatEventContextValue(value) {
     return normalizeEventContextText(value, { escapeMarkdown: !isSafeDisplayUrl(value) });
 }
 
+function normalizeWebhookSeverity(value, fallback = WEBHOOK_SEVERITIES.INFO) {
+    const token = normalizeEventToken(value, fallback);
+    if (token === "WARN") return WEBHOOK_SEVERITIES.WARNING;
+    return EVENT_PRESENTATION[token] ? token : fallback;
+}
+
 /**
  * Resolves the webhook delivery destination ("LOG" or "ALERT").
  *
@@ -331,7 +337,7 @@ function formatEventContextValue(value) {
 function resolveWebhookEventTarget(event = {}) {
     const explicitTarget = normalizeEventToken(event.target, "");
     if (explicitTarget === "LOG" || explicitTarget === "ALERT") return explicitTarget;
-    const severity = normalizeEventToken(event.severity, WEBHOOK_SEVERITIES.INFO);
+    const severity = normalizeWebhookSeverity(event.severity, WEBHOOK_SEVERITIES.INFO);
     if (event.actionRequired === true || severity === "ERROR" || severity === "CRITICAL") return "ALERT";
     return "LOG";
 }
@@ -377,17 +383,24 @@ function getDiscordGuildIconUrl(guild) {
     }
 }
 
-function appendEventField(fields, name, value, inline) {
+function sanitizeRawFieldValue(value) {
+    if (value === undefined || value === null || value === "") return "-";
+    return String(value)
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+        .trim() || "-";
+}
+
+function appendEventField(fields, name, value, inline, raw = false) {
     if (value === undefined || value === null || value === "") return;
     fields.push({
         name: normalizeEventContextText(name),
-        value: formatEventContextValue(value),
+        value: raw ? sanitizeRawFieldValue(value) : formatEventContextValue(value),
         inline
     });
 }
 
 function buildWebhookEventTitle(event, presentation, category, target = "LOG") {
-    const severity = normalizeEventToken(event?.severity, WEBHOOK_SEVERITIES.INFO);
+    const severity = normalizeWebhookSeverity(event?.severity, WEBHOOK_SEVERITIES.INFO);
     let emoji = presentation?.emoji || "🔵";
     if (target === "LOG" && severity === "INFO") {
         const categoryToken = normalizeEventToken(event?.category, category);
@@ -399,7 +412,7 @@ function buildWebhookEventTitle(event, presentation, category, target = "LOG") {
         return `${emoji} ${category}`;
     }
     title = title.replace(/^(?:SHADOW REPORT:\s*|COMMAND LOG:\s*|ACTION:\s*|REPORT:\s*)/i, "");
-    title = title.replace(/^(?:[🔵🟢🟠🔴🚨]|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}])+\s*/u, "");
+    title = title.replace(/^(?:[🔵🟢🟠🔴🚨]|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|\uFE0F)+\s*/u, "");
     const escapedCat = String(category).replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
     title = title.replace(new RegExp(String.raw`^${escapedCat}\s*[·•]\s*`, "i"), "");
     title = title.replace(/^[A-Z_]{3,15}\s*[·•]\s*/, "");
@@ -471,7 +484,7 @@ function deduplicateExplicitFields(rawExplicit) {
         const key = normalizeFieldName(f.name);
         if (!key) continue;
         if (!explicitMap.has(key)) {
-            const entry = { name: f.name, value: f.value, inline: f.inline };
+            const entry = { name: f.name, value: f.value, inline: f.inline, raw: f.raw === true };
             explicitMap.set(key, entry);
             deduplicatedExplicit.push(entry);
         }
@@ -578,7 +591,7 @@ function appendRemainingCustomFields(fields, deduplicatedExplicit, explicitMap, 
             explicitMap.delete(lower);
             deleteMatchingFromContext(context, lower);
             consumedNames.add(lower);
-            appendEventField(fields, f.name, f.value, f.inline ?? true);
+            appendEventField(fields, f.name, f.value, f.inline ?? true, f.raw === true);
         }
     }
 
@@ -613,6 +626,18 @@ function buildEventFields(event, state, target) {
     return fields.slice(0, FIELD_COUNT_MAX);
 }
 
+const defaultBotProfile = { avatarUrl: null, tag: null };
+
+function setDefaultBotProfile(profile = {}) {
+    defaultBotProfile.avatarUrl = normalizeDiscordMediaUrl(profile?.avatarUrl) || null;
+    defaultBotProfile.tag = profile?.tag ? String(profile.tag) : null;
+    return { ...defaultBotProfile };
+}
+
+function getDefaultBotProfile() {
+    return { ...defaultBotProfile };
+}
+
 function resolveEventTimestamp(value) {
     const timestamp = new Date(Number(value || Date.now()));
     return Number.isNaN(timestamp.getTime()) ? new Date() : timestamp;
@@ -638,7 +663,7 @@ function buildEventAuthor(target, sourceIconUrl, { severity = "INFO", state = nu
 }
 
 function buildWebhookEventPayload(event = {}) {
-    const severity = normalizeEventToken(event.severity, WEBHOOK_SEVERITIES.INFO);
+    const severity = normalizeWebhookSeverity(event.severity, WEBHOOK_SEVERITIES.INFO);
     const presentation = EVENT_PRESENTATION[severity] || EVENT_PRESENTATION.INFO;
     const categoryToken = normalizeEventToken(event.category, "SYSTEM");
     const displayCategory = EVENT_CATEGORY_LABELS[categoryToken] || categoryToken.replaceAll("_", " ");
@@ -646,8 +671,8 @@ function buildWebhookEventPayload(event = {}) {
     const state = event.state ? normalizeEventToken(event.state, "UPDATE") : null;
     const fields = buildEventFields(event, state, target);
 
-    const sourceIconUrl = normalizeDiscordMediaUrl(event.sourceIconUrl);
-    const thumbnailUrl = normalizeDiscordMediaUrl(event.thumbnailUrl);
+    const sourceIconUrl = normalizeDiscordMediaUrl(event.sourceIconUrl) || defaultBotProfile.avatarUrl;
+    const thumbnailUrl = normalizeDiscordMediaUrl(event.thumbnailUrl) || defaultBotProfile.avatarUrl;
     const color = resolveWebhookEventColor(event, severity, categoryToken, target);
     return {
         embeds: [{
@@ -1078,38 +1103,6 @@ function trimRoutineDedupe() {
     }
 }
 
-function shouldSkipDuplicateSummary(entry) {
-    return entry?.severity === "SUCCESS" || entry?.state === "RESOLVED" || entry?.severity === "INFO";
-}
-
-function formatDedupeWindowThai(ttlMs) {
-    const sec = Math.max(1, Math.round(ttlMs / 1000));
-    if (sec >= 60 && sec % 60 === 0) {
-        return `${sec / 60} นาที`;
-    }
-    return `${sec} วินาที`;
-}
-
-function buildDuplicateSummaryPayload(entry, ttlMs, stopping = false) {
-    const summarySeverity = entry.target === "ALERT" && (entry.severity === "CRITICAL" || entry.severity === "ERROR")
-        ? "WARNING"
-        : "INFO";
-    const windowText = stopping ? "ก่อนระบบปิดตัว" : formatDedupeWindowThai(ttlMs);
-    return buildWebhookEventPayload({
-        target: entry.target,
-        severity: summarySeverity,
-        category: entry.category || "SYSTEM",
-        code: `${entry.eventCode || "webhook.event"}.repeated`,
-        state: stopping ? "UPDATE" : undefined,
-        title: "เหตุการณ์เกิดซ้ำ",
-        description: `${entry.label} — เกิดซ้ำเพิ่มอีก **${entry.duplicates} ครั้ง** ในช่วง ${windowText}`,
-        context: {
-            "เกิดซ้ำ": `${entry.duplicates} ครั้ง`,
-            "ช่วงเวลา": windowText
-        }
-    });
-}
-
 function _cleanDedupeEntry(key, entry) {
     if (routineDedupe.get(key) === entry) {
         if (entry.timer) clearTimeout(entry.timer);
@@ -1138,9 +1131,6 @@ function _armDedupeTimer(key, entry, ttlMs) {
         if (routineDedupe.get(key) === entry) {
             routineDedupe.delete(key);
         }
-        if (entry.duplicates > 0 && !shouldSkipDuplicateSummary(entry)) {
-            sendWebhook(entry.target, buildDuplicateSummaryPayload(entry, ttlMs), entry.options).catch(() => {});
-        }
     }, ttlMs);
     entry.timer.unref?.();
 }
@@ -1163,7 +1153,9 @@ async function _dispatchDedupeEntry(key, entry, target, payload, options, ttlMs)
         return false;
     }
 
-    _armDedupeTimer(key, entry, ttlMs);
+    if ((options.dispatcher?.accepting ?? defaultDispatcher.accepting) !== false && routineDedupe.get(key) === entry) {
+        _armDedupeTimer(key, entry, ttlMs);
+    }
     return true;
 }
 
@@ -1187,7 +1179,7 @@ async function sendDedupedWebhook(target, payload, options) {
             timer: null,
             label: truncate(options.summaryLabel || "routine event", 120),
             category: normalizeEventToken(options.summaryCategory, "SYSTEM"),
-            severity: normalizeEventToken(options.severity, "INFO"),
+            severity: normalizeWebhookSeverity(options.severity, "INFO"),
             state: options.state ? normalizeEventToken(options.state, "") : null,
             eventCode: normalizeWebhookEventCode(options.eventCode || "webhook.event"),
             options,
@@ -1233,14 +1225,15 @@ function sendAlertWebhook(payload, options = {}) {
 }
 
 function sendWebhookEvent(event, options = {}) {
-    const target = resolveWebhookEventTarget(event);
+    const normalizedSeverity = normalizeWebhookSeverity(options.severity || event.severity, WEBHOOK_SEVERITIES.INFO);
+    const target = resolveWebhookEventTarget({ ...event, severity: normalizedSeverity });
     const eventOptions = {
         ...options,
         dedupeKey: options.dedupeKey || event.dedupeKey,
         dedupeMs: options.dedupeMs || event.dedupeMs,
         summaryLabel: options.summaryLabel || event.summaryLabel || event.title,
         summaryCategory: options.summaryCategory || event.summaryCategory || event.category,
-        severity: options.severity || event.severity,
+        severity: normalizedSeverity,
         state: options.state || event.state,
         eventCode: options.eventCode || event.eventCode || event.code,
         includeContinuation: options.includeContinuation ?? event.includeContinuation
@@ -1254,9 +1247,6 @@ function sendWebhookEvent(event, options = {}) {
 async function flushWebhookQueue(timeoutMs = 5000) {
     for (const [key, entry] of routineDedupe.entries()) {
         if (entry.timer) clearTimeout(entry.timer);
-        if (entry.duplicates > 0 && !shouldSkipDuplicateSummary(entry)) {
-            sendWebhook(entry.target, buildDuplicateSummaryPayload(entry, 0, true), entry.options).catch(() => {});
-        }
         routineDedupe.delete(key);
     }
     return defaultDispatcher.flush(timeoutMs);
@@ -1289,7 +1279,7 @@ function buildStartupNotice({ clientTag, baseUrl, includeShadowPortal = true, ti
         severity: "SUCCESS",
         category: "SYSTEM",
         code: "system.ready",
-        title: "BOT READY",
+        title: "บอทพร้อมทำงานแล้ว",
         description: "ระบบหลักเริ่มต้นครบและบอทพร้อมทำงานแล้ว",
         context,
         timestamp
@@ -1313,6 +1303,8 @@ module.exports = {
     normalizeDiscordMediaUrl,
     getDiscordAvatarUrl,
     getDiscordGuildIconUrl,
+    setDefaultBotProfile,
+    getDefaultBotProfile,
     resolveWebhookEventTarget,
     buildWebhookEventPayload,
     buildWebhookEventPayloads,

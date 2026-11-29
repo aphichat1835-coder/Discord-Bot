@@ -13,6 +13,8 @@ const config = require('../config.json');
 const { IDS } = require('./customIds');
 const { isConfiguredOwner } = require('../core/env');
 const { safeReply, safeDefer } = require('../guards/commandGuards');
+const { getDiscordAvatarUrl, getDiscordGuildIconUrl } = require('../core/webhooks');
+const { buildDiscordChannelUrl, buildDiscordMessageUrl } = require('../core/webhookFormatters');
 const {
     getUserJobs,
     stopJob,
@@ -374,12 +376,21 @@ async function handleQuestModalSubmit(interaction) {
     await interaction.deferReply({ flags: 64 });
     await interaction.editReply({ content: `${config.emojis?.loading || '⏳'} กำลังโหลด...` }).catch(() => null);
 
+    const panelUrl = interaction.message?.id
+        ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
+        : buildDiscordChannelUrl(interaction.guildId, interaction.channelId);
+
     const results = await startUserQuestSession({
         client: interaction.client,
-        invokerId: interaction.user.id,
-        invokerTag: interaction.user.tag,
+        invokerId: interaction.user?.id,
+        invokerTag: interaction.user?.tag || interaction.user?.username,
+        invokerAvatarUrl: getDiscordAvatarUrl(interaction.user),
         guildId: interaction.guildId,
+        guildName: interaction.guild?.name || null,
+        guildIconUrl: getDiscordGuildIconUrl(interaction.guild),
         channelId: interaction.channelId,
+        channelName: interaction.channel?.name || null,
+        panelUrl,
         logChannelId: targetChannelId || null,
         tokens,
         mode

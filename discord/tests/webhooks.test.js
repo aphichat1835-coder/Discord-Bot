@@ -13,6 +13,8 @@ const {
     normalizeDiscordMediaUrl,
     getDiscordAvatarUrl,
     getDiscordGuildIconUrl,
+    setDefaultBotProfile,
+    getDefaultBotProfile,
     resolveWebhookEventTarget,
     buildWebhookEventPayload,
     buildWebhookEventPayloads,
@@ -283,7 +285,7 @@ test("dispatcher retries transient failures and exposes bounded delivery metrics
     assert.equal(await dispatcher.shutdown(), true);
 });
 
-test("routine dedupe remains isolated per dispatcher and summaries use the original target", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("routine dedupe remains isolated per dispatcher and suppresses duplicates silently without summary cards", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const firstCalls = [];
     const secondCalls = [];
     const firstDispatcher = { enqueue: async (target, payload) => { firstCalls.push({ target, payload }); return true; } };
@@ -301,14 +303,12 @@ test("routine dedupe remains isolated per dispatcher and summaries use the origi
     await flushWebhookQueue(20);
     await new Promise(resolve => setImmediate(resolve));
 
-    assert.equal(firstCalls.length, 2);
-    assert.match(firstCalls[1].payload.embeds[0].title, /เหตุการณ์เกิดซ้ำ/);
-    assert.equal(firstCalls[1].payload.embeds[0].fields.some(field => /1 ครั้ง/.test(field.value)), true);
+    assert.equal(firstCalls.length, 1);
     assert.equal(secondCalls.length, 1);
     assert.match(secondCalls[0].payload.embeds[0].description, /second destination/);
 });
 
-test("deduplication applies independently to alert events", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("deduplication applies independently to alert events without summary cards", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const calls = [];
     const dispatcher = { enqueue: async (target, payload) => { calls.push({ target, payload }); return true; } };
     const options = {
@@ -325,9 +325,9 @@ test("deduplication applies independently to alert events", async () => { // NOS
     await flushWebhookQueue(20);
     await new Promise(resolve => setImmediate(resolve));
 
-    assert.equal(calls.length, 2);
-    assert.equal(calls.every(call => call.target === "ALERT"), true);
-    assert.equal(calls[1].payload.embeds[0].footer, undefined);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].target, "ALERT");
+    assert.equal(calls[0].payload.embeds[0].footer, undefined);
 });
 
 test("sendWebhookEvent selects the destination and keeps the event code", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
@@ -343,7 +343,7 @@ test("sendWebhookEvent selects the destination and keeps the event code", async 
     assert.equal(calls[0].payload.embeds[0].footer, undefined);
 });
 
-test("sendWebhookEvent preserves event-level summary metadata for duplicate reports", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("sendWebhookEvent deduplicates silently without emitting duplicate summary cards", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const calls = [];
     const dispatcher = { enqueue: async (target, payload) => { calls.push({ target, payload }); return true; } };
     const event = {
@@ -362,11 +362,7 @@ test("sendWebhookEvent preserves event-level summary metadata for duplicate repo
     await flushWebhookQueue(20);
     await new Promise(resolve => setImmediate(resolve));
 
-    assert.equal(calls.length, 2);
-    const duplicateEmbed = calls[1].payload.embeds[0];
-    assert.match(duplicateEmbed.title, /เหตุการณ์เกิดซ้ำ/);
-    assert.match(duplicateEmbed.description, /เหตุการณ์ทดสอบ/);
-    assert.equal(duplicateEmbed.footer, undefined);
+    assert.equal(calls.length, 1);
 });
 
 test("deduplication skips noisy summary cards for SUCCESS and RESOLVED events", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
@@ -475,7 +471,7 @@ test("startup notice only includes dashboard and optional shadow portal links", 
     });
 
     const text = JSON.stringify(notice);
-    assert.match(text, /BOT READY/);
+    assert.match(text, /บอทพร้อมทำงานแล้ว/);
     assert.match(text, /Dashboard/);
     assert.match(text, /Shadow Portal/);
     assert.match(text, /https:\/\/example\.com\/shadow/);
@@ -1052,6 +1048,61 @@ test("WEBHOOK_LOG_URL visual renovation: vibrant category neon colors and emojis
     const detailField = reasonPayload.embeds[0].fields.find(f => f.name === "รายละเอียด");
     assert.ok(detailField, "รายละเอียด field must be present when reason is provided");
     assert.equal(detailField.value, "Repeated spam in chat");
+});
+
+test("normalizeWebhookSeverity maps WARN to WARNING and strips variation selectors from titles", () => {
+    assert.equal(resolveWebhookEventTarget({ severity: "WARN" }), "LOG");
+
+    const warnPayload = buildWebhookEventPayload({
+        target: "ALERT",
+        severity: "WARN",
+        category: "VERIFICATION",
+        code: "verification.test_warn",
+        title: "⚠️ ทดสอบคำเตือน"
+    });
+    const embed = warnPayload.embeds[0];
+    assert.equal(embed.color, Colors.Yellow);
+    assert.equal(embed.author.name, "PHOMUEANGTAI • เฝ้าระวังระบบ");
+    assert.equal(embed.title, "🟠 VERIFICATION · ทดสอบคำเตือน");
+});
+
+test("defaultBotProfile falls back on embeds without avatars and raw fields keep blue links and code blocks", () => {
+    const botAvatar = "https://cdn.discordapp.com/avatars/999/bot.png";
+    const userAvatar = "https://cdn.discordapp.com/avatars/111/user.png";
+    const { formatBlueLink, formatCodeWrappedText, buildDiscordChannelUrl } = require("../core/webhookFormatters");
+
+    setDefaultBotProfile({ avatarUrl: botAvatar, tag: "Bot#0001" });
+    try {
+        assert.equal(getDefaultBotProfile().avatarUrl, botAvatar);
+        const channelUrl = buildDiscordChannelUrl("123456789012345678", "223456789012345678");
+        const payload = buildWebhookEventPayload({
+            target: "ALERT",
+            severity: "ERROR",
+            category: "RUNTIME",
+            code: "runtime.test",
+            title: "ทดสอบรูปและลิงก์",
+            fields: [
+                { name: "ห้อง", value: formatBlueLink("#general", channelUrl), inline: true, raw: true },
+                { name: "ข้อความ", value: formatCodeWrappedText("hello world"), inline: false, raw: true }
+            ]
+        });
+        assert.equal(payload.embeds[0].author.icon_url, botAvatar);
+        assert.equal(payload.embeds[0].thumbnail.url, botAvatar);
+        assert.equal(payload.embeds[0].fields[0].value, `[#general](${channelUrl})`);
+        assert.equal(payload.embeds[0].fields[1].value, "`hello world`");
+
+        const overridePayload = buildWebhookEventPayload({
+            target: "LOG",
+            severity: "INFO",
+            category: "TOKEN",
+            code: "token.test",
+            title: "override",
+            thumbnailUrl: userAvatar
+        });
+        assert.equal(overridePayload.embeds[0].thumbnail.url, userAvatar);
+    } finally {
+        setDefaultBotProfile({ avatarUrl: null, tag: null });
+    }
 });
 
 

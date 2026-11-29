@@ -90,14 +90,12 @@ async function _resolveAndDecryptRefreshToken({ fresh, previousRefreshTokenEncry
             code: "oauth.token_decrypt_failed",
             severity: "CRITICAL",
             state: "OPEN",
-            title: "OAUTH TOKEN DECRYPT FAILED",
-            description: "ตรวจพบโทเคนในฐานข้อมูลไม่สามารถถอดรหัสได้ อาจเกิดจาก ENCRYPTION_KEY ไม่ตรงกับตอนเข้ารหัส หรือข้อมูลเสียหาย",
+            title: "ถอดรหัส OAuth Refresh Token ไม่ได้",
+            description: "ไม่สามารถถอดรหัสโทเคนจากฐานข้อมูลได้ (ENCRYPTION_KEY อาจไม่ตรง หรือข้อมูลเสียหาย)",
+            action: "ตรวจสอบ ENCRYPTION_KEY หรือให้ผู้ใช้ยืนยันตัวตนใหม่",
             fields: [
-                { name: "สถานะ", value: "OPEN" },
-                { name: "User ID", value: String(userId) },
-                { name: "Token Field", value: String(tokenField) },
-                { name: "ผลกระทบ", value: "ไม่สามารถนำโทเคนไปใช้งานหรือต่ออายุได้" },
-                { name: "สิ่งที่ควรทำ", value: "ตรวจสอบความถูกต้องของ ENCRYPTION_KEY หรือให้ผู้ใช้ยืนยันตัวตนใหม่เพื่อบันทึกโทเคนชุดใหม่" }
+                { name: "User ID", value: String(userId), inline: true },
+                { name: "Token Field", value: String(tokenField), inline: true }
             ],
             dedupeKey: `oauth-decrypt-failed:${userId}:${tokenField}`,
             dedupeMs: 30 * 60 * 1000

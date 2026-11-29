@@ -822,8 +822,8 @@ class VerificationWebhookManager {
                 key: `job_recovery_fail_${job.guild_id}_${job.job_id}`,
                 severity: "ERROR",
                 code: "verification.webhook_job_recovery_failed",
-                title: "JOB RECOVERY FAILED",
-                description: `การกู้คืนงานประมวลผลย้อนหลังล้มเหลว (jobId=${job.job_id}, guildId=${job.guild_id}): ${jobErr?.message || jobErr}`,
+                title: "กู้คืนงาน Webhook ย้อนหลังไม่สำเร็จ",
+                description: `การกู้คืนงานประมวลผลย้อนหลังล้มเหลว (jobId=${job.job_id}, guildId=${job.guild_id})\n\`\`\`\n${jobErr?.message || jobErr}\n\`\`\``,
                 guildId: job.guild_id
             });
             if (typeof this.repo.resetJobLease === "function") {
@@ -1004,8 +1004,8 @@ class VerificationWebhookManager {
                 key: "startup_recovery_failure",
                 severity: "ERROR",
                 code: "verification.webhook_startup_recovery_failed",
-                title: "STARTUP RECOVERY FAILED",
-                description: `การกู้คืนระบบคิว Webhook ตอนเริ่มระบบล้มเหลว: ${err?.message || err}`
+                title: "กู้คืนคิว Webhook ตอนเริ่มระบบไม่สำเร็จ",
+                description: `\`\`\`\n${err?.message || err}\n\`\`\``
             });
             return false;
         } finally {
@@ -1329,8 +1329,8 @@ class VerificationWebhookManager {
                 key: `worker_unhandled_error_${safeGuildId}`,
                 severity: "ERROR",
                 code: "verification.webhook_worker_error",
-                title: "WEBHOOK WORKER UNHANDLED ERROR",
-                description: `เกิดข้อผิดพลาดในการทำงานของ Worker สำหรับ Guild ${safeGuildId}: ${err?.message || err}`,
+                title: "Verification Webhook Worker ขัดข้อง",
+                description: `\`\`\`\n${err?.message || err}\n\`\`\``,
                 guildId: safeGuildId
             });
             await GuildConfig.updateOne({ guildId: safeGuildId }, {
@@ -1581,10 +1581,10 @@ class VerificationWebhookManager {
             this.repo.markDeliveryFailed(item.delivery_id, "destination_version_obsolete", "Delivery belongs to older webhook URL version", item.destination_version);
             sendThrottledAlert({
                 key: `dest_version_obsolete_${guildId}_${item.destination_version}`,
-                severity: "WARN",
+                severity: "WARNING",
                 code: "verification.webhook_destination_obsolete",
-                title: "WEBHOOK DESTINATION VERSION OBSOLETE",
-                description: `พบรายการส่งข้อมูลที่ตรงกับเวอร์ชัน Webhook เก่า (delivery=${item.delivery_id}, version=${item.destination_version}, active=${activeVersion}) รายการถูกยกเลิกตามนโยบาย`,
+                title: "รายการส่งตรงกับ Webhook เวอร์ชันเก่า",
+                description: `พบรายการส่งข้อมูลที่ตรงกับเวอร์ชัน Webhook เก่า (delivery=${item.delivery_id}, version=${item.destination_version}, active=${activeVersion}) จึงยกเลิกตามนโยบาย`,
                 guildId
             });
             return false;
@@ -1676,8 +1676,8 @@ class VerificationWebhookManager {
             key: `exhausted_${guildId}_${item.delivery_id}`,
             severity: "ERROR",
             code: isPermanent ? "verification.webhook_permanent_failure" : "verification.webhook_retry_exhausted",
-            title: isPermanent ? "WEBHOOK PERMANENT DELIVERY ERROR" : "WEBHOOK RETRY EXHAUSTED",
-            description: `การส่งข้อมูล Log Verify สำหรับ Guild ${guildId} ล้มเหลว (${failReason}): ${sendErr.message}`,
+            title: isPermanent ? "ส่ง Log Verify ไม่สำเร็จถาวร" : "ส่ง Log Verify ไม่สำเร็จครบโควตา",
+            description: `การส่งข้อมูล Log Verify ล้มเหลว (${failReason})\n\`\`\`\n${sendErr.message}\n\`\`\``,
             guildId
         });
         if (item.job_id) {
@@ -1757,9 +1757,9 @@ class VerificationWebhookManager {
             this.repo.markDeliveryFailed(item.delivery_id, "destination_version_obsolete", "Webhook URL or version changed before transmission", item.destination_version);
             sendThrottledAlert({
                 key: `dest_version_changed_${guildId}_${item.destination_version}`,
-                severity: "WARN",
+                severity: "WARNING",
                 code: "verification.webhook_destination_version_changed",
-                title: "WEBHOOK DESTINATION VERSION CHANGED",
+                title: "Webhook URL เปลี่ยนระหว่างเตรียมส่ง",
                 description: `Webhook URL หรือเวอร์ชันปลายทางเปลี่ยนระหว่างส่งข้อมูล (delivery=${item.delivery_id}, itemVersion=${item.destination_version}, activeVersion=${prePostVersion})`,
                 guildId
             });
@@ -1936,10 +1936,10 @@ class VerificationWebhookManager {
         if (finalStatus === "COMPLETED_WITH_FAILURES") {
             sendThrottledAlert({
                 key: `backfill_failures_${guildId}_${jobId}`,
-                severity: "WARN",
+                severity: "WARNING",
                 code: "verification.webhook_backfill_completed_with_failures",
-                title: "BACKFILL COMPLETED WITH FAILURES",
-                description: `การส่งข้อมูลย้อนหลังสำหรับ Guild ${guildId} เสร็จสิ้น แต่มีรายการล้มเหลว ${failures} รายการ`,
+                title: "ส่ง Log Verify ย้อนหลังเสร็จสิ้น (มีรายการล้มเหลว)",
+                description: `การส่งข้อมูลย้อนหลังเสร็จสิ้น แต่มีรายการล้มเหลว ${failures} รายการ`,
                 guildId
             });
         }

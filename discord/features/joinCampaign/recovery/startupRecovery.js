@@ -11,7 +11,7 @@ function dispatchRecoveryAlert({ code, title, description, details = {} }) {
         const { sendWebhookEvent } = require("../../../core/webhooks");
         if (typeof sendWebhookEvent === "function") {
             sendWebhookEvent({
-                category: "SYSTEM",
+                category: "CAMPAIGN",
                 severity: "CRITICAL",
                 actionRequired: true,
                 code: code || "join_campaign.recovery_failed",

@@ -6,7 +6,7 @@ const { EventEmitter } = require("node:events");
 const webhooks = require("../core/webhooks");
 const { registerGatewayDiagnostics } = require("../core/gatewayDiagnostics");
 
-test("systemAlertForwarding: shardResume routes to ALERT only when an alert was open, otherwise LOG", () => {
+test("systemAlertForwarding: shardReconnecting and shardResume route to ALERT and set RESOLVED only when closing an open alert", () => {
     const client = new EventEmitter();
     const dispatched = [];
     const origSend = webhooks.sendWebhookEvent;
@@ -18,12 +18,13 @@ test("systemAlertForwarding: shardResume routes to ALERT only when an alert was 
     try {
         registerGatewayDiagnostics(client, { clientName: "test-bot", context: "unit-test" });
 
-        // 1. Plain reconnect without prior alert -> LOG only (no ALERT spam)
+        // 1. Plain reconnect without prior alert -> ALERT target with state undefined
         client.emit("shardReconnecting", 0);
         client.emit("shardResume", 0, 2);
         assert.equal(dispatched.length, 2);
-        assert.equal(dispatched[0].target, "LOG");
-        assert.equal(dispatched[1].target, "LOG");
+        assert.equal(dispatched[0].target, "ALERT");
+        assert.equal(dispatched[1].target, "ALERT");
+        assert.equal(dispatched[1].state, undefined);
         assert.equal(dispatched[1].code, "gateway.shard_resumed");
 
         // 2. Resume after shardDisconnect -> green RESOLVED card on ALERT
@@ -153,6 +154,52 @@ test("systemAlertForwarding: initLogCapture formats console errors cleanly and m
         assert.match(futureEmbed.title, /RUNTIME · ข้อผิดพลาด \(Future Module\)/);
         assert.equal(futureEmbed.description.includes("[FUTURE_MODULE]"), false);
         assert.ok(futureEmbed.description.includes("upstream 504"));
+    } finally {
+        console.error = origConsoleError;
+        console.warn = origConsoleWarn;
+        console.log = origConsoleLog;
+        webhooks.sendAlertWebhook = origSendAlert;
+    }
+});
+
+test("systemAlertForwarding: initLogCapture mutes normalized duplicate-alert lines and handles BOOT/DB_SCHEDULER tags", () => {
+    const system = require("../index/system");
+    const dispatched = [];
+    const origSendAlert = webhooks.sendAlertWebhook;
+    webhooks.sendAlertWebhook = async (payload) => {
+        dispatched.push(payload);
+        return true;
+    };
+
+    const origConsoleError = console.error;
+    const origConsoleWarn = console.warn;
+    const origConsoleLog = console.log;
+
+    try {
+        system.initLogCapture(100);
+
+        // Must be muted even after normalizeRuntimeLine transforms "[SLASH] ❌ Error in" -> "[BOT] [❌ FAIL] [SLASH] Error in"
+        console.error("[SLASH] ❌ Error in /clear: Invalid Webhook Token");
+        console.error("[ROLE_BTN] ❌ Missing Permissions");
+        console.error("[DB_SCHEDULER] ❌ Automated backup exception: disk full");
+        console.error("[OAUTH_MANAGER] background sweep error: timeout");
+        console.error("[WORKER] 💀 Max reconnect attempts (5) reached for sess_1. Aborting.");
+        console.error("[BOOT] [❌ FAIL] [COMMANDS] Slash command registration could not start");
+
+        assert.equal(dispatched.length, 0, "Duplicate/per-session error lines must be muted after normalization");
+
+        // Must not steal [BOOT] as subsystem label, and [DB_SCHEDULER] must resolve to DATABASE
+        console.error("[BOOT] [❌ FAIL] [ROUTES] Owner verification routes failed");
+        console.error("[DB_SCHEDULER] ❌ WAL Checkpoint failed: SQLITE_BUSY");
+
+        assert.equal(dispatched.length, 2);
+
+        const bootEmbed = dispatched[0].embeds[0];
+        assert.match(bootEmbed.title, /RUNTIME · ข้อผิดพลาด \(Routes\)/);
+        assert.equal(bootEmbed.title.includes("(Boot)"), false);
+
+        const dbEmbed = dispatched[1].embeds[0];
+        assert.match(dbEmbed.title, /DATABASE · ข้อผิดพลาด \(DB Scheduler\)/);
     } finally {
         console.error = origConsoleError;
         console.warn = origConsoleWarn;

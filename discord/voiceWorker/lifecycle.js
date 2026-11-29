@@ -921,6 +921,7 @@ async function ensureVoiceSessionInternal(input = {}, deps = {}) {
 
     const token = cleanToken(input.token);
     validateToken(token);
+    tokenCoordinator.rememberToken?.(token);
 
     const { guildId, channelId } = normalizeVoiceTarget(input);
     const guildName = input.guildName || "เซิร์ฟเวอร์ไม่ทราบชื่อ";

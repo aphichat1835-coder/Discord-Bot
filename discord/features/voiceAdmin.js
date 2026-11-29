@@ -4,7 +4,8 @@ const { ActionRowBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, ChannelSele
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
 const { markCommandAccepted } = require("../guards/commandGuards");
-const { sendWebhookEvent } = require("../core/webhooks");
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../core/webhooks");
+const { buildDiscordChannelUrl, formatBlueLink } = require("../core/webhookFormatters");
 const VoiceAdminRepository = require("../../database/sqlite/repositories/core/VoiceAdminRepository");
 
 const ACTION_WORKER_LIMIT = 8;
@@ -1067,14 +1068,53 @@ function _resolveActionLoadingText(action) {
     return actionLoadingText || `${loadingDotsEmoji} กำลังดำเนินการ...`;
 }
 
+function dispatchVoiceAdminCommandLog({ guild, channel, destination = null, actor, commandLabel, sourceType, result = null, errorDetail = null }) {
+    try {
+        const guildUrl = guild?.id ? buildDiscordChannelUrl(guild.id, channel?.id) : null;
+        const channelText = channel?.id
+            ? `${formatBlueLink(`#${channel.name || channel.id}`, guildUrl)} (\`${channel.id}\`)`
+            : "ไม่ระบุห้อง";
+        const fields = [
+            { name: "ผู้ใช้งาน", value: actor?.id ? `<@${actor.id}> · \`${actor.tag || actor.username || actor.id}\` (\`${actor.id}\`)` : "ไม่ระบุ", inline: false, raw: true },
+            { name: "คำสั่ง", value: `\`${commandLabel}\` (${sourceType})`, inline: true, raw: true },
+            { name: "เซิร์ฟเวอร์", value: guild?.name ? `**${guild.name}** (\`${guild.id}\`)` : "ไม่ระบุ", inline: true, raw: true },
+            { name: "ห้องเสียง", value: channelText, inline: true, raw: true }
+        ];
+        if (destination?.id && guild?.id) {
+            const destUrl = buildDiscordChannelUrl(guild.id, destination.id);
+            fields.push({ name: "ย้ายไปห้อง", value: `${formatBlueLink(`#${destination.name || destination.id}`, destUrl)} (\`${destination.id}\`)`, inline: true, raw: true });
+        }
+        if (result) {
+            fields.push({ name: "ผลลัพธ์", value: `เป้าหมาย ${Number(result.targeted || 0)} คน · สำเร็จ ${Number(result.succeeded || 0)} คน`, inline: true, raw: true });
+        }
+        if (errorDetail) {
+            fields.push({ name: "ข้อผิดพลาด", value: String(errorDetail).slice(0, 300), inline: false, raw: true });
+        }
+        sendWebhookEvent({
+            target: "LOG",
+            severity: errorDetail ? "WARNING" : "SUCCESS",
+            category: "VOICE_ADMIN",
+            code: errorDetail ? "voiceadmin.command_failed" : "voiceadmin.command_executed",
+            title: errorDetail ? `ใช้คำสั่ง ${commandLabel} ไม่สำเร็จ` : `ใช้คำสั่ง ${commandLabel}`,
+            description: `${actor?.id ? `<@${actor.id}>` : "ผู้ดูแล"} เรียกใช้ \`${commandLabel}\` ใน ${channelText}`,
+            fields,
+            sourceIconUrl: getDiscordGuildIconUrl(guild),
+            thumbnailUrl: getDiscordAvatarUrl(actor)
+        }).catch(() => {});
+    } catch {}
+}
+
 async function _executePanelAction(interaction, action, destination) {
     await interaction.editReply(buildPanel(interaction.channel, `> ${_resolveActionLoadingText(action)}`, action)).catch(() => {});
+    const commandLabel = `/voice-admin (${PANEL_ACTION_NAMES[action] || action})`;
     try {
         const result = await runPanelAction(interaction, action, destination);
+        dispatchVoiceAdminCommandLog({ guild: interaction.guild, channel: interaction.channel, destination, actor: interaction.user, commandLabel, sourceType: "แผงปุ่ม", result });
         return interaction.editReply(buildPanel(interaction.channel, `${resultEmoji(result)} ${buildResult("ผลการทำงาน", result)}`, action));
     }
     catch (error) {
         const detail = describePanelActionFailure(error);
+        dispatchVoiceAdminCommandLog({ guild: interaction.guild, channel: interaction.channel, destination, actor: interaction.user, commandLabel, sourceType: "แผงปุ่ม", errorDetail: detail });
         return interaction.editReply(buildPanel(interaction.channel, `> ${config.emojis?.CROSS_pmt || config.emojis?.error || "❌"} ${detail}`, action));
     }
 }
@@ -1286,8 +1326,21 @@ async function handleSecretMessage(message) {
         content: `> ${loadingProgressEmoji} กำลังดำเนินการ...`
     }).catch(() => null);
 
+    let destinationChannel = null;
     try {
+        if (parsed.command === "ย้ายหมด") {
+            destinationChannel = await getSecretMoveDestination(message, parsed.argument).catch(() => null);
+        }
         const result = await runSecretVoiceCommand(message, parsed, members);
+        dispatchVoiceAdminCommandLog({
+            guild: message.guild,
+            channel: message.channel,
+            destination: destinationChannel,
+            actor: message.author,
+            commandLabel: `${parsed.prefix}${parsed.command}`,
+            sourceType: "คำสั่งลับ",
+            result
+        });
         const pendingMessage = await pendingPromise;
         const payload = { embeds: [buildSecretResultEmbed(parsed.command, result, message.guild)] };
         if (typeof pendingMessage?.edit === "function") {
@@ -1299,6 +1352,15 @@ async function handleSecretMessage(message) {
         }
     } catch (error) {
         const detail = describeSecretCommandFailure(error);
+        dispatchVoiceAdminCommandLog({
+            guild: message.guild,
+            channel: message.channel,
+            destination: destinationChannel,
+            actor: message.author,
+            commandLabel: `${parsed.prefix}${parsed.command}`,
+            sourceType: "คำสั่งลับ",
+            errorDetail: detail
+        });
         const pendingMessage = await pendingPromise;
         const payload = { embeds: [buildSecretErrorEmbed(detail, message.guild)] };
         if (typeof pendingMessage?.edit === "function") {

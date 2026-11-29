@@ -9,6 +9,7 @@ const {
     buildCommandAuditPayload
 } = require("./dashboardState");
 const { sendWebhookEvent, getDiscordGuildIconUrl } = require("../core/webhooks");
+const { getSessionTokenSafe } = require("./sessionSerializer");
 const { getQuestLogRepository, getScheduledRunnerRepository } = require("../../database/repositories/quest");
 const { stopScheduledJob } = require("../quest");
 const tokenCoordinator = require("../tokens/tokenCoordinator");
@@ -694,7 +695,21 @@ function registerAdminRoutes({
             if (!tokenHash || typeof tokenHash !== "string") {
                 return res.status(400).json({ success: false, error: "Invalid tokenHash" });
             }
-            const released = tokenCoordinator.releaseQuarantine(tokenHash);
+            let releaseTarget = tokenCoordinator.resolveRawToken?.(tokenHash) || tokenHash;
+            if (releaseTarget === tokenHash && sessionManager?.getAllSessions) {
+                const targetHash = tokenHash.trim().toLowerCase();
+                for (const session of sessionManager.getAllSessions().values()) {
+                    const sessHash = session?.tokenHash || (session?.token ? tokenCoordinator.hashToken(getSessionTokenSafe(sessionManager, session.sessionId)) : null);
+                    if (sessHash && String(sessHash).toLowerCase() === targetHash) {
+                        const decrypted = getSessionTokenSafe(sessionManager, session.sessionId);
+                        if (decrypted) {
+                            releaseTarget = decrypted;
+                            break;
+                        }
+                    }
+                }
+            }
+            const released = tokenCoordinator.releaseQuarantine(releaseTarget, { releasedBy: "Owner Dashboard" });
             res.json({ success: true, released });
         } catch (e) {
             res.status(500).json({ success: false, error: e.message });

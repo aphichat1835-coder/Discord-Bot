@@ -11,6 +11,7 @@ const { cleanupInactiveTokenState } = require('./tokenState');
  * @returns {boolean}
  */
 function acquireActivity(coordinator, token, subsystem, metadata = {}) {
+    coordinator.rememberToken?.(token);
     const hash = coordinator.hashToken(token);
     if (!hash || !subsystem) return false;
 

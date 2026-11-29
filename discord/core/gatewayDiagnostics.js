@@ -118,7 +118,7 @@ function registerGatewayDiagnostics(client, options = {}) {
         const sId = safeLabel(shardId, "unknown");
         console.warn(`${prefix} event=shardReconnecting shard=${sId}`);
         webhooks.sendWebhookEvent({
-            target: "LOG",
+            target: "ALERT",
             severity: "INFO",
             category: "GATEWAY",
             code: "gateway.shard_reconnecting",
@@ -141,7 +141,7 @@ function registerGatewayDiagnostics(client, options = {}) {
         console.log(`${prefix} event=shardResume shard=${sId} replayed=${replayed}`);
         const downtimeText = hadOpenAlert ? ` (ใช้เวลา ${formatElapsedDuration(Date.now() - openedAt)})` : "";
         webhooks.sendWebhookEvent({
-            target: hadOpenAlert ? "ALERT" : "LOG",
+            target: "ALERT",
             severity: "SUCCESS",
             category: "GATEWAY",
             code: "gateway.shard_resumed",

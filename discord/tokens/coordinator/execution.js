@@ -94,6 +94,7 @@ async function executeWithToken(coordinator, token, subsystem, operation, option
     if (typeof operation !== 'function') {
         throw new TypeError('executeWithToken requires operation to be a function');
     }
+    coordinator.rememberToken?.(token);
     const hash = coordinator.hashToken(token);
     if (!hash) {
         return operation();

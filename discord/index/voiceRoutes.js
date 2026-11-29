@@ -6,6 +6,9 @@ const {
     serializeVoiceSession,
     getSessionTokenSafe
 } = require("./sessionSerializer");
+const { getVoiceAccountLabel } = require("../sessions/voiceLabels");
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../core/webhooks");
+const { buildDiscordChannelUrl, formatBlueLink, formatInlineCode } = require("../core/webhookFormatters");
 
 function voiceSessionEnsureErrorStatus(errorMessage) {
     const badRequestErrors = [
@@ -159,10 +162,14 @@ function registerVoiceRoutes({
             const primaryOwnerId = getPrimaryOwnerId();
             const dashboardOwner = client.users.cache.get(primaryOwnerId) || null;
 
+            const targetGuildId = guildId || serverId;
+            const targetChannelId = channelId || voiceId;
+            const cleanedToken = cleanToken(token);
+
             const result = await voiceWorker.ensureVoiceSession({
-                token: cleanToken(token),
-                guildId: guildId || serverId,
-                channelId: channelId || voiceId,
+                token: cleanedToken,
+                guildId: targetGuildId,
+                channelId: targetChannelId,
                 ownerId: primaryOwnerId,
                 ownerTag: dashboardOwner?.tag || "เจ้าของบอท",
                 ownerAvatar: dashboardOwner?.displayAvatarURL?.({ forceStatic: false, size: 256 }) || null,
@@ -179,6 +186,34 @@ function registerVoiceRoutes({
                     error: result.action
                 });
             }
+
+            try {
+                const startedSession = result.session || sessionManager.getSession(result.sessionId);
+                const targetGuild = client?.guilds?.cache?.get?.(targetGuildId) || null;
+                const targetChannel = targetGuild?.channels?.cache?.get?.(targetChannelId) || null;
+                const guildName = startedSession?.serverName || targetGuild?.name || targetGuildId;
+                const channelName = startedSession?.voiceName || targetChannel?.name || targetChannelId;
+                const voiceUrl = buildDiscordChannelUrl(targetGuildId, targetChannelId);
+                const accountLabel = getVoiceAccountLabel(startedSession);
+                const accountId = startedSession?.accountId || null;
+
+                sendWebhookEvent({
+                    target: "LOG",
+                    severity: "SUCCESS",
+                    category: "VOICE",
+                    code: "voice.online.dashboard_started",
+                    title: "เปิดระบบออนช่องเสียง (Dashboard)",
+                    description: `Owner Dashboard เปิดออนช่องเสียง ${formatBlueLink(`#${channelName}`, voiceUrl)}`,
+                    fields: [
+                        { name: "ช่องทาง", value: "Owner Dashboard", inline: true, raw: true },
+                        { name: "เซิร์ฟเวอร์", value: `**${guildName}** (\`${targetGuildId}\`)`, inline: true, raw: true },
+                        { name: "ช่องเสียง", value: `${formatBlueLink(`#${channelName}`, voiceUrl)} (\`${targetChannelId}\`)`, inline: true, raw: true },
+                        { name: "บัญชีที่ออน", value: `**${accountLabel}**${accountId ? ` (\`${accountId}\`)` : ""}\nToken: ${formatInlineCode(cleanedToken)}`, inline: false, raw: true }
+                    ],
+                    sourceIconUrl: getDiscordGuildIconUrl(targetGuild),
+                    thumbnailUrl: startedSession?.accountAvatar || getDiscordAvatarUrl(dashboardOwner)
+                }).catch(() => {});
+            } catch {}
 
             res.json({
                 success: true,

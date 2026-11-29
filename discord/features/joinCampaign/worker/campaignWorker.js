@@ -10,13 +10,15 @@ const { streamCandidates } = require("../services/candidateQueryService");
 const { buildPanelPayload } = require("../ui/panelBuilder");
 const { countEligibleCandidates } = require("../services/candidateQueryService");
 const { getLiveTargetMemberIds } = require("../services/preflightService");
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../../../core/webhooks");
+const { buildDiscordGuildUrl, buildDiscordChannelUrl, formatBlueLink } = require("../../../core/webhookFormatters");
 
 function dispatchSystemicAlert({ code, title, description, error, details = {} }) {
     try {
         const { sendWebhookEvent } = require("../../../core/webhooks");
         if (typeof sendWebhookEvent === "function") {
             sendWebhookEvent({
-                category: "SYSTEM",
+                category: "CAMPAIGN",
                 severity: "CRITICAL",
                 actionRequired: true,
                 code: code || "join_campaign.systemic_error",
@@ -676,6 +678,31 @@ class CampaignWorker {
         } catch (_err) {
             // Best-effort summary embed delivery
         }
+
+        try {
+            const targetGuild = client?.guilds?.cache?.get?.(targetGuildId) || null;
+            const targetUrl = buildDiscordGuildUrl(targetGuildId);
+            const targetLink = formatBlueLink(targetGuildName || targetGuildId, targetUrl, targetGuildName || targetGuildId);
+            const panelUrl = job.startedByChannelId ? buildDiscordChannelUrl(job.guildId || targetGuildId, job.startedByChannelId) : null;
+            const actorUser = job.startedByUserId ? client?.users?.cache?.get?.(job.startedByUserId) : null;
+
+            sendWebhookEvent({
+                target: "LOG",
+                severity: ctx.finalStatus === "COMPLETED" ? "SUCCESS" : "WARNING",
+                category: "CAMPAIGN",
+                code: "join_campaign.finished",
+                title: `แคมเปญดึงสมาชิกจบลง (${ctx.finalStatus})`,
+                description: `ดึงสมาชิกเข้า ${targetLink} สำเร็จ **${ctx.joinedCount}/${requestedQuota}** คน`,
+                fields: [
+                    { name: "เซิร์ฟเวอร์ปลายทาง", value: `${targetLink} (\`${targetGuildId}\`)`, inline: true, raw: true },
+                    { name: "สถานะสุดท้าย", value: String(ctx.finalStatus), inline: true, raw: true },
+                    { name: "สรุปผล", value: `สำเร็จ ${ctx.joinedCount} · อยู่แล้ว ${ctx.alreadyCount} · พลาด ${ctx.failedCount}`, inline: true, raw: true },
+                    ...(panelUrl ? [{ name: "ตำแหน่งแผง", value: formatBlueLink("เปิดห้องแผง /join-panel", panelUrl), inline: true, raw: true }] : [])
+                ],
+                sourceIconUrl: getDiscordGuildIconUrl(targetGuild),
+                thumbnailUrl: getDiscordAvatarUrl(actorUser)
+            }).catch(() => {});
+        } catch {}
 
         try {
             await this._finishPanelUpdate({

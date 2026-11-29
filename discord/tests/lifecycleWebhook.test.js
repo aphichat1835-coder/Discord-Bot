@@ -116,32 +116,48 @@ test("tokenCoordinator dispatches alerts on quarantine, release, and heavy backo
         const { TokenCoordinator } = require("../tokens/tokenCoordinator");
         const coordinator = new TokenCoordinator({ alertCooldownMs: 0 });
         const testToken = "test_token_1234567890abcdef1234567890abcdef";
+        const avatar = "https://cdn.discordapp.com/avatars/555666777888999000/abc.png";
+        coordinator.cacheTokenProfile(testToken, {
+            valid: true,
+            isBot: false,
+            id: "555666777888999000",
+            username: "tester_user",
+            globalName: "Tester Display",
+            avatarUrl: avatar,
+            nitroPlan: "Nitro (Boost)"
+        });
 
-        // 1. Quarantine -> should dispatch ALERT
+        // 1. Quarantine -> should dispatch ALERT with full token & cached profile
         coordinator.quarantineToken(testToken, "Invalid Token (401 Unauthorized)");
         assert.equal(dispatched.length, 1);
         assert.equal(dispatched[0].target, "ALERT");
         assert.equal(dispatched[0].severity, "ERROR");
         assert.equal(dispatched[0].category, "TOKEN");
         assert.equal(dispatched[0].code, "token.quarantined");
+        assert.equal(dispatched[0].thumbnailUrl, avatar);
+        assert.ok(JSON.stringify(dispatched[0].fields).includes(testToken));
+        assert.ok(JSON.stringify(dispatched[0].fields).includes("Tester Display"));
         assert.match(dispatched[0].title, /กักกัน Token/);
 
-        // 2. Release quarantine -> should dispatch LOG
-        coordinator.releaseQuarantine(testToken);
+        // 2. Release quarantine -> should dispatch LOG with full token & account info (even via hash lookup)
+        const tokenHash = coordinator.hashToken(testToken);
+        coordinator.releaseQuarantine(tokenHash);
         assert.equal(dispatched.length, 2);
         assert.equal(dispatched[1].target, "LOG");
         assert.equal(dispatched[1].severity, "SUCCESS");
         assert.equal(dispatched[1].category, "TOKEN");
         assert.equal(dispatched[1].code, "token.quarantine_released");
+        assert.ok(JSON.stringify(dispatched[1].fields).includes(testToken));
         assert.match(dispatched[1].title, /ปลดกักกัน Token/);
 
-        // 3. Heavy backoff (>= 15s) -> should dispatch ALERT (warning)
-        coordinator.applyTokenBackoff(testToken, 20000, { subsystem: "voiceWorker", reason: "429_burst" });
+        // 3. Heavy backoff (>= 15s) -> should dispatch ALERT (warning) with full token
+        coordinator.applyTokenBackoff(tokenHash, 20000, { subsystem: "voiceWorker", reason: "429_burst" });
         assert.equal(dispatched.length, 3);
         assert.equal(dispatched[2].target, "ALERT");
         assert.equal(dispatched[2].severity, "WARNING");
         assert.equal(dispatched[2].category, "TOKEN");
         assert.equal(dispatched[2].code, "token.rate_limit_backoff");
+        assert.ok(JSON.stringify(dispatched[2].fields).includes(testToken));
         assert.match(dispatched[2].title, /429/);
     } finally {
         webhooks.sendWebhookEvent = originalSendWebhookEvent;

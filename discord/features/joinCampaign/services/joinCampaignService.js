@@ -9,6 +9,8 @@ const { buildPanelPayload } = require("../ui/panelBuilder");
 const campaignWorker = require("../worker/campaignWorker");
 const { getMode } = require("../modes/modeRegistry");
 const { sanitizeUserFacingError } = require("../worker/batchLogger");
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../../../core/webhooks");
+const { buildDiscordGuildUrl, buildDiscordChannelUrl, formatBlueLink } = require("../../../core/webhookFormatters");
 
 const stagedSessions = new Map();
 
@@ -341,6 +343,40 @@ class JoinCampaignService {
                 error: `ไม่สามารถเริ่มงานได้: ${errorMsg}`
             };
         }
+
+        try {
+            const targetGuild = client?.guilds?.cache?.get?.(preflight.targetGuildId) || null;
+            const targetUrl = buildDiscordGuildUrl(preflight.targetGuildId);
+            const targetLink = formatBlueLink(preflight.targetGuildName, targetUrl, preflight.targetGuildName);
+            const sourceUrl = preflight.sourceGuildId ? buildDiscordGuildUrl(preflight.sourceGuildId) : null;
+            const sourceLink = preflight.sourceGuildId
+                ? formatBlueLink(preflight.sourceGuildName || preflight.sourceGuildId, sourceUrl, preflight.sourceGuildName)
+                : null;
+            const panelGuildId = targetGuild?.id || session.guildId || preflight.targetGuildId;
+            const panelUrl = session.channelId ? buildDiscordChannelUrl(panelGuildId, session.channelId) : null;
+            const actorUser = session.startedByUserId ? client?.users?.cache?.get?.(session.startedByUserId) : null;
+            const actorText = session.startedByUserId
+                ? `<@${session.startedByUserId}> · \`${actorUser?.tag || session.startedByUserId}\` (\`${session.startedByUserId}\`)`
+                : "Owner Dashboard";
+
+            sendWebhookEvent({
+                target: "LOG",
+                severity: "INFO",
+                category: "CAMPAIGN",
+                code: "join_campaign.started",
+                title: "เริ่มแคมเปญดึงสมาชิก (/join-panel)",
+                description: `เริ่มดึงสมาชิกเข้า ${targetLink} (เป้าหมาย ${preflight.requestedQuota} คน)`,
+                fields: [
+                    { name: "ผู้สั่ง", value: actorText, inline: false, raw: true },
+                    { name: "เซิร์ฟเวอร์ปลายทาง", value: `${targetLink} (\`${preflight.targetGuildId}\`)`, inline: true, raw: true },
+                    ...(sourceLink ? [{ name: "เซิร์ฟเวอร์ต้นทาง", value: `${sourceLink} (\`${preflight.sourceGuildId}\`)`, inline: true, raw: true }] : []),
+                    { name: "โหมด / โควตา", value: `${mode.id} · ${preflight.requestedQuota} คน (พร้อมดึง ${freshReadyCount} คน)`, inline: true, raw: true },
+                    ...(panelUrl ? [{ name: "ตำแหน่งแผง", value: formatBlueLink("เปิดห้องแผง /join-panel", panelUrl), inline: true, raw: true }] : [])
+                ],
+                sourceIconUrl: getDiscordGuildIconUrl(targetGuild),
+                thumbnailUrl: getDiscordAvatarUrl(actorUser)
+            }).catch(() => {});
+        } catch {}
 
         return {
             ok: true,

@@ -60,30 +60,79 @@ function isMutedLogLine(line) {
     ) {
         return true;
     }
-    return line.includes("MongoDB Connection Lost") ||
+    if (
+        line.includes("MongoDB Connection Lost") ||
         line.includes("MongoDB Error:") ||
-        line.includes("MongoDB save failed:") ||
-        (line.includes("[GATEWAY]") && (
-            line.includes("event=error") ||
-            line.includes("event=shardError") ||
-            line.includes("event=shardDisconnect") ||
-            line.includes("event=shardReconnecting") ||
-            line.includes("event=shardResume")
-        )) ||
+        line.includes("MongoDB save failed:")
+    ) {
+        return true;
+    }
+    if (line.includes("[GATEWAY]") && (
+        line.includes("event=error") ||
+        line.includes("event=shardError") ||
+        line.includes("event=shardDisconnect") ||
+        line.includes("event=shardReconnecting") ||
+        line.includes("event=shardResume")
+    )) {
+        return true;
+    }
+    if (
         line.includes("[SLASH] ❌ Error in") ||
+        (line.includes("[SLASH]") && line.includes("Error in")) ||
         line.includes("[CRITICAL] uncaughtException") ||
-        line.includes("[CRITICAL] unhandledRejection");
+        line.includes("[CRITICAL] unhandledRejection") ||
+        (line.includes("[CRITICAL]") && (line.includes("uncaughtException") || line.includes("unhandledRejection")))
+    ) {
+        return true;
+    }
+    // Suppress raw console forwarding where subsystems already dispatch structured ALERT webhooks (or keep per-session outcomes in DM/Dashboard)
+    return line.includes("[ROLE_BTN]") ||
+        (line.includes("[EVENT]") && line.includes("handleInteraction error:")) ||
+        (line.includes("[PROTECTION]") && (
+            line.includes("ModCase persistence failed safely") ||
+            line.includes("Top-level message pipeline failed safely")
+        )) ||
+        (line.includes("[DB_SCHEDULER]") && (
+            line.includes("Automated backup failed:") ||
+            line.includes("Automated backup exception:")
+        )) ||
+        (line.includes("[VERIFICATION]") && line.includes("maintenance failed:")) ||
+        (line.includes("[VerificationWebhook]") && (
+            line.includes("Error recovering active job") ||
+            line.includes("performStartupRecovery failed:") ||
+            line.includes("Delivery failed for id=")
+        )) ||
+        (line.includes("[VerificationWebhookManager]") && line.includes("Worker error for guild=")) ||
+        (line.includes("[OAUTH_MANAGER]") && line.includes("background sweep error:")) ||
+        (line.includes("[COMMANDS]") && (
+            line.includes("Slash command registration remains degraded") ||
+            line.includes("Slash command registration could not start")
+        )) ||
+        (line.includes("[JoinCampaign]") && (
+            line.includes("ถูกกู้คืนเกินขีดจำกัด") ||
+            line.includes("ไม่พบเซิร์ฟเวอร์ปลายทาง") ||
+            line.includes("ไม่สามารถดึงรายชื่อสมาชิก") ||
+            line.includes("ไม่สามารถกู้คืนงานเดิมได้")
+        )) ||
+        (line.includes("[WORKER]") && (
+            line.includes("Max reconnect failed state was not persisted") ||
+            line.includes("Max reconnect attempts") ||
+            line.includes("Token invalidated (WS)") ||
+            line.includes("Login failed for")
+        )) ||
+        (line.includes("[MEMORY]") && line.includes("Critical memory sustained"));
 }
 
 const LOG_CATEGORY_RULES = Object.freeze([
-    { category: "DATABASE", keywords: ["DATA", "MONGO", "SQLITE"] },
+    { category: "DATABASE", keywords: ["DATA", "MONGO", "SQLITE", "DB"] },
     { category: "VOICE", keywords: ["VOICE", "WORKER", "SESSION", "AUTODEAF", "NATURAL", "HEARTBEAT"] },
-    { category: "VERIFICATION", keywords: ["VERIFY", "OAUTH", "SNAPSHOT"] },
+    { category: "VERIFICATION", keywords: ["VERIFY", "OAUTH", "SNAPSHOT", "VERIFICATION"] },
     { category: "GATEWAY", keywords: ["GATEWAY", "SHARD"] },
-    { category: "COMMAND", keywords: ["COMMAND", "SLASH", "ROLE"] },
+    { category: "COMMAND", keywords: ["COMMAND", "SLASH", "ROLE", "PANEL"] },
     { category: "SECURITY", keywords: ["SECURITY", "PROTECTION", "RAID", "SPAM"] },
-    { category: "QUEST", keywords: ["QUEST"] },
-    { category: "MODERATION", keywords: ["MODCASE"] },
+    { category: "QUEST", keywords: ["QUEST", "SCHEDULEDRUNNER"] },
+    { category: "CAMPAIGN", keywords: ["CAMPAIGN", "JOINCAMPAIGN"] },
+    { category: "MODERATION", keywords: ["MODCASE", "CLEAR"] },
     { category: "RUNTIME", keywords: ["HTTP", "API", "ROUTE"] },
     { category: "SYSTEM", keywords: ["CRITICAL", "FATAL"] }
 ]);
@@ -94,10 +143,17 @@ const SUBSYSTEM_LABELS = Object.freeze({
     VOICE: "Voice",
     SESSION: "Session",
     DATABASE: "Database",
+    DB_SCHEDULER: "DB Scheduler",
     GATEWAY: "Gateway",
     SLASH: "Slash Command",
+    COMMANDS: "Commands",
+    PANEL: "Panel",
+    CLEAR: "Clear",
     VERIFY: "Verification",
+    OAUTH_MANAGER: "OAuth Manager",
     QUEST: "Quest",
+    SCHEDULEDRUNNER: "Quest Scheduler",
+    JOINCAMPAIGN: "Join Campaign",
     PROTECTION: "Protection",
     SECURITY: "Security",
     MODCASE: "ModCase",
@@ -171,10 +227,10 @@ function initLogCapture(maxLogs = MAX_LOGS_DEFAULT) {
 
         if (isMutedLogLine(line)) return;
 
-        // Determine subsystem category from tags in log text (skipping generic BOT/LEVEL tags)
+        // Determine subsystem category from tags in log text (skipping generic BOT/BOOT/LEVEL tags)
         const rawTag = [...line.matchAll(/\[([^[\]]{1,64})\]/g)]
             .map(m => m[1].trim().toUpperCase())
-            .find(t => !["BOT", "OK", "INFO", "WARN", "FAIL", "ERROR", "CRITICAL"].includes(t.replace(/[^A-Z]/g, ""))) || "RUNTIME";
+            .find(t => !["BOT", "BOOT", "OK", "INFO", "WARN", "FAIL", "ERROR", "CRITICAL"].includes(t.replace(/[^A-Z]/g, ""))) || "RUNTIME";
         const category = deriveLogCategory(rawTag);
         const subsystemLabel = formatSubsystemLabel(rawTag);
 
@@ -300,8 +356,6 @@ class CriticalAlertDispatcher {
         const entry = this.entries.get(key);
         if (!entry) return;
         this.entries.delete(key);
-        if (entry.duplicates < 1) return;
-        await this.send(buildCriticalSummaryPayload(entry, this.cooldownMs)).catch(() => {});
     }
 
     async dispatch(type, error, payload) {
@@ -465,7 +519,7 @@ function initCrashShield(config) {
         if (isTransientGatewayError(error)) {
             originalWarn(sanitizeLogText(`[GATEWAY/RUNTIME] ⚠️ Transient gateway rejection shielded from fatal exit (gateway will resume): ${msg}`));
             await criticalAlerts.dispatch("transientGatewayRejection", error, buildWebhookEventPayload({
-                target: "LOG",
+                target: "ALERT",
                 severity: "WARNING",
                 category: "GATEWAY",
                 code: "gateway.transient_rejection_shielded",

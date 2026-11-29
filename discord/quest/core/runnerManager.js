@@ -79,6 +79,7 @@ const {
 } = require('./questDm');
 const { getQuestLogRepository } = require('../../../database/repositories/quest');
 const { sendWebhookEvent } = require('../../core/webhooks');
+const { dispatchQuestSessionStartedLog } = require('./questWebhookLogs');
 
 const jobs = new Map(); // key: jobKey -> jobRecord
 const activeRunPromises = new Set();
@@ -1262,14 +1263,20 @@ async function startUserQuestSession({
     client,
     invokerId,
     invokerTag,
+    invokerAvatarUrl = null,
     guildId = null,
+    guildName = null,
+    guildIconUrl = null,
     channelId = null,
+    channelName = null,
+    panelUrl = null,
     logChannelId = null,
     tokens = [],
     mode = 'oneshot'
 }) {
     return withOwnerAdmissionLock(invokerId, async () => {
         const results = [];
+        const accountSummaries = [];
         let startIndex = Date.now();
 
         // Create QuestLog in SQLite
@@ -1294,22 +1301,6 @@ async function startUserQuestSession({
             // Ignored: Best-effort audit logging into QuestLogRepository
         }
 
-        // Emit startup webhook event
-        sendWebhookEvent({
-            severity: 'INFO',
-            category: 'QUEST',
-            code: 'quest.session.started',
-            title: 'เริ่มทำ Quest อัตโนมัติ',
-            description: `<@${invokerId}> เริ่มทำ Discord Quest (${tokens.length} บัญชี · โหมด ${mode})`,
-            context: {
-                'ผู้ดำเนินการ': `${invokerTag} (${invokerId})`,
-                'เซิร์ฟเวอร์': guildId ? `Guild ID: ${guildId}` : 'Direct',
-                'จำนวน': `${tokens.length} บัญชี`,
-                'โหมด': mode
-            },
-            dedupeKey: `quest-started:${invokerId}:${startIndex}`
-        }).catch(() => {});
-
         for (let i = 0; i < tokens.length; i++) {
             const token = tokens[i];
             try {
@@ -1318,16 +1309,33 @@ async function startUserQuestSession({
                     me = await fetchMe(token);
                 } catch (authErr) {
                     results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} Token ลำดับที่ ${i + 1} ไม่ถูกต้องหรือหมดอายุ` });
+                    accountSummaries.push({
+                        index: i + 1,
+                        started: false,
+                        statusText: 'Token ไม่ถูกต้อง/หมดอายุ',
+                        token
+                    });
                     continue;
                 }
 
                 const accountId = me.id;
                 const username = me.username;
+                const globalName = me.global_name || null;
                 const avatarUrl = resolveDiscordAvatarUrl(me);
 
                 await withAccountAdmissionLock(accountId, async () => {
                     if (findAnyJobByAccount(accountId)) {
                         results.push({ started: false, line: `${config.emojis?.warning || '⚠️'} **${username}** : Token นี้ กำลังทำงานอยู่เเล้วในระบบ` });
+                        accountSummaries.push({
+                            index: i + 1,
+                            started: false,
+                            accountId,
+                            username,
+                            globalName,
+                            avatarUrl,
+                            statusText: 'กำลังทำงานอยู่แล้วในระบบ',
+                            token
+                        });
                         return;
                     }
 
@@ -1369,11 +1377,45 @@ async function startUserQuestSession({
                             ? `🤖 เริ่มระบบอัตโนมัติรายวัน: **${username}**\n   ตรวจทันที และตรวจประจำเวลา **00:00 / 08:00 / 16:00 น.**`
                             : `${config.emojis?.check_alt || config.emojis?.success || '✅'} เริ่ม Quest auto : **${username}**`
                     });
+                    accountSummaries.push({
+                        index: i + 1,
+                        started: true,
+                        accountId,
+                        username,
+                        globalName,
+                        avatarUrl,
+                        statusText: 'เริ่มทำแล้ว ✅',
+                        token
+                    });
                 });
             } catch (err) {
                 results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} บัญชีลำดับที่ ${i + 1} ไม่สำเร็จ: ${err.message}` });
+                accountSummaries.push({
+                    index: i + 1,
+                    started: false,
+                    statusText: `ล้มเหลว: ${err.message}`,
+                    token
+                });
             }
         }
+
+        dispatchQuestSessionStartedLog({
+            client,
+            invokerId,
+            invokerTag,
+            invokerAvatarUrl,
+            guildId,
+            guildName,
+            guildIconUrl,
+            channelId,
+            channelName,
+            panelUrl,
+            logChannelId,
+            tokens,
+            mode,
+            startIndex,
+            accountSummaries
+        });
 
         return results;
     });

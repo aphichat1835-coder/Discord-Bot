@@ -51,7 +51,8 @@ const {
     getWebhookDiagnostics,
     getOwnerDashboardBaseUrl,
     getDiscordAvatarUrl,
-    getDiscordGuildIconUrl
+    getDiscordGuildIconUrl,
+    setDefaultBotProfile
 } = require("./core/webhooks");
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -601,6 +602,10 @@ async function initializeClientReady() {
     const readyStartedAt = Date.now();
     system.botReadyAt = Date.now();
     system.crashShieldReady = true;
+    setDefaultBotProfile({
+        avatarUrl: getDiscordAvatarUrl(client.user),
+        tag: client.user?.tag || null
+    });
     bootLog.success("DISCORD", "Discord ready event received", { user: client.user.tag });
     voiceWorker.setShuttingDown(false);
     dmService.start();
