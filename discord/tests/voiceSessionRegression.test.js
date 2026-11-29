@@ -3,8 +3,8 @@
  *
  * Regression tests สำหรับ voice/session flow:
  * 1. Discord ID 17–22 หลักผ่าน validation ทั้ง worker และ panel helper
- * 2. Owner Mode กับ Guild Admin Mode แยกสิทธิ์ถูกต้อง
- * 3. Guild Admin เริ่ม session ข้าม guild ไม่ได้
+ * 2. Owner Mode กับ User Mode แยกสิทธิ์ถูกต้อง
+ * 3. ผู้ใช้ทั่วไปเริ่ม session ข้าม guild ได้ แต่เห็น/คุมได้เฉพาะ session ของตัวเอง (แชร์ข้ามแผงได้)
  * 4. Owner/global control เห็นทุก session ได้
  * 5. ensureVoiceSession() ต้องไม่พึ่ง main bot guild fetch
  *
@@ -30,6 +30,7 @@ const panelInteractionsTest = require("../commands/panelInteractions")._test;
 const isOwnerGlobalControl = panelInteractionsTest.isOwnerGlobalControl;
 const getVisibleVoiceSessions = panelInteractionsTest.getVisibleVoiceSessions;
 const canControlSession = panelInteractionsTest.canControlSession;
+const ensureStartAllowed = panelInteractionsTest.ensureStartAllowed;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CONTRACT COPIES — เฉพาะฟังก์ชันที่ยังต้อง inline เพราะพึ่ง Discord/DB runtime
@@ -43,16 +44,6 @@ function normalizeVoiceTarget(input = {}) {
     if (!/^\d{17,22}$/.test(guildId)) throw new Error("INVALID_GUILD_ID");
     if (!/^\d{17,22}$/.test(channelId)) throw new Error("INVALID_VOICE_CHANNEL_ID");
     return { guildId, channelId };
-}
-
-// Source: discord/commands/panelInteractions.js :: ensureStartAllowed (guild cross-check only)
-function ensureStartAllowed_crossGuildCheck(interaction, serverId, shadowMasterId, ownerId = null) {
-    // Reuse imported isOwnerGlobalControl
-    if (isOwnerGlobalControl(interaction, shadowMasterId)) return null;
-    if (serverId !== interaction.guild?.id) {
-        return "cross_guild_blocked";
-    }
-    return "same_guild_proceed";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -213,6 +204,14 @@ test("getVisibleVoiceSessions: another member sees only their own sessions", () 
     assert.equal(visible[0].serverId, "guild-B");
 });
 
+test("getVisibleVoiceSessions: cross-panel user sees own sessions started in other guilds, never others", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const interactionFromAnotherGuildPanel = makeInteraction({ userId: "admin-B", guildId: "guild-A" });
+    const visible = getVisibleVoiceSessions(interactionFromAnotherGuildPanel, () => SESSIONS, "shadow-999");
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0].sessionId, "s2");
+    assert.equal(visible[0].serverId, "guild-B");
+});
+
 test("getVisibleVoiceSessions: admin with no matching guild sees zero sessions", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const interaction = makeInteraction({ userId: "admin-C", guildId: "guild-C" });
     const visible = getVisibleVoiceSessions(interaction, () => SESSIONS, "shadow-999");
@@ -250,24 +249,24 @@ test("canControlSession: returns false for null session", () => { // NOSONAR -- 
 
 
 // ════════════════════════════════════════════════════════════════════════════
-//  7. ensureStartAllowed — guild admin cross-guild block
+//  7. ensureStartAllowed — any user can start session in any guild
 // ════════════════════════════════════════════════════════════════════════════
-test("ensureStartAllowed: owner can start session in any guild", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("ensureStartAllowed: owner can start session in any guild", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const interaction = makeInteraction({ userId: "shadow-1", guildId: "guild-A" });
-    const result = ensureStartAllowed_crossGuildCheck(interaction, "guild-B", "shadow-1");
+    const result = await ensureStartAllowed(interaction, "guild-B", "shadow-1");
     assert.equal(result, null);
 });
 
-test("ensureStartAllowed: guild admin blocked from starting session in another guild", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
-    const interaction = makeInteraction({ userId: "admin-A", guildId: "guild-A" });
-    const result = ensureStartAllowed_crossGuildCheck(interaction, "guild-B", "shadow-999");
-    assert.equal(result, "cross_guild_blocked");
+test("ensureStartAllowed: regular member can start session in another guild", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const interaction = makeInteraction({ userId: "member-1", guildId: "guild-A" });
+    const result = await ensureStartAllowed(interaction, "guild-B", "shadow-999");
+    assert.equal(result, null);
 });
 
-test("ensureStartAllowed: guild admin in same guild proceeds to next check", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
-    const interaction = makeInteraction({ userId: "admin-A", guildId: "guild-A" });
-    const result = ensureStartAllowed_crossGuildCheck(interaction, "guild-A", "shadow-999");
-    assert.equal(result, "same_guild_proceed");
+test("ensureStartAllowed: regular member in same guild can start session", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const interaction = makeInteraction({ userId: "member-1", guildId: "guild-A" });
+    const result = await ensureStartAllowed(interaction, "guild-A", "shadow-999");
+    assert.equal(result, null);
 });
 
 // ════════════════════════════════════════════════════════════════════════════

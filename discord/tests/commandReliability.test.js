@@ -92,11 +92,26 @@ test("voice panel update reports persistence failure", async () => { // NOSONAR 
     }
 });
 
+test("voice panel rejects non-owner even with ADMINISTRATOR permission", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    let reply = null;
+    const interaction = {
+        guild: { id: "guild" },
+        user: { id: "not-owner-user-999" },
+        member: { permissions: { has: () => true } },
+        reply: async payload => { reply = payload; return payload; }
+    };
+    await commands._test.handleVoiceOnlineCommand(interaction);
+    assert.equal(reply.flags, MessageFlags.Ephemeral);
+    assert.match(reply.content, /เจ้าของบอท/);
+});
+
 test("voice panel rejects a second create while the guild operation is active", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const ownerId = process.env.OWNER_ID || require("../config.json").system.ownerId;
     commands._test.activePanelCreates.add("guild");
     let reply = null;
     const interaction = {
         guild: { id: "guild" },
+        user: { id: ownerId },
         member: { permissions: { has: () => true } },
         reply: async payload => { reply = payload; return payload; }
     };

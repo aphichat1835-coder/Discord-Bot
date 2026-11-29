@@ -337,13 +337,7 @@ function validateStartFields({ token, tokens, serverId, voiceId } = {}) {
     return null;
 }
 
-async function ensureStartAllowed(interaction, serverId, shadowMasterId) {
-    if (isOwnerGlobalControl(interaction, shadowMasterId)) return null;
-
-    if (serverId !== interaction.guild?.id) {
-        return `> ${config.emojis?.no_entry || "⛔"} สมาชิกเริ่ม session ได้เฉพาะเซิร์ฟเวอร์ที่กำลังกดแผงนี้เท่านั้น`;
-    }
-
+async function ensureStartAllowed(_interaction, _serverId, _shadowMasterId) {
     return null;
 }
 

@@ -33,8 +33,8 @@ const {
     handleButton,
     handleModal
 } = require("./commands/panelInteractions");
+const { isConfiguredOwner } = require("./core/env");
 const {
-    requireMemberPermission,
     safeReply,
     markCommandAccepted
 } = require("./guards/commandGuards");
@@ -234,12 +234,12 @@ async function retirePreviousPanel(interaction, previousPanel, newMessage) {
 }
 
 async function handleVoiceOnlineCommand(interaction) {
-    const allowed = await requireMemberPermission(
-        interaction,
-        "ADMINISTRATOR",
-        `> ${config.emojis.no_entry} ไม่มีสิทธิ์ผู้ดูแลระบบ`
-    );
-    if (!allowed) return null;
+    if (!isConfiguredOwner(config, interaction.user?.id)) {
+        return safeReply(interaction, {
+            content: `> ${config.emojis?.no_entry || "⛔"} คำสั่งเปิดแผงควบคุม \`/voice-online\` สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
+            flags: MessageFlags.Ephemeral
+        });
+    }
     const guildId = String(interaction.guild.id);
     if (activePanelCreates.has(guildId)) {
         return interaction.reply({

@@ -15,4 +15,4 @@
 - **Master Token Coordinator (`discord/tokens/tokenCoordinator.js`):** Centralized token concurrency, 429 rate-limit backoff, and quarantine lifecycle. Subsystems must register with coordinator and honor quarantine states.
 - **Transient Gateway Error Shielding (`discord/index/system.js`):** Transient network errors (Cloudflare 520–525/502–504, socket resets, handshake timeouts) must be shielded from fatal exit to allow automatic `shardResume`.
 - **Hosting Baseline:** The application runs 24/7 on dedicated Discord Bot Hosting (Pterodactyl / VPS / Node container) with a steady memory profile of ~210–230MB RSS under 13+ concurrent voice sessions.
-- **Quality Gates:** All changes must pass `npm run check` (11 static/runtime gates) and `npm test` (2,050 automated tests across 4 suites / 202 test files).
+- **Quality Gates:** All changes must pass `npm run check` (11 static/runtime gates) and `npm test` (2,052 automated tests across 4 suites / 202 test files).

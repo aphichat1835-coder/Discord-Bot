@@ -581,7 +581,7 @@ Do not commit real values.
 
 ## 11. Validation
 
-The project enforces zero-regression quality gates with 100% pass baseline across 2,050 automated tests (4 suites / 202 test files):
+The project enforces zero-regression quality gates with 100% pass baseline across 2,052 automated tests (4 suites / 202 test files):
 
 ```bash
 npm run check
@@ -591,8 +591,8 @@ npm audit --audit-level=high
 ```
 
 Individual test suites:
-- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (885 tests across 101 test files).
-- `npm run test:voice`: Voice worker, session manager, and voice cache tests (225 tests across 21 test files).
+- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (886 tests across 101 test files).
+- `npm run test:voice`: Voice worker, session manager, and voice cache tests (226 tests across 21 test files).
 - `npm run test:verification`: Single-process verification runtime and OAuth contracts (712 tests across 52 test files).
 - `npm run test:database`: SQLite and MongoDB persistence, telemetry, and recovery tests (228 tests across 28 test files).
 
