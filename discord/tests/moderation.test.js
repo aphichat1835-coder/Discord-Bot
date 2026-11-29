@@ -287,3 +287,43 @@ test("moderation deleteChannelMessages stops cleanly when deadlineMs has passed"
     assert.equal(result.deleted, 0);
     assert.equal(result.timedOut, true);
 });
+
+test("moderation deleteChannelMessages rechecks deadline after fetchMessageBatch before bulkDelete", async () => {
+    let bulkDeleteCalled = false;
+    const now = Date.now();
+    const deadlineMs = now + 15;
+
+    const result = await moderation._test.deleteChannelMessages(
+        {
+            messages: {
+                fetch: async () => {
+                    await new Promise(resolve => setTimeout(resolve, 35));
+                    return [
+                        { id: "m1", createdTimestamp: now - 1000, delete: async () => {} },
+                        { id: "m2", createdTimestamp: now - 2000, delete: async () => {} }
+                    ];
+                }
+            },
+            bulkDelete: async () => {
+                bulkDeleteCalled = true;
+                return new Map();
+            }
+        },
+        10,
+        now,
+        { deadlineMs }
+    );
+
+    assert.equal(bulkDeleteCalled, false, "bulkDelete must not execute once fetch completes after deadline");
+    assert.equal(result.deleted, 0);
+    assert.equal(result.timedOut, true);
+});
+
+test("moderation buildClearResultEmbed includes timeout field even when deleted is 0", () => {
+    const embed = moderation._test.buildClearResultEmbed(
+        { channel: { id: "ch_zero_timeout" } },
+        { requested: 50, fetched: 10, deleted: 0, failed: 10, timedOut: true }
+    );
+    const fields = embed.toJSON().fields || [];
+    assert.ok(fields.some(f => f.name.includes("หยุดตามกรอบเวลา")));
+});

@@ -37,7 +37,7 @@ test("sessionManager dispatches alerts on MongoDB connection loss and recovery",
         assert.equal(dispatched[1].category, "DATABASE");
         assert.equal(dispatched[1].code, "database.connection_restored");
         assert.equal(dispatched[1].state, "RESOLVED");
-        assert.equal(dispatched[1].dedupeKey, "database-connection-restored");
+        assert.match(dispatched[1].dedupeKey, /^database-connection-restored:\d+$/);
         assert.equal(dispatched[1].dedupeMs, 60 * 1000);
 
         // 4. Simulate independent error while connected -> should emit ERROR alert
@@ -49,11 +49,17 @@ test("sessionManager dispatches alerts on MongoDB connection loss and recovery",
         assert.equal(dispatched[2].code, "database.error");
         assert.equal(dispatched[2].state, "OPEN");
 
-        // 5. Simulate connected again -> should emit connection_restored for recovery from error
+        // 5. Simulate connected again -> should emit connection_restored with distinct incident dedupeKey
         mongoose.connection.emit("connected");
         assert.equal(dispatched.length, 4);
         assert.equal(dispatched[3].code, "database.connection_restored");
         assert.equal(dispatched[3].state, "RESOLVED");
+        assert.match(dispatched[3].dedupeKey, /^database-connection-restored:\d+$/);
+        assert.notEqual(dispatched[3].dedupeKey, dispatched[1].dedupeKey);
+        assert.ok(
+            dispatched[0].fields?.some(f => f.name === "เริ่มหลุด" && f.raw === true && /<t:\d+:T>/.test(f.value)),
+            "database.connection_lost timestamp field must be raw so Discord renders <t:...>"
+        );
     } finally {
         webhooks.sendWebhookEvent = originalSendWebhookEvent;
     }
@@ -197,5 +203,27 @@ test("sessionManager suppresses short MongoDB disconnects within grace window an
         webhooks.sendWebhookEvent = originalSendWebhookEvent;
         if (originalGrace === undefined) delete process.env.MONGO_ALERT_GRACE_MS;
         else process.env.MONGO_ALERT_GRACE_MS = originalGrace;
+    }
+});
+
+test("sessionManager consecutive MongoDB restorations within 60s are not suppressed by webhook dedupe", async () => {
+    const originalEnqueue = webhooks._test.defaultDispatcher.enqueue;
+    const enqueued = [];
+    webhooks._test.defaultDispatcher.enqueue = (target, payload, options = {}) => {
+        enqueued.push({ target, payload, options });
+        return Promise.resolve(true);
+    };
+
+    try {
+        mongoose.connection.emit("disconnected");
+        mongoose.connection.emit("connected");
+        mongoose.connection.emit("disconnected");
+        mongoose.connection.emit("connected");
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        const restored = enqueued.filter(item => item.options.eventCode === "database.connection_restored");
+        assert.equal(restored.length, 2, "Second restoration within 60s must reach webhook dispatcher");
+    } finally {
+        webhooks._test.defaultDispatcher.enqueue = originalEnqueue;
     }
 });

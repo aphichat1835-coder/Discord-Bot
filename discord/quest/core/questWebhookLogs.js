@@ -9,6 +9,19 @@ const {
     formatAccountDisplayName
 } = require('../../core/webhookFormatters');
 
+function formatQuestAccountLine(acc) {
+    if (acc.accountId) {
+        return `${acc.index}. **${formatAccountDisplayName(acc)}** (\`${acc.accountId}\`) · ${acc.statusText}\nToken: ${formatInlineCode(acc.token)}`;
+    }
+    return `${acc.index}. บัญชีลำดับที่ ${acc.index} · ${acc.statusText}\nToken: ${formatInlineCode(acc.token)}`;
+}
+
+function resolveQuestPanelLink({ guildId, channelId, channelName, panelUrl }) {
+    const resolvedPanelUrl = panelUrl || (channelId ? buildDiscordChannelUrl(guildId, channelId) : null);
+    if (!resolvedPanelUrl) return 'Direct / ไม่ระบุห้อง';
+    return formatBlueLink(channelName ? `เปิดแผง (#${channelName})` : 'เปิดแผง Quest', resolvedPanelUrl);
+}
+
 function dispatchQuestSessionStartedLog({
     client,
     invokerId,
@@ -28,21 +41,12 @@ function dispatchQuestSessionStartedLog({
 }) {
     const resolvedGuild = guildId ? client?.guilds?.cache?.get?.(guildId) : null;
     const resolvedGuildName = guildName || resolvedGuild?.name || (guildId ? `Guild ${guildId}` : 'Direct');
-    const resolvedPanelUrl = panelUrl || (channelId ? buildDiscordChannelUrl(guildId, channelId) : null);
-    const panelLink = resolvedPanelUrl
-        ? formatBlueLink(channelName ? `เปิดแผง (#${channelName})` : 'เปิดแผง Quest', resolvedPanelUrl)
-        : 'Direct / ไม่ระบุห้อง';
+    const panelLink = resolveQuestPanelLink({ guildId, channelId, channelName, panelUrl });
     const logUrl = logChannelId ? buildDiscordChannelUrl(guildId, logChannelId) : null;
-    const accountLines = accountSummaries.map((acc) => {
-        if (acc.accountId) {
-            return `${acc.index}. **${formatAccountDisplayName(acc)}** (\`${acc.accountId}\`) · ${acc.statusText}\nToken: ${formatInlineCode(acc.token)}`;
-        }
-        return `${acc.index}. บัญชีลำดับที่ ${acc.index} · ${acc.statusText}\nToken: ${formatInlineCode(acc.token)}`;
-    });
+    const accountLines = accountSummaries.map(formatQuestAccountLine);
     const startedCount = accountSummaries.filter((a) => a.started).length;
-    const singleValidAccount = accountSummaries.filter((a) => a.accountId).length === 1
-        ? accountSummaries.find((a) => a.accountId)
-        : null;
+    const singleValidAccount = accountSummaries.find((a) => a.accountId) || null;
+    const validAccountCount = accountSummaries.filter((a) => a.accountId).length;
     const resolvedInvokerAvatar = invokerAvatarUrl || getDiscordAvatarUrl(client?.users?.cache?.get?.(invokerId));
 
     sendWebhookEvent({
@@ -60,7 +64,7 @@ function dispatchQuestSessionStartedLog({
             ...chunkLinesToRawFields(`บัญชีที่ใช้งาน (${accountSummaries.length} บัญชี)`, accountLines)
         ],
         sourceIconUrl: guildIconUrl || getDiscordGuildIconUrl(resolvedGuild),
-        thumbnailUrl: singleValidAccount?.avatarUrl || resolvedInvokerAvatar,
+        thumbnailUrl: (validAccountCount === 1 ? singleValidAccount?.avatarUrl : null) || resolvedInvokerAvatar,
         dedupeKey: `quest-started:${invokerId}:${startIndex}`
     }).catch(() => {});
 }

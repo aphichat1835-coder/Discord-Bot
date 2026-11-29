@@ -207,6 +207,10 @@ test("systemAlertForwarding: initLogCapture mutes normalized duplicate-alert lin
 
         const dbEmbed = dispatched[1].embeds[0];
         assert.match(dbEmbed.title, /DATABASE · ข้อผิดพลาด \(DB Scheduler\)/);
+        const dbTimeField = dbEmbed.fields.find(f => f.name === "เวลา");
+        assert.ok(dbTimeField);
+        assert.match(dbTimeField.value, /^<t:\d+:T> \(<t:\d+:R>\)$/);
+        assert.equal(dbTimeField.value.includes("\\>"), false, "Console alert timestamp must not be markdown-escaped");
 
         const verifyWebhookEmbed = dispatched[2].embeds[0];
         assert.match(verifyWebhookEmbed.title, /VERIFICATION · ข้อผิดพลาด \(Verification Webhook\)/);

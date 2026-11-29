@@ -51,77 +51,59 @@ const TOGGLE_COOLDOWN_MAX_KEYS = readFiniteInteger(process.env.TOGGLE_COOLDOWN_M
 // ════════════════════════════════════════════════════════════════════════════
 //  📜  LOG CAPTURE — Ring Buffer (กัน RAM บวม)
 // ════════════════════════════════════════════════════════════════════════════
+const MUTED_ALWAYS_SUBSTRINGS = Object.freeze([
+    "[WEBHOOK]",
+    "ALERT delivery unavailable",
+    "[SHADOW",
+    "MongoDB Connection Lost",
+    "MongoDB Error:",
+    "MongoDB save failed:",
+    "[ROLE_BTN]"
+]);
+
+const MUTED_GATEWAY_EVENTS = Object.freeze([
+    "event=error",
+    "event=shardError",
+    "event=shardDisconnect",
+    "event=shardReconnecting",
+    "event=shardResume"
+]);
+
+const MUTED_TAG_PHRASE_RULES = Object.freeze([
+    { tag: "[EVENT]", phrases: ["handleInteraction error:"] },
+    { tag: "[PROTECTION]", phrases: ["ModCase persistence failed safely", "Top-level message pipeline failed safely"] },
+    { tag: "[DB_SCHEDULER]", phrases: ["Automated backup failed:", "Automated backup exception:"] },
+    { tag: "[VERIFICATION]", phrases: ["maintenance failed:"] },
+    { tag: "[VERIFICATIONWEBHOOK]", upper: true, phrases: ["Error recovering active job", "performStartupRecovery failed:", "Delivery failed for id="] },
+    { tag: "[VERIFICATIONWEBHOOKMANAGER]", upper: true, phrases: ["Worker error for guild="] },
+    { tag: "[OAUTH_MANAGER]", phrases: ["background sweep error:"] },
+    { tag: "[COMMANDS]", phrases: ["Slash command registration remains degraded", "Slash command registration could not start"] },
+    { tag: "[JOINCAMPAIGN]", upper: true, phrases: ["ถูกกู้คืนเกินขีดจำกัด", "ไม่พบเซิร์ฟเวอร์ปลายทาง", "ไม่สามารถดึงรายชื่อสมาชิก", "ไม่สามารถกู้คืนงานเดิมได้"] },
+    { tag: "[WORKER]", phrases: ["Max reconnect failed state was not persisted", "Max reconnect attempts", "Token invalidated (WS)", "Login failed for"] },
+    { tag: "[MEMORY]", phrases: ["Critical memory sustained"] }
+]);
+
+function isMutedSettingError(line) {
+    const isSettingFailure = line.includes("Failed to get setting") || line.includes("Failed to set setting");
+    return isSettingFailure && /timed out|Topology is closed|not connected|ECONNRESET/i.test(line);
+}
+
+function isMutedGatewayOrCrashLine(line) {
+    if (line.includes("[GATEWAY]") && MUTED_GATEWAY_EVENTS.some(ev => line.includes(ev))) return true;
+    if (line.includes("[SLASH]") && line.includes("Error in")) return true;
+    return line.includes("[CRITICAL]") && (line.includes("uncaughtException") || line.includes("unhandledRejection"));
+}
+
 function isMutedLogLine(line) {
-    const upperLine = String(line || "").toUpperCase();
-    if (line.includes("[WEBHOOK]") || line.includes("ALERT delivery unavailable")) return true;
-    if (line.includes("[SHADOW")) return true;
-    if (
-        (line.includes("Failed to get setting") || line.includes("Failed to set setting")) &&
-        /timed out|Topology is closed|not connected|ECONNRESET/i.test(line)
-    ) {
-        return true;
-    }
-    if (
-        line.includes("MongoDB Connection Lost") ||
-        line.includes("MongoDB Error:") ||
-        line.includes("MongoDB save failed:")
-    ) {
-        return true;
-    }
-    if (line.includes("[GATEWAY]") && (
-        line.includes("event=error") ||
-        line.includes("event=shardError") ||
-        line.includes("event=shardDisconnect") ||
-        line.includes("event=shardReconnecting") ||
-        line.includes("event=shardResume")
-    )) {
-        return true;
-    }
-    if (
-        line.includes("[SLASH] ❌ Error in") ||
-        (line.includes("[SLASH]") && line.includes("Error in")) ||
-        line.includes("[CRITICAL] uncaughtException") ||
-        line.includes("[CRITICAL] unhandledRejection") ||
-        (line.includes("[CRITICAL]") && (line.includes("uncaughtException") || line.includes("unhandledRejection")))
-    ) {
-        return true;
-    }
-    // Suppress raw console forwarding where subsystems already dispatch structured ALERT webhooks (or keep per-session outcomes in DM/Dashboard)
-    return line.includes("[ROLE_BTN]") ||
-        (line.includes("[EVENT]") && line.includes("handleInteraction error:")) ||
-        (line.includes("[PROTECTION]") && (
-            line.includes("ModCase persistence failed safely") ||
-            line.includes("Top-level message pipeline failed safely")
-        )) ||
-        (line.includes("[DB_SCHEDULER]") && (
-            line.includes("Automated backup failed:") ||
-            line.includes("Automated backup exception:")
-        )) ||
-        (line.includes("[VERIFICATION]") && line.includes("maintenance failed:")) ||
-        (upperLine.includes("[VERIFICATIONWEBHOOK]") && (
-            line.includes("Error recovering active job") ||
-            line.includes("performStartupRecovery failed:") ||
-            line.includes("Delivery failed for id=")
-        )) ||
-        (upperLine.includes("[VERIFICATIONWEBHOOKMANAGER]") && line.includes("Worker error for guild=")) ||
-        (line.includes("[OAUTH_MANAGER]") && line.includes("background sweep error:")) ||
-        (line.includes("[COMMANDS]") && (
-            line.includes("Slash command registration remains degraded") ||
-            line.includes("Slash command registration could not start")
-        )) ||
-        (upperLine.includes("[JOINCAMPAIGN]") && (
-            line.includes("ถูกกู้คืนเกินขีดจำกัด") ||
-            line.includes("ไม่พบเซิร์ฟเวอร์ปลายทาง") ||
-            line.includes("ไม่สามารถดึงรายชื่อสมาชิก") ||
-            line.includes("ไม่สามารถกู้คืนงานเดิมได้")
-        )) ||
-        (line.includes("[WORKER]") && (
-            line.includes("Max reconnect failed state was not persisted") ||
-            line.includes("Max reconnect attempts") ||
-            line.includes("Token invalidated (WS)") ||
-            line.includes("Login failed for")
-        )) ||
-        (line.includes("[MEMORY]") && line.includes("Critical memory sustained"));
+    const text = String(line || "");
+    if (MUTED_ALWAYS_SUBSTRINGS.some(sub => text.includes(sub))) return true;
+    if (isMutedSettingError(text) || isMutedGatewayOrCrashLine(text)) return true;
+
+    const upperLine = text.toUpperCase();
+    return MUTED_TAG_PHRASE_RULES.some(rule => {
+        const hasTag = rule.upper ? upperLine.includes(rule.tag) : text.includes(rule.tag);
+        return hasTag && rule.phrases.some(phrase => text.includes(phrase));
+    });
 }
 
 const LOG_CATEGORY_RULES = Object.freeze([
@@ -270,9 +252,11 @@ function initLogCapture(maxLogs = MAX_LOGS_DEFAULT) {
                 title,
                 description: formatConsoleAlertDescription(cleanMsg),
                 context: {
-                    "ส่วนงาน": subsystemLabel,
-                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-                }
+                    "ส่วนงาน": subsystemLabel
+                },
+                fields: [
+                    { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                ]
             })).catch(() => {});
         } catch {
             // Logging must never crash the bot process

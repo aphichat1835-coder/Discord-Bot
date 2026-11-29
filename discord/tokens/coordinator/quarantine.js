@@ -167,9 +167,6 @@ function releaseQuarantine(coordinator, token, options = {}) {
         if (canProbeLive) {
             Promise.resolve().then(async () => {
                 const liveProfile = await fetchTokenProfileLive(rawToken);
-                if (liveProfile) {
-                    coordinator.cacheTokenProfile?.(rawToken, liveProfile);
-                }
                 _dispatchQuarantineReleasedLog({
                     rawToken,
                     profile: liveProfile || cachedProfile,

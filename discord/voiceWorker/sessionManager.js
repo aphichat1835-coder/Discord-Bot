@@ -323,6 +323,8 @@ let disconnectAlertTimer = null;
 let disconnectStartedAt = 0;
 let disconnectAlertDispatched = false;
 let isExplicitMongoDisconnect = false;
+let mongoIncidentSeq = 0;
+let currentMongoIncidentId = 0;
 
 function resolveMongoAlertGraceMs() {
     if (process.env.MONGO_ALERT_GRACE_MS !== undefined) {
@@ -354,6 +356,7 @@ function formatMongoDowntimeThai(ms) {
 function dispatchMongoLostAlert() {
     disconnectAlertDispatched = true;
     lastConnectionLostAlertAt = Date.now();
+    if (!currentMongoIncidentId) currentMongoIncidentId = ++mongoIncidentSeq;
     const host = mongoose.connection?.host || "Atlas Cluster";
     const startedUnix = Math.floor((disconnectStartedAt || Date.now()) / 1000);
     webhooks.sendWebhookEvent({
@@ -365,9 +368,11 @@ function dispatchMongoLostAlert() {
         title: "MongoDB ขาดการเชื่อมต่อ",
         description: "ไม่สามารถเชื่อมต่อฐานข้อมูลได้ชั่วคราว (Session, Verification และ ModCase อาจค้างบันทึก)",
         context: {
-            "โฮสต์": host,
-            "เริ่มหลุด": `<t:${startedUnix}:T> (<t:${startedUnix}:R>)`
+            "โฮสต์": host
         },
+        fields: [
+            { name: "เริ่มหลุด", value: `<t:${startedUnix}:T> (<t:${startedUnix}:R>)`, inline: true, raw: true }
+        ],
         dedupeKey: "database-connection-lost",
         dedupeMs: 5 * 60 * 1000
     }).catch(() => {});
@@ -384,9 +389,11 @@ mongoose.connection.on("connected", () => {
     if (hadPreviousConnectionLoss) {
         const wasDispatched = disconnectAlertDispatched || resolveMongoAlertGraceMs() === 0;
         const downMs = disconnectStartedAt ? Date.now() - disconnectStartedAt : 0;
+        const incidentId = currentMongoIncidentId || ++mongoIncidentSeq;
         hadPreviousConnectionLoss = false;
         disconnectAlertDispatched = false;
         disconnectStartedAt = 0;
+        currentMongoIncidentId = 0;
 
         if (!wasDispatched) {
             if (downMs > 0) {
@@ -408,7 +415,7 @@ mongoose.connection.on("connected", () => {
                 "โฮสต์": mongoose.connection?.host || "Atlas Cluster",
                 "ฐานข้อมูล": mongoose.connection?.name || "N/A"
             },
-            dedupeKey: "database-connection-restored",
+            dedupeKey: `database-connection-restored:${incidentId}`,
             dedupeMs: 60 * 1000
         }).catch(() => {});
     }
@@ -448,6 +455,7 @@ mongoose.connection.on("error", (err) => {
         return;
     }
     disconnectAlertDispatched = true;
+    if (!currentMongoIncidentId) currentMongoIncidentId = ++mongoIncidentSeq;
     webhooks.sendWebhookEvent({
         target: "ALERT",
         severity: "ERROR",

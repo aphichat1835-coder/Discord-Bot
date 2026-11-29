@@ -28,6 +28,7 @@ function registerGatewayDiagnostics(client, options = {}) {
     const context = safeLabel(options.context, "runtime");
     const prefix = `[GATEWAY] client=${clientName} context=${context}`;
     const openShardAlerts = new Map();
+    let shardIncidentSeq = 0;
 
     function markShardAlertOpen(sId) {
         const key = `${clientName}:${sId}`;
@@ -36,15 +37,15 @@ function registerGatewayDiagnostics(client, options = {}) {
                 const oldest = openShardAlerts.keys().next().value;
                 if (oldest !== undefined) openShardAlerts.delete(oldest);
             }
-            openShardAlerts.set(key, Date.now());
+            openShardAlerts.set(key, { openedAt: Date.now(), incidentId: ++shardIncidentSeq });
         }
     }
 
     function consumeShardAlertOpen(sId) {
         const key = `${clientName}:${sId}`;
-        const openedAt = openShardAlerts.get(key) || null;
+        const entry = openShardAlerts.get(key) || null;
         openShardAlerts.delete(key);
-        return openedAt;
+        return entry;
     }
 
     client.on("error", error => {
@@ -136,10 +137,10 @@ function registerGatewayDiagnostics(client, options = {}) {
     client.on("shardResume", (shardId, replayedEvents) => {
         const sId = safeLabel(shardId, "unknown");
         const replayed = Number.isFinite(Number(replayedEvents)) ? Number(replayedEvents) : 0;
-        const openedAt = consumeShardAlertOpen(sId);
-        const hadOpenAlert = openedAt !== null;
+        const alertEntry = consumeShardAlertOpen(sId);
+        const hadOpenAlert = alertEntry !== null;
         console.log(`${prefix} event=shardResume shard=${sId} replayed=${replayed}`);
-        const downtimeText = hadOpenAlert ? ` (ใช้เวลา ${formatElapsedDuration(Date.now() - openedAt)})` : "";
+        const downtimeText = hadOpenAlert ? ` (ใช้เวลา ${formatElapsedDuration(Date.now() - alertEntry.openedAt)})` : "";
         webhooks.sendWebhookEvent({
             target: "ALERT",
             severity: "SUCCESS",
@@ -153,7 +154,9 @@ function registerGatewayDiagnostics(client, options = {}) {
                 { name: "Shard", value: sId, inline: true },
                 { name: "Event ย้อนหลัง", value: `${replayed} รายการ`, inline: true }
             ],
-            dedupeKey: `gateway-shard-resume:${clientName}:${sId}`,
+            dedupeKey: hadOpenAlert
+                ? `gateway-shard-resume:${clientName}:${sId}:${alertEntry.incidentId}`
+                : `gateway-shard-resume:${clientName}:${sId}`,
             dedupeMs: 2 * 60 * 1000
         }).catch(() => {});
     });

@@ -1746,6 +1746,45 @@ test("Smart Skip avoids redundant Discord API calls when members are already in 
     assert.equal(adminUser.calls.filter(c => c[0] === "mute").length, 0);
 });
 
+test("Voice Admin webhooks name SQLite on persistence failure and derive command severity from result counters", async () => {
+    const webhooks = require("../core/webhooks");
+    const originalSendWebhookEvent = webhooks.sendWebhookEvent;
+    const dispatched = [];
+    webhooks.sendWebhookEvent = async event => {
+        dispatched.push(event);
+        return true;
+    };
+
+    try {
+        await _test.reportPersistenceFailure("lock_write", { guildId: "g1", userId: "u1", type: "mute" });
+        assert.equal(dispatched.length, 1);
+        assert.match(dispatched[0].action, /SQLite/);
+        assert.equal(dispatched[0].action.includes("MongoDB"), false);
+
+        const basePayload = {
+            guild: { id: "g1", name: "Guild One", iconURL: () => null },
+            channel: { id: "c1", name: "Voice One" },
+            actor: { id: "a1", tag: "Actor#0001", displayAvatarURL: () => null },
+            commandLabel: "//ตัดหมด",
+            sourceType: "คำสั่งลับ"
+        };
+
+        _test.dispatchVoiceAdminCommandLog({ ...basePayload, result: { targeted: 2, succeeded: 2, failed: 0, skipped: 0, timedOut: 0 } });
+        _test.dispatchVoiceAdminCommandLog({ ...basePayload, result: { targeted: 2, succeeded: 1, failed: 1, skipped: 0, timedOut: 0 } });
+        _test.dispatchVoiceAdminCommandLog({ ...basePayload, result: { targeted: 2, succeeded: 0, failed: 2, skipped: 0, timedOut: 0 } });
+
+        assert.equal(dispatched.length, 4);
+        assert.equal(dispatched[1].severity, "SUCCESS");
+        assert.equal(dispatched[1].code, "voiceadmin.command_executed");
+        assert.equal(dispatched[2].severity, "WARNING");
+        assert.equal(dispatched[2].code, "voiceadmin.command_partial");
+        assert.equal(dispatched[3].severity, "ERROR");
+        assert.equal(dispatched[3].code, "voiceadmin.command_failed");
+    } finally {
+        webhooks.sendWebhookEvent = originalSendWebhookEvent;
+    }
+});
+
 
 
 

@@ -66,28 +66,35 @@ function formatInlineCode(value, fallback = "-") {
     return `\`${text.replaceAll("`", "ˋ")}\``;
 }
 
+function normalizeChunkLines(lines, maxChars) {
+    if (!Array.isArray(lines) || !lines.length) return [];
+    const normalized = [];
+    for (const rawLine of lines) {
+        const line = String(rawLine ?? "").trim();
+        if (!line) continue;
+        for (let offset = 0; offset < line.length; offset += maxChars) {
+            normalized.push(line.slice(offset, offset + maxChars));
+        }
+    }
+    return normalized;
+}
+
+function pushChunkField(fields, baseTitle, lines, inline) {
+    const suffix = fields.length ? ` (ต่อ ${fields.length + 1})` : "";
+    fields.push({
+        name: `${baseTitle}${suffix}`.slice(0, 250),
+        value: lines.join("\n"),
+        inline,
+        raw: true
+    });
+}
+
 function chunkLinesToRawFields(title, lines = [], options = {}) {
     const maxChars = Math.max(100, Math.min(1000, Number(options.maxChars) || DEFAULT_MAX_FIELD_CHARS));
     const emptyText = options.emptyText || "ไม่มี";
     const inline = options.inline === true;
     const baseTitle = String(title || "รายละเอียด").trim().slice(0, 240);
-
-    if (!Array.isArray(lines) || !lines.length) {
-        return [{ name: baseTitle, value: emptyText, inline, raw: true }];
-    }
-
-    const normalized = [];
-    for (const rawLine of lines) {
-        const line = String(rawLine ?? "").trim();
-        if (!line) continue;
-        if (line.length <= maxChars) {
-            normalized.push(line);
-        } else {
-            for (let offset = 0; offset < line.length; offset += maxChars) {
-                normalized.push(line.slice(offset, offset + maxChars));
-            }
-        }
-    }
+    const normalized = normalizeChunkLines(lines, maxChars);
 
     if (!normalized.length) {
         return [{ name: baseTitle, value: emptyText, inline, raw: true }];
@@ -100,13 +107,7 @@ function chunkLinesToRawFields(title, lines = [], options = {}) {
     for (const line of normalized) {
         const added = (current.length ? 1 : 0) + line.length;
         if (current.length && currentLen + added > maxChars) {
-            const suffix = fields.length ? ` (ต่อ ${fields.length + 1})` : "";
-            fields.push({
-                name: `${baseTitle}${suffix}`.slice(0, 250),
-                value: current.join("\n"),
-                inline: false,
-                raw: true
-            });
+            pushChunkField(fields, baseTitle, current, false);
             current = [line];
             currentLen = line.length;
         } else {
@@ -116,13 +117,7 @@ function chunkLinesToRawFields(title, lines = [], options = {}) {
     }
 
     if (current.length) {
-        const suffix = fields.length ? ` (ต่อ ${fields.length + 1})` : "";
-        fields.push({
-            name: `${baseTitle}${suffix}`.slice(0, 250),
-            value: current.join("\n"),
-            inline: fields.length === 0 ? inline : false,
-            raw: true
-        });
+        pushChunkField(fields, baseTitle, current, fields.length === 0 ? inline : false);
     }
 
     return fields;

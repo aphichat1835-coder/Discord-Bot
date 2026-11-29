@@ -215,9 +215,9 @@ async function runAutoBackup() {
                     code: "sqlite.backup.failure",
                     title: "สำรองข้อมูล SQLite ไม่สำเร็จ",
                     description: `สร้าง Snapshot สำรองข้อมูลไม่ได้\n\`\`\`\n${errDetail}\n\`\`\``,
-                    context: {
-                        "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-                    }
+                    fields: [
+                        { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                    ]
                 }).catch(() => {});
             } catch (_) {}
         }
@@ -235,9 +235,9 @@ async function runAutoBackup() {
                 code: "sqlite.backup.exception",
                 title: "สำรองข้อมูล SQLite เกิด Exception",
                 description: `\`\`\`\n${err.message}\n\`\`\``,
-                context: {
-                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-                }
+                fields: [
+                    { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                ]
             }).catch(() => {});
         } catch (_) {}
     } finally {
@@ -300,9 +300,11 @@ async function _performQuickIntegrityCheck(start, dbPath) {
                     description: "พบความผิดปกติของโครงสร้างไฟล์ระหว่างการตรวจ Integrity ประจำรอบ",
                     context: {
                         "ผลตรวจ": JSON.stringify(quickRows),
-                        "ไฟล์": dbPath,
-                        "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-                    }
+                        "ไฟล์": dbPath
+                    },
+                    fields: [
+                        { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                    ]
                 }).catch(() => {});
             }
         }

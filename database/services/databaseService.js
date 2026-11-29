@@ -470,9 +470,11 @@ function notifyIntegrityCorrupted(intRows, fkRows, dbPath = null) {
             context: {
                 "Integrity Status": Array.isArray(intRows) ? JSON.stringify(intRows).slice(0, 500) : String(intRows),
                 "Foreign Key Errors": fkRows?.length > 0 ? JSON.stringify(fkRows).slice(0, 500) : "None",
-                "ไฟล์ฐานข้อมูล": dbPath || getCurrentDbPath() || resolveDbPath(),
-                "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-            }
+                "ไฟล์ฐานข้อมูล": dbPath || getCurrentDbPath() || resolveDbPath()
+            },
+            fields: [
+                { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+            ]
         }).catch(() => {});
     } catch (_err) {
         // Best-effort webhook notification failure

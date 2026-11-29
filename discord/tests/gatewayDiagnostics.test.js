@@ -75,6 +75,14 @@ test("gateway diagnostics attach once and handle websocket lifecycle errors loca
         assert.equal(dispatched[6].target, "ALERT");
         assert.equal(dispatched[6].state, undefined);
         assert.equal(dispatched[6].code, "gateway.shard_resumed");
+
+        // Consecutive disconnect -> resume cycles on same shard must get distinct resume dedupeKeys
+        client.emit("shardDisconnect", { code: 1006 }, 2);
+        client.emit("shardResume", 2, 1);
+        assert.equal(dispatched.length, 9);
+        assert.equal(dispatched[8].code, "gateway.shard_resumed");
+        assert.equal(dispatched[8].state, "RESOLVED");
+        assert.notEqual(dispatched[8].dedupeKey, dispatched[4].dedupeKey);
     } finally {
         console.error = originalError;
         console.warn = originalWarn;

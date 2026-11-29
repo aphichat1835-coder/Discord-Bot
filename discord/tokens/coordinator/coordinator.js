@@ -512,6 +512,7 @@ class TokenCoordinator extends EventEmitter {
         this.tokenLocks.clear();
         this.subsystems.clear();
         this.profileCache.clear();
+        this.rawTokens.clear();
         this.alertHistory.clear();
         this.removeAllListeners();
         telemetry.attachTelemetryListeners(this);

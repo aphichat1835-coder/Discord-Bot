@@ -41,17 +41,26 @@ function resolveRepositoryPath(relativePath) {
     return resolved;
 }
 
+function pathExists(relativePath) {
+    const resolved = resolveRepositoryPath(relativePath);
+    // nosemgrep -- resolveRepositoryPath enforces REPOSITORY_ROOT containment.
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    return fs.existsSync(resolved);
+}
+
 function readText(relativePath) {
     const resolved = resolveRepositoryPath(relativePath);
     // nosemgrep -- resolveRepositoryPath constrains reads strictly beneath REPOSITORY_ROOT.
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
     return fs.readFileSync(resolved, "utf8");
 }
 
 function walkJavaScriptFiles(rootDirectory, { includeTests = false } = {}) {
     const resolvedDir = resolveRepositoryPath(rootDirectory);
-    if (!fs.existsSync(resolvedDir)) return [];
+    if (!pathExists(rootDirectory)) return [];
     const normalizedRoot = rootDirectory.replaceAll("\\", "/");
     // nosemgrep -- resolvedDir is verified inside REPOSITORY_ROOT.
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
     return fs.readdirSync(resolvedDir, { withFileTypes: true }).flatMap(entry => {
         const relative = `${normalizedRoot}/${entry.name}`;
         if (relative === "discord/systemProvider" || relative.includes("/node_modules") || relative.includes("/coverage")) {
@@ -70,13 +79,13 @@ function countLines(source) {
 }
 
 function checkRemovedCompatModule(findings) {
-    if (fs.existsSync(resolveRepositoryPath("discord/core/discordCompat.js"))) {
+    if (pathExists("discord/core/discordCompat.js")) {
         findings.push("discord/core/discordCompat.js must stay removed; use discordBuilders.js and discordMappings.js");
     }
 
     const roots = ["discord", "database", "verification-tests", "test/database"];
     const allFiles = roots.flatMap(root => walkJavaScriptFiles(root, { includeTests: true }));
-    if (fs.existsSync(resolveRepositoryPath("discord/systemProvider.js"))) {
+    if (pathExists("discord/systemProvider.js")) {
         allFiles.push("discord/systemProvider.js");
     }
 
@@ -96,7 +105,7 @@ function checkSplitCompatFiles(findings) {
     const buildersPath = "discord/core/discordBuilders.js";
     const mappingsPath = "discord/core/discordMappings.js";
     for (const file of [buildersPath, mappingsPath]) {
-        if (!fs.existsSync(resolveRepositoryPath(file))) {
+        if (!pathExists(file)) {
             findings.push(`${file}: missing required split Discord compatibility module`);
             continue;
         }
@@ -107,11 +116,28 @@ function checkSplitCompatFiles(findings) {
         }
     }
 
-    if (fs.existsSync(resolveRepositoryPath(buildersPath)) && /discordMappings/.test(readText(buildersPath))) {
+    if (pathExists(buildersPath) && /discordMappings/.test(readText(buildersPath))) {
         findings.push(`${buildersPath}: must stay decoupled from discordMappings.js`);
     }
-    if (fs.existsSync(resolveRepositoryPath(mappingsPath)) && /discordBuilders/.test(readText(mappingsPath))) {
+    if (pathExists(mappingsPath) && /discordBuilders/.test(readText(mappingsPath))) {
         findings.push(`${mappingsPath}: must stay decoupled from discordBuilders.js`);
+    }
+}
+
+function checkCommandDatabaseBoundary(file, source, findings) {
+    const isCommandOrFeature = file.startsWith("discord/commands/") ||
+        file.startsWith("discord/features/") ||
+        file.startsWith("discord/guards/");
+    if (!isCommandOrFeature) return;
+
+    if (/sqlite\/(?:connection|database)/.test(source)) {
+        findings.push(`${file}: must access SQLite through database/repositories/ rather than database/sqlite/connection`);
+    }
+    if (/(?:require(?:\.resolve)?\s*\(\s*["']better-sqlite3["']|from\s+["']better-sqlite3["'])/.test(source)) {
+        findings.push(`${file}: direct better-sqlite3 driver import is forbidden outside database/ infrastructure`);
+    }
+    if (/\bgetDatabase\s*\(/.test(source) || /(?:^|[^\w$])(?:[A-Za-z_$][\w$]*|\))\s*\.\s*prepare\s*\(/m.test(source)) {
+        findings.push(`${file}: raw SQL (.prepare / getDatabase) is forbidden outside database/ infrastructure`);
     }
 }
 
@@ -134,17 +160,7 @@ function checkProductionBoundaries(findings) {
             findings.push(`${file}: discord.js-selfbot-v13 is restricted strictly to discord/voiceWorker/`);
         }
 
-        const isCommandOrFeature = file.startsWith("discord/commands/") ||
-            file.startsWith("discord/features/") ||
-            file.startsWith("discord/guards/");
-        if (isCommandOrFeature) {
-            if (/sqlite\/connection/.test(source)) {
-                findings.push(`${file}: must access SQLite through database/repositories/ rather than database/sqlite/connection`);
-            }
-            if (/\bdb\s*\.\s*prepare\s*\(/.test(source)) {
-                findings.push(`${file}: raw SQL (.prepare) is forbidden outside database/ infrastructure`);
-            }
-        }
+        checkCommandDatabaseBoundary(file, source, findings);
     }
 }
 
@@ -169,6 +185,7 @@ if (require.main === module) main();
 module.exports = {
     LEGACY_LARGE_FILE_CEILINGS,
     MAX_NEW_PRODUCTION_FILE_LINES,
+    checkCommandDatabaseBoundary,
     checkProductionBoundaries,
     checkRemovedCompatModule,
     checkSplitCompatFiles

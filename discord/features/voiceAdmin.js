@@ -4,8 +4,14 @@ const { ActionRowBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, ChannelSele
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
 const { markCommandAccepted } = require("../guards/commandGuards");
-const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../core/webhooks");
-const { buildDiscordChannelUrl, formatBlueLink } = require("../core/webhookFormatters");
+const {
+    isResultFullSuccess,
+    isResultPartialWarning,
+    buildPersistenceFailureContext,
+    reportPersistenceFailure,
+    reportEnforcementFailure,
+    dispatchVoiceAdminCommandLog
+} = require("./voiceAdminWebhooks");
 const VoiceAdminRepository = require("../../database/sqlite/repositories/core/VoiceAdminRepository");
 
 const ACTION_WORKER_LIMIT = 8;
@@ -291,38 +297,6 @@ function pruneRuntimeCaches(now = Date.now()) {
     trimOldestEntries(cachedAuditUnlocks, MAX_AUDIT_CACHE_KEYS);
     trimOldestEntries(processedAuditEntries, MAX_PROCESSED_AUDIT_ENTRIES);
     trimOldestEntries(notices, MAX_NOTICE_POINTERS);
-}
-function buildPersistenceFailureContext(operation, context = {}) {
-    const errorCode = context.error?.code || context.error?.name || context.code || "unknown";
-    return {
-        "การทำงาน": String(operation),
-        "Guild ID": String(context.guildId || "unknown"),
-        "User ID": String(context.userId || "unknown"),
-        "ประเภท": context.type || "unknown",
-        "รหัสข้อผิดพลาด": String(errorCode)
-    };
-}
-async function reportPersistenceFailure(operation, context = {}) {
-    await sendWebhookEvent({
-        severity: "ERROR", category: "VOICE_ADMIN", code: "voiceadmin.persistence_failed", state: "OPEN",
-        title: "บันทึก Voice Admin lock ไม่สำเร็จ",
-        description: "ฐานข้อมูลไม่ยืนยันการบันทึก lock จึงไม่อ้างว่าสำเร็จ",
-        action: "ตรวจ MongoDB แล้วลองสั่งใหม่เมื่อฐานข้อมูลปกติ",
-        context: buildPersistenceFailureContext(operation, context),
-        dedupeKey: `voiceadmin-persistence:${operation}:${context.guildId || "unknown"}:${context.userId || "unknown"}:${context.type || "unknown"}`,
-        dedupeMs: 15 * 60 * 1000
-    }).catch(() => {});
-}
-async function reportEnforcementFailure(operation, context = {}) {
-    await sendWebhookEvent({
-        severity: "ERROR", category: "VOICE_ADMIN", code: "voiceadmin.enforcement_failed", state: "OPEN",
-        title: "บังคับ Voice Admin lock ไม่สำเร็จ",
-        description: "บอทยังปิดสถานะใน Discord ตาม lock ไม่ได้หลังลองซ้ำแล้ว",
-        action: "ตรวจสิทธิ์บอท (ระบบจะลองใหม่เมื่อมี Voice event ถัดไป)",
-        context: { "การทำงาน": String(operation), "Guild ID": String(context.guildId || "unknown"), "User ID": String(context.userId || "unknown"), "ประเภท": String(context.type || "unknown"), "รหัส": String(context.code || "discord_api_failed") },
-        dedupeKey: `voiceadmin-enforcement:${operation}:${context.guildId || "unknown"}:${context.userId || "unknown"}:${context.type || "unknown"}`,
-        dedupeMs: 15 * 60 * 1000
-    }).catch(() => {});
 }
 function operationWasAcknowledged(result, { allowUpsert = false, allowDeleteZero = false } = {}) {
     if (result?.acknowledged !== true) return false;
@@ -1068,42 +1042,6 @@ function _resolveActionLoadingText(action) {
     return actionLoadingText || `${loadingDotsEmoji} กำลังดำเนินการ...`;
 }
 
-function dispatchVoiceAdminCommandLog({ guild, channel, destination = null, actor, commandLabel, sourceType, result = null, errorDetail = null }) {
-    try {
-        const guildUrl = guild?.id ? buildDiscordChannelUrl(guild.id, channel?.id) : null;
-        const channelText = channel?.id
-            ? `${formatBlueLink(`#${channel.name || channel.id}`, guildUrl)} (\`${channel.id}\`)`
-            : "ไม่ระบุห้อง";
-        const fields = [
-            { name: "ผู้ใช้งาน", value: actor?.id ? `<@${actor.id}> · \`${actor.tag || actor.username || actor.id}\` (\`${actor.id}\`)` : "ไม่ระบุ", inline: false, raw: true },
-            { name: "คำสั่ง", value: `\`${commandLabel}\` (${sourceType})`, inline: true, raw: true },
-            { name: "เซิร์ฟเวอร์", value: guild?.name ? `**${guild.name}** (\`${guild.id}\`)` : "ไม่ระบุ", inline: true, raw: true },
-            { name: "ห้องเสียง", value: channelText, inline: true, raw: true }
-        ];
-        if (destination?.id && guild?.id) {
-            const destUrl = buildDiscordChannelUrl(guild.id, destination.id);
-            fields.push({ name: "ย้ายไปห้อง", value: `${formatBlueLink(`#${destination.name || destination.id}`, destUrl)} (\`${destination.id}\`)`, inline: true, raw: true });
-        }
-        if (result) {
-            fields.push({ name: "ผลลัพธ์", value: `เป้าหมาย ${Number(result.targeted || 0)} คน · สำเร็จ ${Number(result.succeeded || 0)} คน`, inline: true, raw: true });
-        }
-        if (errorDetail) {
-            fields.push({ name: "ข้อผิดพลาด", value: String(errorDetail).slice(0, 300), inline: false, raw: true });
-        }
-        sendWebhookEvent({
-            target: "LOG",
-            severity: errorDetail ? "WARNING" : "SUCCESS",
-            category: "VOICE_ADMIN",
-            code: errorDetail ? "voiceadmin.command_failed" : "voiceadmin.command_executed",
-            title: errorDetail ? `ใช้คำสั่ง ${commandLabel} ไม่สำเร็จ` : `ใช้คำสั่ง ${commandLabel}`,
-            description: `${actor?.id ? `<@${actor.id}>` : "ผู้ดูแล"} เรียกใช้ \`${commandLabel}\` ใน ${channelText}`,
-            fields,
-            sourceIconUrl: getDiscordGuildIconUrl(guild),
-            thumbnailUrl: getDiscordAvatarUrl(actor)
-        }).catch(() => {});
-    } catch {}
-}
-
 async function _executePanelAction(interaction, action, destination) {
     await interaction.editReply(buildPanel(interaction.channel, `> ${_resolveActionLoadingText(action)}`, action)).catch(() => {});
     const commandLabel = `/voice-admin (${PANEL_ACTION_NAMES[action] || action})`;
@@ -1173,19 +1111,6 @@ async function sendSecretMessage(message, payload) {
         return message.channel.send(formatted);
     }
     return null;
-}
-
-function isResultFullSuccess(result) {
-    const targeted = Number(result?.targeted || 0);
-    const succeeded = Number(result?.succeeded || 0);
-    const incomplete = Number(result?.failed || 0) + Number(result?.skipped || 0) + Number(result?.timedOut || 0) + Number(result?.persistenceFailed || 0);
-    return targeted > 0 && succeeded === targeted && incomplete === 0;
-}
-
-function isResultPartialWarning(result) {
-    const targeted = Number(result?.targeted || 0);
-    const succeeded = Number(result?.succeeded || 0);
-    return succeeded > 0 || targeted === 0 || Number(result?.skipped || 0) > 0 || Number(result?.timedOut || 0) > 0;
 }
 
 function resultColor(result) {
@@ -1758,7 +1683,7 @@ module.exports = {
     handleVoiceAdminCommand, isVoiceAdminInteraction, handleVoiceAdminInteraction, handleSecretMessage,
     handleVoiceStateUpdate, handleAuditLogEntry, handleMemberUpdate, handleMemberRemove, reconcileConnectedLocks,
     _test: {
-        parseSecretCommand, sourceMembers, isVoiceChannel, isStillInSource, buildResult, resultEmoji, buildPersistenceFailureContext, getLock, setCachedLock, lockKey, noticeKey, BULK_SKIPPED,
+        parseSecretCommand, sourceMembers, isVoiceChannel, isStillInSource, buildResult, resultEmoji, buildPersistenceFailureContext, reportPersistenceFailure, dispatchVoiceAdminCommandLog, getLock, setCachedLock, lockKey, noticeKey, BULK_SKIPPED,
         changeContains, buildPanel, PANEL_ACTION_NAMES, resolvePanelActionName, isAdministrator, verifyVoiceAdminAccess, runBulkUnsafe, withDeadline, isVoiceAdminInteraction,
         operationWasAcknowledged, writeLock, clearLockField, clearBothLocks, clearAllLocksForMember, lockVoiceState,
         unlockVoiceState, unlockBoth, disconnectMembers, moveMembers, ensureBotPermission, runPanelAction, setVoiceBoth,

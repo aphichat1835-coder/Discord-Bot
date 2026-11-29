@@ -55,19 +55,34 @@ function resolveDiscordUserAvatarUrl(user) {
     }
 }
 
-async function _fetchMeWithHeaders(headers) {
+async function _fetchMeJsonWithHeaders(headers) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     timer.unref?.();
     try {
-        return await fetch(DISCORD_USERS_ME_URL, {
+        const res = await fetch(DISCORD_USERS_ME_URL, {
             method: "GET",
             headers,
             signal: controller.signal
         });
+        if (!res?.ok) {
+            return { ok: false, status: Number(res?.status || 0), user: null };
+        }
+        const user = await res.json().catch(() => null);
+        return { ok: true, status: Number(res.status || 200), user };
+    } catch {
+        return { ok: false, status: 0, user: null };
     } finally {
         clearTimeout(timer);
     }
+}
+
+function _resolveNitroPlanLabel(isBot, premiumType) {
+    if (isBot) return "Bot Account";
+    if (premiumType === 1) return "Nitro Classic";
+    if (premiumType === 2) return "Nitro (Boost)";
+    if (premiumType === 3) return "Nitro Basic";
+    return "ไม่มี Nitro";
 }
 
 async function fetchTokenProfileLive(rawToken) {
@@ -76,30 +91,24 @@ async function fetchTokenProfileLive(rawToken) {
     }
     const clean = rawToken.trim().replace(/^Bot\s+/i, "");
     try {
-        let res = await _fetchMeWithHeaders(buildUserHeaders(clean, "/users/@me"));
+        let result = await _fetchMeJsonWithHeaders(buildUserHeaders(clean, "/users/@me"));
         let detectedBot = false;
-        if (!res.ok && res.status === 401) {
-            const botRes = await _fetchMeWithHeaders({
+        if (!result.ok && result.status === 401) {
+            const botResult = await _fetchMeJsonWithHeaders({
                 Authorization: `Bot ${clean}`,
                 "User-Agent": "DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)",
                 Accept: "application/json"
-            }).catch(() => null);
-            if (botRes?.ok) {
-                res = botRes;
+            });
+            if (botResult.ok) {
+                result = botResult;
                 detectedBot = true;
             }
         }
-        if (!res?.ok) return null;
-        const user = await res.json().catch(() => null);
-        if (!user?.id) return null;
+        if (!result.ok || !result.user?.id) return null;
 
+        const user = result.user;
         const isBot = Boolean(user.bot || detectedBot);
         const premiumType = Number(user.premium_type || 0);
-        let nitroPlan = "ไม่มี Nitro";
-        if (isBot) nitroPlan = "Bot Account";
-        else if (premiumType === 1) nitroPlan = "Nitro Classic";
-        else if (premiumType === 2) nitroPlan = "Nitro (Boost)";
-        else if (premiumType === 3) nitroPlan = "Nitro Basic";
 
         return {
             valid: true,
@@ -111,7 +120,7 @@ async function fetchTokenProfileLive(rawToken) {
             globalName: user.global_name ? String(user.global_name) : null,
             avatarUrl: resolveDiscordUserAvatarUrl(user),
             premiumType,
-            nitroPlan,
+            nitroPlan: _resolveNitroPlanLabel(isBot, premiumType),
             mfaEnabled: Boolean(user.mfa_enabled),
             category: isBot ? "bot" : (premiumType === 2 ? "boost" : premiumType > 0 ? "nitro" : "normal")
         };

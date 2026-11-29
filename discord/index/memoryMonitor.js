@@ -7,7 +7,7 @@
 */
 
 const v8 = require("node:v8");
-const { sendWebhookEvent } = require("../core/webhooks");
+const webhooks = require("../core/webhooks");
 
 let memoryTimer = null;
 let lastHeapUsed = 0;
@@ -258,33 +258,40 @@ async function runEmergencyCleanup({ monitorConfig, voiceWorker, sessionManager 
     console.error("[MEMORY] 🚨 Critical memory sustained. Running cleanup-only recovery.");
 
     const currentHeap = lastHeapUsed || monitorConfig.criticalMb;
-
-    await sendWebhookEvent({
-        target: "ALERT",
-        severity: "WARNING",
-        category: "RUNTIME",
-        code: "runtime.memory.emergency_cleanup",
-        title: "ล้างแคชลดหน่วยความจำฉุกเฉินแล้ว",
-        description: `Heap แตะระดับสูง (${currentHeap}MB / เพดาน ${monitorConfig.criticalMb}MB) ระบบเคลียร์แคชเรียบร้อยแล้ว`,
-        context: {
-            "Heap ปัจจุบัน": `${currentHeap} MB`,
-            "เพดาน": `${monitorConfig.criticalMb} MB`
-        },
-        dedupeKey: "memory-emergency-cleanup",
-        dedupeMs: 15 * 60 * 1000
-    }).catch(() => {});
+    let cleanupError = null;
 
     try {
         voiceWorker?.cleanupVolatileState?.(Date.now(), { cleanupSelfClientCaches: true, forceLeanCleanup: true });
         requestGarbageCollection();
         await sessionManager?.saveDatabase?.();
     } catch (e) {
+        cleanupError = e;
         console.error(`[MEMORY] Emergency cleanup failed: ${e.message}`);
     } finally {
         emergencyCleanupRunning = false;
         criticalCount = 0;
         voiceWorker?.setShuttingDown?.(false);
     }
+
+    await webhooks.sendWebhookEvent({
+        target: "ALERT",
+        severity: cleanupError ? "ERROR" : "WARNING",
+        category: "RUNTIME",
+        code: "runtime.memory.emergency_cleanup",
+        title: cleanupError
+            ? "ล้างแคชลดหน่วยความจำฉุกเฉินไม่สำเร็จ"
+            : "ล้างแคชลดหน่วยความจำฉุกเฉินแล้ว",
+        description: cleanupError
+            ? `Heap แตะระดับสูง (${currentHeap}MB / เพดาน ${monitorConfig.criticalMb}MB) แต่ขั้นตอนเคลียร์แคชล้มเหลว`
+            : `Heap แตะระดับสูง (${currentHeap}MB / เพดาน ${monitorConfig.criticalMb}MB) ระบบเคลียร์แคชเรียบร้อยแล้ว`,
+        context: {
+            "Heap ปัจจุบัน": `${currentHeap} MB`,
+            "เพดาน": `${monitorConfig.criticalMb} MB`,
+            ...(cleanupError ? { "สาเหตุ": cleanupError.message || "unknown" } : {})
+        },
+        dedupeKey: "memory-emergency-cleanup",
+        dedupeMs: 15 * 60 * 1000
+    }).catch(() => {});
 }
 
 function startMemoryMonitor({
@@ -365,5 +372,8 @@ module.exports = {
     stopMemoryMonitor,
     getMemoryMonitorConfig,
     getMemoryMonitorState,
-    requestGarbageCollection
+    requestGarbageCollection,
+    _test: {
+        runEmergencyCleanup
+    }
 };

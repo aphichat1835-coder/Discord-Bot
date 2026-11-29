@@ -630,16 +630,15 @@ async function _parseRetryAfterSeconds(res) {
     return Math.max(0.5, Math.min(60, Number(retryAfter) || 2));
 }
 
-async function _handleWebhook429(webhookUrl, body, res, attempt) {
-    const safeSeconds = await _parseRetryAfterSeconds(res);
-    const backoffMs = Math.round(safeSeconds * 1000) + 500;
+async function _handleWebhook429(webhookUrl, body, retryAfterSeconds, attempt) {
+    const backoffMs = Math.round(retryAfterSeconds * 1000) + 500;
     urlBackoffUntil.set(webhookUrl, Date.now() + backoffMs);
-    console.warn(`[VerificationWebhook] Rate limited (429) for ${webhookUrl}. Backing off for ${safeSeconds}s...`);
+    console.warn(`[VerificationWebhook] Rate limited (429) for ${webhookUrl}. Backing off for ${retryAfterSeconds}s...`);
     await sleep(backoffMs);
     if (attempt < 5) {
         return postWebhookMessage(webhookUrl, body, attempt + 1);
     }
-    throw new Error(`rate_limited_retry_exhausted:${safeSeconds}`);
+    throw new Error(`rate_limited_retry_exhausted:${retryAfterSeconds}`);
 }
 
 /**
@@ -658,9 +657,9 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
         controller.abort(new Error("webhook_request_timeout"));
     }, WEBHOOK_FETCH_TIMEOUT_MS);
 
-    let res;
+    let retryAfterSeconds = null;
     try {
-        res = await fetch(webhookUrl, {
+        const res = await fetch(webhookUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -669,6 +668,16 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
             }),
             signal: controller.signal
         });
+
+        if (res.status === 429) {
+            retryAfterSeconds = await _parseRetryAfterSeconds(res);
+        } else if (!res.ok) {
+            const errorText = await res.text().catch(() => "");
+            const httpError = new Error(`webhook_http_${res.status}:${errorText.slice(0, 100)}`);
+            httpError.status = res.status;
+            httpError.code = `webhook_http_${res.status}`;
+            throw httpError;
+        }
     } catch (fetchErr) {
         if (fetchErr.name === "AbortError" || fetchErr.message === "webhook_request_timeout") {
             const timeoutError = new Error(`webhook_request_timeout:${WEBHOOK_FETCH_TIMEOUT_MS}ms`);
@@ -680,16 +689,8 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
         clearTimeout(timeoutId);
     }
 
-    if (res.status === 429) {
-        return _handleWebhook429(webhookUrl, body, res, attempt);
-    }
-
-    if (!res.ok) {
-        const errorText = await res.text().catch(() => "");
-        const httpError = new Error(`webhook_http_${res.status}:${errorText.slice(0, 100)}`);
-        httpError.status = res.status;
-        httpError.code = `webhook_http_${res.status}`;
-        throw httpError;
+    if (retryAfterSeconds !== null) {
+        return _handleWebhook429(webhookUrl, body, retryAfterSeconds, attempt);
     }
 
     urlBackoffUntil.delete(webhookUrl);

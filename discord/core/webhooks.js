@@ -320,10 +320,14 @@ function formatEventContextValue(value) {
     return normalizeEventContextText(value, { escapeMarkdown: !isSafeDisplayUrl(value) });
 }
 
+const SEVERITY_ALIASES = Object.freeze({
+    WARN: WEBHOOK_SEVERITIES.WARNING
+});
+
 function normalizeWebhookSeverity(value, fallback = WEBHOOK_SEVERITIES.INFO) {
-    const token = normalizeEventToken(value, fallback);
-    if (token === "WARN") return WEBHOOK_SEVERITIES.WARNING;
-    return EVENT_PRESENTATION[token] ? token : fallback;
+    const normalized = normalizeEventToken(value, fallback);
+    const resolved = SEVERITY_ALIASES[normalized] || normalized;
+    return EVENT_PRESENTATION[resolved] ? resolved : fallback;
 }
 
 /**

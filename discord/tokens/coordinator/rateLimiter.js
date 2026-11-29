@@ -2,6 +2,43 @@
 
 const { buildTokenAccountFields } = require('./tokenProfileHelper');
 
+function _parseBackoffOptions(options) {
+    if (typeof options === 'string') {
+        return { subsystem: options, reason: '429_backoff', source: 'rest_api' };
+    }
+    return {
+        subsystem: options?.subsystem || null,
+        reason: options?.reason || '429_backoff',
+        source: options?.source || 'rest_api'
+    };
+}
+
+function _dispatchBackoffAlert(coordinator, token, hash, subsystem, backoffSeconds) {
+    if (backoffSeconds < 15) return;
+    try {
+        const { sendWebhookEvent } = require('../../core/webhooks');
+        if (typeof sendWebhookEvent !== 'function') return;
+        const rawToken = coordinator.resolveRawToken ? coordinator.resolveRawToken(token) : String(token || '');
+        const cachedProfile = coordinator.getCachedTokenProfile?.(rawToken) || coordinator.getCachedTokenProfile?.(hash) || null;
+        sendWebhookEvent({
+            target: 'ALERT',
+            severity: 'WARNING',
+            category: 'TOKEN',
+            code: 'token.rate_limit_backoff',
+            state: 'OPEN',
+            title: 'Token ติด Rate Limit (429)',
+            description: `หยุดพักโทเคนชั่วคราว ${backoffSeconds} วินาที และจะทำงานต่อให้อัตโนมัติ`,
+            fields: buildTokenAccountFields(rawToken, cachedProfile, [
+                { name: 'Subsystem', value: String(subsystem || 'general'), inline: true },
+                { name: 'พักรอ', value: `${backoffSeconds} วิ`, inline: true }
+            ]),
+            thumbnailUrl: cachedProfile?.avatarUrl || null,
+            dedupeKey: `token-429:${hash}`,
+            dedupeMs: 60 * 1000
+        }).catch(() => {});
+    } catch {}
+}
+
 /**
  * Apply backoff to a token (e.g. from HTTP 429 Retry-After)
  * @param {object} coordinator
@@ -13,9 +50,7 @@ function applyTokenBackoff(coordinator, token, durationMs, options = {}) {
     coordinator.rememberToken?.(token);
     const hash = coordinator.hashToken(token);
     if (!hash) return;
-    const subsystem = typeof options === 'string' ? options : (options?.subsystem || null);
-    const reason = (typeof options === 'object' && options?.reason) || '429_backoff';
-    const source = (typeof options === 'object' && options?.source) || 'rest_api';
+    const { subsystem, reason, source } = _parseBackoffOptions(options);
     const state = coordinator._getOrCreateState(hash);
     const until = Date.now() + Math.max(300, Number(durationMs) || 2000);
     state.backoffUntil = Math.max(state.backoffUntil || 0, until);
@@ -36,31 +71,7 @@ function applyTokenBackoff(coordinator, token, durationMs, options = {}) {
         _pumpRateLimitQueue(coordinator, hash);
     }
 
-    if (backoffSeconds >= 15) {
-        try {
-            const { sendWebhookEvent } = require('../../core/webhooks');
-            if (typeof sendWebhookEvent === 'function') {
-                const rawToken = coordinator.resolveRawToken ? coordinator.resolveRawToken(token) : String(token || '');
-                const cachedProfile = coordinator.getCachedTokenProfile?.(rawToken) || coordinator.getCachedTokenProfile?.(hash) || null;
-                sendWebhookEvent({
-                    target: 'ALERT',
-                    severity: 'WARNING',
-                    category: 'TOKEN',
-                    code: 'token.rate_limit_backoff',
-                    state: 'OPEN',
-                    title: 'Token ติด Rate Limit (429)',
-                    description: `หยุดพักโทเคนชั่วคราว ${backoffSeconds} วินาที และจะทำงานต่อให้อัตโนมัติ`,
-                    fields: buildTokenAccountFields(rawToken, cachedProfile, [
-                        { name: 'Subsystem', value: String(subsystem || 'general'), inline: true },
-                        { name: 'พักรอ', value: `${backoffSeconds} วิ`, inline: true }
-                    ]),
-                    thumbnailUrl: cachedProfile?.avatarUrl || null,
-                    dedupeKey: `token-429:${hash}`,
-                    dedupeMs: 60 * 1000
-                }).catch(() => {});
-            }
-        } catch {}
-    }
+    _dispatchBackoffAlert(coordinator, token, hash, subsystem, backoffSeconds);
 }
 
 function _refillTokens(coordinator, limiter) {

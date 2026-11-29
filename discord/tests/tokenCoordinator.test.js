@@ -421,3 +421,88 @@ test('_acquireRateLimitSlot rejects immediately when signal is already aborted',
     );
 });
 
+test('reset clears remembered rawTokens so resolveRawToken returns only the hash', () => {
+    const rawToken = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.fghijklmnopqrstuvwxyz12345';
+    const hash = tokenCoordinator.hashToken(rawToken);
+    tokenCoordinator.rememberToken(rawToken);
+    assert.equal(tokenCoordinator.resolveRawToken(hash), rawToken);
+
+    tokenCoordinator.reset();
+    assert.equal(tokenCoordinator.resolveRawToken(hash), hash);
+});
+
+test('releaseQuarantine live probe never restores profileCache after re-quarantine', async () => {
+    const { fetchTokenProfileLive } = require('../tokens/coordinator/tokenProfileHelper');
+    assert.equal(typeof fetchTokenProfileLive, 'function');
+
+    const rawToken = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.reQuarantineRaceToken12345';
+    const hash = tokenCoordinator.hashToken(rawToken);
+    const originalEnv = process.env.NODE_TEST_CONTEXT;
+    const originalFetch = global.fetch;
+
+    let resolveFetch;
+    global.fetch = () => new Promise(resolve => {
+        resolveFetch = resolve;
+    });
+
+    try {
+        delete process.env.NODE_TEST_CONTEXT;
+        const origNodeEnv = process.env.NODE_ENV;
+        process.env.NODE_ENV = 'production';
+        try {
+            tokenCoordinator.quarantineToken(rawToken, 'Initial 401');
+            assert.equal(tokenCoordinator.releaseQuarantine(rawToken), true);
+            await Promise.resolve();
+
+            // Re-quarantine before async live probe completes
+            tokenCoordinator.quarantineToken(rawToken, 'Re-quarantined during probe');
+
+            resolveFetch({
+                ok: true,
+                status: 200,
+                json: async () => ({ id: '999888777666555444', username: 'RaceUser', premium_type: 0 })
+            });
+            await new Promise(resolve => setTimeout(resolve, 25));
+
+            assert.equal(tokenCoordinator.isQuarantined(rawToken), true);
+            assert.equal(tokenCoordinator.getCachedTokenProfile(rawToken), null);
+            assert.equal(tokenCoordinator.getCachedTokenProfile(hash), null);
+        } finally {
+            if (originalEnv === undefined) delete process.env.NODE_TEST_CONTEXT;
+            else process.env.NODE_TEST_CONTEXT = originalEnv;
+            if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = origNodeEnv;
+        }
+    } finally {
+        global.fetch = originalFetch;
+    }
+});
+
+test('fetchTokenProfileLive keeps abort deadline active while reading response body', async () => {
+    const { fetchTokenProfileLive } = require('../tokens/coordinator/tokenProfileHelper');
+    const rawToken = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.slowBodyTimeoutToken12345';
+    const originalFetch = global.fetch;
+    const originalSetTimeout = global.setTimeout;
+
+    global.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, ms === 5000 ? 30 : ms, ...args);
+    global.fetch = async (_url, opts) => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise((_resolve, reject) => {
+            if (opts?.signal?.aborted) {
+                reject(new Error('Aborted'));
+                return;
+            }
+            opts?.signal?.addEventListener('abort', () => reject(new Error('Body read aborted')), { once: true });
+        })
+    });
+
+    try {
+        const profile = await fetchTokenProfileLive(rawToken);
+        assert.equal(profile, null);
+    } finally {
+        global.setTimeout = originalSetTimeout;
+        global.fetch = originalFetch;
+    }
+});
+

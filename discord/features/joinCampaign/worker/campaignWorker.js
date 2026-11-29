@@ -620,6 +620,38 @@ class CampaignWorker {
         });
     }
 
+    _dispatchCampaignFinishedWebhook({ ctx, job, targetGuildName, targetGuildId, requestedQuota, client, repository }) {
+        try {
+            const targetGuild = client?.guilds?.cache?.get?.(targetGuildId) || null;
+            const targetUrl = buildDiscordGuildUrl(targetGuildId);
+            const targetLink = formatBlueLink(targetGuildName || targetGuildId, targetUrl, targetGuildName || targetGuildId);
+            const panelRecord = job.startedByChannelId ? repository?.findPanelByChannelId?.(job.startedByChannelId) : null;
+            const panelGuildId = job.guildId ||
+                panelRecord?.guildId ||
+                (job.startedByChannelId ? client?.channels?.cache?.get?.(job.startedByChannelId)?.guildId : null) ||
+                targetGuildId;
+            const panelUrl = job.startedByChannelId ? buildDiscordChannelUrl(panelGuildId, job.startedByChannelId) : null;
+            const actorUser = job.startedByUserId ? client?.users?.cache?.get?.(job.startedByUserId) : null;
+
+            sendWebhookEvent({
+                target: "LOG",
+                severity: ctx.finalStatus === "COMPLETED" ? "SUCCESS" : "WARNING",
+                category: "CAMPAIGN",
+                code: "join_campaign.finished",
+                title: `แคมเปญดึงสมาชิกจบลง (${ctx.finalStatus})`,
+                description: `ดึงสมาชิกเข้า ${targetLink} สำเร็จ **${ctx.joinedCount}/${requestedQuota}** คน`,
+                fields: [
+                    { name: "เซิร์ฟเวอร์ปลายทาง", value: `${targetLink} (\`${targetGuildId}\`)`, inline: true, raw: true },
+                    { name: "สถานะสุดท้าย", value: String(ctx.finalStatus), inline: true, raw: true },
+                    { name: "สรุปผล", value: `สำเร็จ ${ctx.joinedCount} · อยู่แล้ว ${ctx.alreadyCount} · พลาด ${ctx.failedCount}`, inline: true, raw: true },
+                    ...(panelUrl ? [{ name: "ตำแหน่งแผง", value: formatBlueLink("เปิดห้องแผง /join-panel", panelUrl), inline: true, raw: true }] : [])
+                ],
+                sourceIconUrl: getDiscordGuildIconUrl(targetGuild),
+                thumbnailUrl: getDiscordAvatarUrl(actorUser)
+            }).catch(() => {});
+        } catch {}
+    }
+
     async _finalizeExecution({
         ctx,
         startTime,
@@ -679,35 +711,7 @@ class CampaignWorker {
             // Best-effort summary embed delivery
         }
 
-        try {
-            const targetGuild = client?.guilds?.cache?.get?.(targetGuildId) || null;
-            const targetUrl = buildDiscordGuildUrl(targetGuildId);
-            const targetLink = formatBlueLink(targetGuildName || targetGuildId, targetUrl, targetGuildName || targetGuildId);
-            const panelRecord = job.startedByChannelId ? repository?.findPanelByChannelId?.(job.startedByChannelId) : null;
-            const panelGuildId = job.guildId ||
-                panelRecord?.guildId ||
-                (job.startedByChannelId ? client?.channels?.cache?.get?.(job.startedByChannelId)?.guildId : null) ||
-                targetGuildId;
-            const panelUrl = job.startedByChannelId ? buildDiscordChannelUrl(panelGuildId, job.startedByChannelId) : null;
-            const actorUser = job.startedByUserId ? client?.users?.cache?.get?.(job.startedByUserId) : null;
-
-            sendWebhookEvent({
-                target: "LOG",
-                severity: ctx.finalStatus === "COMPLETED" ? "SUCCESS" : "WARNING",
-                category: "CAMPAIGN",
-                code: "join_campaign.finished",
-                title: `แคมเปญดึงสมาชิกจบลง (${ctx.finalStatus})`,
-                description: `ดึงสมาชิกเข้า ${targetLink} สำเร็จ **${ctx.joinedCount}/${requestedQuota}** คน`,
-                fields: [
-                    { name: "เซิร์ฟเวอร์ปลายทาง", value: `${targetLink} (\`${targetGuildId}\`)`, inline: true, raw: true },
-                    { name: "สถานะสุดท้าย", value: String(ctx.finalStatus), inline: true, raw: true },
-                    { name: "สรุปผล", value: `สำเร็จ ${ctx.joinedCount} · อยู่แล้ว ${ctx.alreadyCount} · พลาด ${ctx.failedCount}`, inline: true, raw: true },
-                    ...(panelUrl ? [{ name: "ตำแหน่งแผง", value: formatBlueLink("เปิดห้องแผง /join-panel", panelUrl), inline: true, raw: true }] : [])
-                ],
-                sourceIconUrl: getDiscordGuildIconUrl(targetGuild),
-                thumbnailUrl: getDiscordAvatarUrl(actorUser)
-            }).catch(() => {});
-        } catch {}
+        this._dispatchCampaignFinishedWebhook({ ctx, job, targetGuildName, targetGuildId, requestedQuota, client, repository });
 
         try {
             await this._finishPanelUpdate({

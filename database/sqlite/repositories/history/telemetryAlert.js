@@ -21,9 +21,11 @@ function notifyBufferDropped(repoName, dropCount, maxCap, totalDropped) {
                 "Repository": repoName,
                 "ตัดออกรอบนี้": `${dropCount} รายการ`,
                 "ความจุสูงสุด": `${maxCap} รายการ`,
-                "ตัดออกสะสม": `${totalDropped} รายการ`,
-                "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-            }
+                "ตัดออกสะสม": `${totalDropped} รายการ`
+            },
+            fields: [
+                { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+            ]
         }).catch(() => {});
     } catch (_) {}
 }
@@ -45,9 +47,11 @@ function notifyP1Dropped(repoName, p1DropCount, totalDropped) {
             context: {
                 "Repository": repoName,
                 "P1 ที่หายไป": `${p1DropCount} รายการ`,
-                "ตัดออกสะสม": `${totalDropped} รายการ`,
-                "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-            }
+                "ตัดออกสะสม": `${totalDropped} รายการ`
+            },
+            fields: [
+                { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+            ]
         }).catch(() => {});
     } catch (_) {}
 }
@@ -86,9 +90,11 @@ function notifyP0SpoolFailed(repoName, reason, details = {}) {
             context: {
                 "Repository": repoName,
                 "สาเหตุ": String(reason),
-                "รายละเอียด": formattedDetails,
-                "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
-            }
+                "รายละเอียด": formattedDetails
+            },
+            fields: [
+                { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+            ]
         }).catch(() => {});
     } catch (err) {
         // Silently ignore p0 spool alert dispatch errors

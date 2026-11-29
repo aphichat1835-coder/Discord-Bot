@@ -98,7 +98,16 @@ async function deleteMessagesIndividually(messages, options = {}) {
     return { deleted, failed, timedOut };
 }
 
-async function executeBatchDeletion(channel, messages, now, options) {
+async function executeBatchDeletion(channel, messages, now, options = {}) {
+    if (hasReachedClearDeadline(options?.deadlineMs)) {
+        return {
+            batchBulkDeleted: 0,
+            individualResult: { deleted: 0, failed: 0, timedOut: true },
+            recentCount: 0,
+            timedOut: true
+        };
+    }
+
     const recent = messages.filter(message => isBulkDeletableMessage(message, now));
     const historical = messages.filter(message => !isBulkDeletableMessage(message, now));
     const bulkDeletedIds = new Set();
@@ -178,6 +187,10 @@ async function deleteChannelMessages(channel, amount, now = Date.now(), options 
         const remaining = amount - (stats.totalBulkDeleted + stats.totalIndividualDeleted + stats.totalFailed);
         const messages = await fetchMessageBatch(channel, remaining, lastMessageId);
         if (messages.length === 0) break;
+        if (hasReachedClearDeadline(deadlineMs)) {
+            timedOut = true;
+            break;
+        }
 
         const { batchBulkDeleted, individualResult, recentCount, timedOut: batchTimedOut } =
             await executeBatchDeletion(channel, messages, now, batchOptions);
@@ -212,16 +225,30 @@ function buildClearLoadingEmbed(interaction, amt) {
         .setDescription(`> ${config.emojis?.loading || "⏳"} กำลังลบ ${amt.toLocaleString()} ข้อความ...`);
 }
 
+function appendClearTimeoutField(embed, result) {
+    if (result.timedOut) {
+        embed.addFields([
+            { name: `${config.emojis?.loading || "⏳"} หยุดตามกรอบเวลา`, value: "ถึงขีดจำกัดเวลาคำสั่ง (13 นาที) เพื่อป้องกัน token หมดอายุ สามารถสั่ง `/clear` ต่อได้", inline: false }
+        ]);
+    }
+    return embed;
+}
+
 function buildClearResultEmbed(interaction, result) {
     if (result.deleted === 0) {
-        return new MessageEmbed()
+        let description;
+        if (result.fetched === 0) {
+            description = result.timedOut
+                ? "> ถึงขีดจำกัดเวลาคำสั่ง (13 นาที) ก่อนเริ่มลบข้อความ"
+                : "> ไม่พบข้อความให้ลบในช่องนี้";
+        } else {
+            description = `> ไม่สามารถลบข้อความในช่องนี้ได้ (${result.failed.toLocaleString()} ข้อความ)`;
+        }
+        const emptyEmbed = new MessageEmbed()
             .setColor(config.system?.themeColors?.warning || "#FEE75C")
             .setTitle(`${config.emojis?.warning || "⚠️"} ลบข้อความไม่สำเร็จ`)
-            .setDescription(
-                result.fetched === 0
-                    ? `> ไม่พบข้อความให้ลบในช่องนี้`
-                    : `> ไม่สามารถลบข้อความในช่องนี้ได้ (${result.failed.toLocaleString()} ข้อความ)`
-            );
+            .setDescription(description);
+        return appendClearTimeoutField(emptyEmbed, result);
     }
 
     const embed = new MessageEmbed()
@@ -234,13 +261,8 @@ function buildClearResultEmbed(interaction, result) {
             { name: `${config.emojis?.warning || "⚠️"} ลบไม่ได้`, value: `\`${result.failed.toLocaleString()}\` ข้อความ`, inline: true }
         ]);
     }
-    if (result.timedOut) {
-        embed.addFields([
-            { name: `${config.emojis?.loading || "⏳"} หยุดตามกรอบเวลา`, value: "ถึงขีดจำกัดเวลาคำสั่ง (13 นาที) เพื่อป้องกัน token หมดอายุ สามารถสั่ง `/clear` ต่อได้", inline: false }
-        ]);
-    }
 
-    return embed;
+    return appendClearTimeoutField(embed, result);
 }
 
 function buildClearErrorEmbed(e) {
@@ -354,6 +376,7 @@ module.exports = {
     _test: {
         isBulkDeletableMessage,
         deleteMessagesIndividually,
-        deleteChannelMessages
+        deleteChannelMessages,
+        buildClearResultEmbed
     }
 };

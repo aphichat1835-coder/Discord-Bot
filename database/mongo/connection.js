@@ -14,6 +14,8 @@ let dbConnected = false;
 let wasPreviouslyConnected = false;
 let isExplicitShutdown = false;
 let externalConnectionOwner = false;
+let mongoIncidentSeq = 0;
+let currentMongoIncidentId = 0;
 
 function shouldSuppressMongoAlerts() {
     return externalConnectionOwner || mongoose.connection?.__mongoConnectionAlertsOwnedBy === "sessionManager";
@@ -33,6 +35,8 @@ mongoose.connection.on("connected", () => {
     wasPreviouslyConnected = true;
 
     if (isReconnected && !suppressAlerts) {
+        const incidentId = currentMongoIncidentId || ++mongoIncidentSeq;
+        currentMongoIncidentId = 0;
         try {
             const unixNow = Math.floor(Date.now() / 1000);
             sendWebhookEvent({
@@ -45,13 +49,17 @@ mongoose.connection.on("connected", () => {
                 description: "เชื่อมต่อคลัสเตอร์ได้ตามปกติแล้ว",
                 context: {
                     "โฮสต์": mongoose.connection.host || "Atlas Cluster",
-                    "ฐานข้อมูล": mongoose.connection.name || "N/A",
-                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
+                    "ฐานข้อมูล": mongoose.connection.name || "N/A"
                 },
-                dedupeKey: "mongo-connection-restored",
+                fields: [
+                    { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                ],
+                dedupeKey: `mongo-connection-restored:${incidentId}`,
                 dedupeMs: 60 * 1000
             }).catch(() => {});
         } catch (_) {}
+    } else if (isReconnected) {
+        currentMongoIncidentId = 0;
     }
 });
 
@@ -64,6 +72,7 @@ mongoose.connection.on("disconnected", () => {
     dbConnected = false;
 
     if (hadConnection && !isExplicitShutdown && !suppressAlerts) {
+        if (!currentMongoIncidentId) currentMongoIncidentId = ++mongoIncidentSeq;
         try {
             const unixNow = Math.floor(Date.now() / 1000);
             sendWebhookEvent({
@@ -75,9 +84,11 @@ mongoose.connection.on("disconnected", () => {
                 title: "MongoDB Atlas ขาดการเชื่อมต่อ",
                 description: "ไม่สามารถเชื่อมต่อคลัสเตอร์ได้ชั่วคราว",
                 context: {
-                    "โฮสต์": mongoose.connection.host || "Atlas Cluster",
-                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
+                    "โฮสต์": mongoose.connection.host || "Atlas Cluster"
                 },
+                fields: [
+                    { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                ],
                 dedupeKey: "mongo-connection-lost",
                 dedupeMs: 5 * 60 * 1000
             }).catch(() => {});
@@ -94,6 +105,7 @@ mongoose.connection.on("error", (err) => {
     dbConnected = false;
 
     if (hadConnection && !isExplicitShutdown && !suppressAlerts) {
+        if (!currentMongoIncidentId) currentMongoIncidentId = ++mongoIncidentSeq;
         try {
             const unixNow = Math.floor(Date.now() / 1000);
             sendWebhookEvent({
@@ -105,9 +117,11 @@ mongoose.connection.on("error", (err) => {
                 title: "การเชื่อมต่อ MongoDB Atlas ขัดข้อง",
                 description: `\`\`\`\n${err.message}\n\`\`\``,
                 context: {
-                    "ข้อความ Error": err.message,
-                    "เวลา": `<t:${unixNow}:T> (<t:${unixNow}:R>)`
+                    "ข้อความ Error": err.message
                 },
+                fields: [
+                    { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                ],
                 dedupeKey: "mongo-connection-error",
                 dedupeMs: 5 * 60 * 1000
             }).catch(() => {});
