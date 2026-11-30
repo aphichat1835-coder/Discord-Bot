@@ -342,7 +342,7 @@ test("moderation buildClearResultEmbed includes timeout field even when deleted 
 
 test("moderation deleteMessagesIndividually stops on deadline across chunks and records failures", async () => {
     const origNow = Date.now;
-    let fakeNow = 1_700_000_000_000;
+    let fakeNow = 1700000000000;
     const deletedIds = [];
     Date.now = () => fakeNow;
 
