@@ -49,6 +49,19 @@ test("Mongoose 9 AST scanner allows Promise-based middleware and updates", () =>
     assert.deepEqual(codes('await Model.updateOne(filter, update, options);'), []);
 });
 
+test("Mongoose 9 AST scanner flags deprecated new option on findOneAndUpdate/Replace/ById", () => {
+    assert.deepEqual(codes('await Model.findOneAndUpdate(filter, update, { upsert: true, new: true });'), [
+        "deprecated-new-option"
+    ]);
+    assert.deepEqual(codes('await Model.findOneAndReplace(filter, replacement, { new: false });'), [
+        "deprecated-new-option"
+    ]);
+    assert.deepEqual(codes('await Model.findByIdAndUpdate(id, update, { new: true });'), [
+        "deprecated-new-option"
+    ]);
+    assert.deepEqual(codes('await Model.findOneAndUpdate(filter, update, { upsert: true, returnDocument: "after" });'), []);
+});
+
 test("Mongoose 9 CLI scanner reads source from stdin instead of opening dynamic paths", () => {
     const scanner = require.resolve("../../scripts/checkMongoose9Compatibility");
     const blocked = spawnSync(process.execPath, [scanner, "discord/models/Example.js"], {

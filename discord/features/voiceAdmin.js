@@ -810,7 +810,7 @@ function buildPanelEmbed(channel, status, action) {
     if (status) {
         descriptionLines.push(`\n${status}`);
     }
-    const deafEmoji = config.emojis?.DEAF_pmt || config.emojis?.deaf || ":DEAF_pmt:";
+    const deafEmoji = config.emojis?.DEAF_pmt || config.emojis?.deaf || "<a:DEAF_pmt:1563315934892920862>";
     const actionName = resolvePanelActionName(action);
     const title = actionName ? `${deafEmoji} Voice Admin - ${actionName}` : `${deafEmoji} Voice Admin`;
     const embed = new EmbedBuilder()
@@ -1140,8 +1140,8 @@ function buildSecretResultEmbed(command, result, guild = null) {
     const statusEmoji = config.emojis?.sn_pmt || config.emojis?.check_white || "<a:sn_pmt:1559878089750749244>";
     const errorEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || "<a:CROSS_pmt:1553833049135906816>";
     const warningEmoji = config.emojis?.warning || "⚠️";
-    const loadingDotsEmoji = config.emojis?.["03loading_pmt"] || config.emojis?.loading_dots || ":03loading_pmt:";
-    const deafEmoji = config.emojis?.DEAF_pmt || config.emojis?.deaf || ":DEAF_pmt:";
+    const loadingDotsEmoji = config.emojis?.["03loading_pmt"] || config.emojis?.loading_dots || "<a:03loading_pmt:1563322546181505136>";
+    const deafEmoji = config.emojis?.DEAF_pmt || config.emojis?.deaf || "<a:DEAF_pmt:1563315934892920862>";
 
     let statusText = `${errorEmoji} ดำเนินการไม่สำเร็จ`;
     if (isFullSuccess) {
@@ -1180,7 +1180,7 @@ function buildSecretResultEmbed(command, result, guild = null) {
 
 function buildSecretErrorEmbed(detail, guild = null) {
     const warningEmoji = config.emojis?.warning || "⚠️";
-    const deafEmoji = config.emojis?.DEAF_pmt || config.emojis?.deaf || ":DEAF_pmt:";
+    const deafEmoji = config.emojis?.DEAF_pmt || config.emojis?.deaf || "<a:DEAF_pmt:1563315934892920862>";
     const embed = new EmbedBuilder()
         .setColor(config.system?.themeColors?.error || "#ED4245")
         .setTitle(`${deafEmoji} Voice Admin - ข้อผิดพลาด`)

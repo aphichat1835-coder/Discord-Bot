@@ -4,6 +4,7 @@
 const acorn = require("acorn");
 
 const REMOVED_CALLBACK_METHODS = new Set(["doValidate", "updateOne"]);
+const DEPRECATED_NEW_OPTION_METHODS = new Set(["findOneAndUpdate", "findOneAndReplace", "findByIdAndUpdate"]);
 
 function parseSource(source, file) {
     try {
@@ -78,6 +79,22 @@ function findingCode(method) {
     return "updateOne-callback";
 }
 
+function propertyKeyName(prop) {
+    if (!prop || prop.type !== "Property" || prop.computed) return null;
+    if (prop.key?.type === "Identifier") return prop.key.name;
+    if (prop.key?.type === "Literal") return String(prop.key.value);
+    return null;
+}
+
+function hasDeprecatedNewOption(optionsNode) {
+    if (optionsNode?.type !== "ObjectExpression") return false;
+    return optionsNode.properties.some(prop => (
+        propertyKeyName(prop) === "new" &&
+        prop.value?.type === "Literal" &&
+        typeof prop.value.value === "boolean"
+    ));
+}
+
 function analyzeSource(source, file = "inline") {
     const ast = parseSource(source, file);
     const namedCallbacks = collectNamedCallbacks(ast);
@@ -87,6 +104,18 @@ function analyzeSource(source, file = "inline") {
         if (node.type !== "CallExpression") return;
         const method = memberMethodName(node.callee);
         if (!method || method === "post") return;
+
+        if (DEPRECATED_NEW_OPTION_METHODS.has(method)) {
+            if (hasDeprecatedNewOption(node.arguments[2])) {
+                findings.push({
+                    file,
+                    line: node.loc?.start?.line || 1,
+                    code: "deprecated-new-option"
+                });
+            }
+            return;
+        }
+
         if (method !== "pre" && !REMOVED_CALLBACK_METHODS.has(method)) return;
 
         const callback = resolveCallback(node.arguments.at(-1), namedCallbacks);
