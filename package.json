@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node -r ./discord/core/loadEnv discord/index.js",
     "dev": "node -r ./discord/core/loadEnv discord/index.js",
-    "check": "npm run check:protected && npm run check:protected-syntax && npm run check:discord14 && npm run check:secrets && npm run check:all && npm run check:scripts && npm run check:memory-guards && npm run check:runtime-safety && npm run check:mongoose9 && npm run check:sqlite",
+    "check": "npm run check:protected && npm run check:protected-syntax && npm run check:discord14 && npm run check:secrets && npm run check:all && npm run check:scripts && npm run check:memory-guards && npm run check:runtime-safety && npm run check:mongoose9 && npm run check:sqlite && npm run check:architecture",
+    "check:architecture": "node scripts/checkArchitectureGuards.js",
     "check:protected": "node scripts/checkProtectedPaths.js",
     "check:protected-syntax": "node --check discord/systemProvider.js && find discord/systemProvider -type f -name '*.js' -print0 | xargs -0 -n1 node --check",
     "check:all": "find discord database -path 'discord/systemProvider' -prune -o -type f -name '*.js' ! -path 'discord/systemProvider.js' -print0 | xargs -0 -n1 node --check",
@@ -52,18 +53,18 @@
   "packageManager": "npm@12.0.1",
   "dependencies": {
     "@discordjs/voice": "^0.19.2",
-    "better-sqlite3": "^13.0.3",
-    "discord.js": "^14.27.0",
+    "better-sqlite3": "^13.2.0",
+    "discord.js": "^14.28.1",
     "discord.js-selfbot-v13": "^3.7.1",
-    "express": "^5.2.1",
-    "express-rate-limit": "^8.6.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
     "libsodium-wrappers": "^0.8.4",
-    "mongoose": "^9.8.0"
+    "mongoose": "^9.13.1"
   },
   "devDependencies": {
-    "@sonar/scan": "^5.0.1",
-    "acorn": "8.17.0",
-    "expect": "^30.4.1",
-    "jest-mock": "^30.4.1"
+    "@sonar/scan": "^5.1.0",
+    "acorn": "8.19.0",
+    "expect": "^30.5.2",
+    "jest-mock": "^30.5.2"
   }
 }

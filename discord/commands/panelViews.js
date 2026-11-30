@@ -1,4 +1,4 @@
-const { MessageEmbed, MessageActionRow, MessageButton, Modal, TextInputComponent } = require("../core/discordCompat");
+const { MessageEmbed, MessageActionRow, MessageButton, Modal, TextInputComponent } = require("../core/discordBuilders");
 const config = require("../config.json");
 const { getPrimaryOwnerId } = require("../core/env");
 const { IDS, PREFIXES } = require("./customIds");

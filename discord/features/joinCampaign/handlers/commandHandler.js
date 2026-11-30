@@ -1,5 +1,6 @@
 "use strict";
 
+const { MessageFlags } = require("discord.js");
 const { isConfiguredOwner } = require("../../../core/env");
 const { safeDefer, safeReply } = require("../../../guards/commandGuards");
 const appConfig = require("../../../config.json");
@@ -57,7 +58,7 @@ async function handleJoinPanelCommand(interaction, client) {
     if (!accessCheck.ok) {
         return interaction.reply({
             content: accessCheck.error,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -68,7 +69,7 @@ async function handleJoinPanelCommand(interaction, client) {
     if (sourceGuildOption && !targetGuildOption) {
         return interaction.reply({
             content: `> ${emoji.alert} เมื่อระบุเซิร์ฟเวอร์ต้นทาง จำเป็นต้องระบุ **เซิร์ฟเวอร์ปลายทาง** (\`target_guild\`) ด้วยเสมอครับ`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 

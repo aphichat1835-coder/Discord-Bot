@@ -10,7 +10,8 @@
  */
 
 const { PermissionFlagsBits } = require("discord.js");
-const { MessageEmbed, MessageActionRow, MessageButton, getLegacyChannelType, resolveChannelType } = require("./core/discordCompat");
+const { MessageEmbed, MessageActionRow, MessageButton } = require("./core/discordBuilders");
+const { getLegacyChannelType, resolveChannelType } = require("./core/discordMappings");
 const express = require("express");
 const crypto = require("node:crypto");
 const config  = require("./config.json");

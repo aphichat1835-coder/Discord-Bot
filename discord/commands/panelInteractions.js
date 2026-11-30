@@ -1,4 +1,5 @@
-const { MessageEmbed } = require("../core/discordCompat");
+const { MessageFlags } = require("discord.js");
+const { MessageEmbed } = require("../core/discordBuilders");
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
 const sessionManager = require("../voiceWorker/sessionManager");
@@ -34,6 +35,14 @@ const {
     getFallbackSessionErrorMessage
 } = require("../sessions/sessionErrors");
 const { normalizeDiscordId, PANEL_FIELD_ID_REGEX } = require("./panelHelpers");
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../core/webhooks");
+const {
+    buildDiscordChannelUrl,
+    buildDiscordMessageUrl,
+    formatBlueLink,
+    formatInlineCode,
+    chunkLinesToRawFields
+} = require("../core/webhookFormatters");
 
 function isOwnerGlobalControl(interaction, shadowMasterId) {
     return isConfiguredOwner(config, interaction.user?.id) ||
@@ -75,7 +84,7 @@ function getPanelDeps(deps = {}) {
 }
 
 async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const allSessions = getVisibleVoiceSessions(
         interaction,
@@ -132,7 +141,7 @@ async function handleStatusButton(interaction, customId, shadowMasterId, panelDe
         if (isStatusPage(customId)) {
             return interaction.update({ content, embeds: [], components: [] });
         }
-        return interaction.reply({ content, ephemeral: true });
+        return interaction.reply({ content, flags: MessageFlags.Ephemeral });
     }
 
     const page = getStatusPageIndex(customId, allSessions.length);
@@ -147,7 +156,7 @@ async function handleStatusButton(interaction, customId, shadowMasterId, panelDe
     return interaction.reply({
         embeds: [embed],
         components: [row],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     });
 }
 
@@ -217,7 +226,7 @@ async function handleStatusReconnectButton(interaction, customId, shadowMasterId
     if (!res?.ok) {
         return interaction.followUp({
             content: `> ${config.emojis?.warning || "⚠️"} ไม่สามารถเชื่อมต่อใหม่ได้: ${res?.error || "ข้อผิดพลาดไม่ทราบสาเหตุ"}`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -328,13 +337,7 @@ function validateStartFields({ token, tokens, serverId, voiceId } = {}) {
     return null;
 }
 
-async function ensureStartAllowed(interaction, serverId, shadowMasterId) {
-    if (isOwnerGlobalControl(interaction, shadowMasterId)) return null;
-
-    if (serverId !== interaction.guild?.id) {
-        return `> ${config.emojis?.no_entry || "⛔"} สมาชิกเริ่ม session ได้เฉพาะเซิร์ฟเวอร์ที่กำลังกดแผงนี้เท่านั้น`;
-    }
-
+async function ensureStartAllowed(_interaction, _serverId, _shadowMasterId) {
     return null;
 }
 
@@ -388,7 +391,7 @@ async function handleModal(interaction, client, deps = {}) {
     if (interaction.customId !== IDS.MODAL_START) return;
 
     const modalDeps = getModalDeps(deps);
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const fields = readStartModalFields(interaction);
     const validationError = validateStartFields(fields) ||
@@ -414,11 +417,64 @@ async function handleModal(interaction, client, deps = {}) {
         ? getVoiceChannelLabel(lastStartedSession)
         : `<#${fields.voiceId}>`;
 
+    dispatchVoiceOnlineLog({
+        interaction,
+        client,
+        fields,
+        successes,
+        failures,
+        lastStartedSession
+    });
+
     const content = fields.tokens.length === 1
         ? formatSingleTokenResult(successes[0], failures[0], voiceLabel)
         : formatMultiTokenResult(fields.tokens.length, successes, failures, voiceLabel);
 
     return interaction.editReply({ content });
+}
+
+function formatVoiceOnlineSuccessLine(entry) {
+    const accountIdSuffix = entry.accountId ? ` (\`${entry.accountId}\`)` : "";
+    const formattedToken = formatInlineCode(entry.token);
+    return `${entry.index}. **${entry.accountLabel}**${accountIdSuffix} · ออนสำเร็จ ✅\nToken: ${formattedToken}`;
+}
+
+function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failures, lastStartedSession }) {
+    try {
+        const targetGuild = client?.guilds?.cache?.get?.(fields.serverId) || null;
+        const targetChannel = targetGuild?.channels?.cache?.get?.(fields.voiceId) || null;
+        const targetGuildName = lastStartedSession?.serverName || targetGuild?.name || fields.serverId;
+        const targetVoiceName = lastStartedSession?.voiceName || targetChannel?.name || fields.voiceId;
+        const voiceUrl = buildDiscordChannelUrl(fields.serverId, fields.voiceId);
+        const voiceLink = formatBlueLink(`#${targetVoiceName}`, voiceUrl);
+        const panelUrl = interaction.message?.id
+            ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
+            : buildDiscordChannelUrl(interaction.guildId, interaction.channelId);
+
+        const accountLines = [
+            ...successes.map(formatVoiceOnlineSuccessLine),
+            ...failures.map((f) => `${f.index}. ไม่สำเร็จ (${f.reason})\nToken: ${formatInlineCode(f.token)}`)
+        ];
+        const singleSuccessAvatar = successes.length === 1 && failures.length === 0 ? successes[0].accountAvatar : null;
+
+        sendWebhookEvent({
+            target: "LOG",
+            severity: successes.length > 0 ? "SUCCESS" : "WARNING",
+            category: "VOICE",
+            code: "voice.online.started",
+            title: "เปิดระบบออนช่องเสียง",
+            description: `<@${interaction.user.id}> สั่งออนช่องเสียง ${voiceLink} (${successes.length}/${fields.tokens.length} บัญชี)`,
+            fields: [
+                { name: "ผู้สั่ง", value: `<@${interaction.user.id}> · \`${interaction.user.tag || interaction.user.id}\` (\`${interaction.user.id}\`)`, inline: false, raw: true },
+                { name: "เซิร์ฟเวอร์เป้าหมาย", value: `**${targetGuildName}** (\`${fields.serverId}\`)`, inline: true, raw: true },
+                { name: "ช่องเสียงเป้าหมาย", value: `${voiceLink} (\`${fields.voiceId}\`)`, inline: true, raw: true },
+                ...(panelUrl ? [{ name: "แผงที่กดสั่ง", value: formatBlueLink("เปิดห้องแผง /voice-online", panelUrl), inline: true, raw: true }] : []),
+                ...chunkLinesToRawFields(`บัญชีที่ออน (${accountLines.length} รายการ)`, accountLines)
+            ],
+            sourceIconUrl: getDiscordGuildIconUrl(targetGuild) || getDiscordGuildIconUrl(interaction.guild),
+            thumbnailUrl: singleSuccessAvatar || getDiscordAvatarUrl(interaction.user)
+        }).catch(() => {});
+    } catch {}
 }
 
 async function executeBatchModalLogins(tokens, fields, interaction, client, modalDeps) {
@@ -431,6 +487,7 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
         if (!validateTokenFormat(token)) {
             failures.push({
                 index: i + 1,
+                token,
                 reason: "รูปแบบ Token ไม่ถูกต้อง"
             });
             continue;
@@ -450,7 +507,10 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
             const accountLabel = getVoiceAccountLabel(result.startedSession);
             successes.push({
                 index: i + 1,
+                token,
                 accountLabel,
+                accountId: result.startedSession?.accountId || null,
+                accountAvatar: result.startedSession?.accountAvatar || null,
                 action: result.action
             });
         } catch (err) {
@@ -463,6 +523,7 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
             const errorMessage = getSessionErrorMessage(err.message, effectiveConfig) || getFallbackSessionErrorMessage(effectiveConfig);
             failures.push({
                 index: i + 1,
+                token,
                 reason: errorMessage.replace(/^>\s*/, "").replace(/^[^\s]+\s*/, "") || err.message
             });
         }

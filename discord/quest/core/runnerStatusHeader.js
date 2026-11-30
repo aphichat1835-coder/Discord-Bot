@@ -1,6 +1,6 @@
 'use strict';
 
-const { MessageEmbed } = require('../../core/discordCompat');
+const { MessageEmbed } = require('../../core/discordBuilders');
 const config = require('../../config.json');
 const { formatScheduleTime } = require('./runnerSchedule');
 

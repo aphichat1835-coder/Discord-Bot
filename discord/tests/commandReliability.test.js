@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const { MessageFlags } = require("discord.js");
 
 const { registerCommandsWithRetry } = require("../commands/registration");
 const { markCommandAccepted } = require("../guards/commandGuards");
@@ -30,7 +31,7 @@ test("command registration returns a degraded result after bounded retries", asy
     assert.equal(result.attempts, 2);
 });
 
-test("command registration replaces Discord global commands with the current 18-command registry", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("command registration replaces Discord global commands with the current 19-command registry", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     let registeredPayload = null;
     const result = await registerCommandsWithRetry({
         application: { commands: { set: async payload => { registeredPayload = payload; } } },
@@ -91,17 +92,32 @@ test("voice panel update reports persistence failure", async () => { // NOSONAR 
     }
 });
 
+test("voice panel rejects non-owner even with ADMINISTRATOR permission", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    let reply = null;
+    const interaction = {
+        guild: { id: "guild" },
+        user: { id: "not-owner-user-999" },
+        member: { permissions: { has: () => true } },
+        reply: async payload => { reply = payload; return payload; }
+    };
+    await commands._test.handleVoiceOnlineCommand(interaction);
+    assert.equal(reply.flags, MessageFlags.Ephemeral);
+    assert.match(reply.content, /เจ้าของบอท/);
+});
+
 test("voice panel rejects a second create while the guild operation is active", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const ownerId = process.env.OWNER_ID || require("../config.json").system.ownerId;
     commands._test.activePanelCreates.add("guild");
     let reply = null;
     const interaction = {
         guild: { id: "guild" },
+        user: { id: ownerId },
         member: { permissions: { has: () => true } },
         reply: async payload => { reply = payload; return payload; }
     };
     try {
         await commands._test.handleVoiceOnlineCommand(interaction);
-        assert.equal(reply.ephemeral, true);
+        assert.equal(reply.flags, MessageFlags.Ephemeral);
         assert.match(reply.content, /กำลังสร้างแผงควบคุม/);
     } finally {
         commands._test.activePanelCreates.delete("guild");

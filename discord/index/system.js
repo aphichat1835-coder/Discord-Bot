@@ -51,30 +51,103 @@ const TOGGLE_COOLDOWN_MAX_KEYS = readFiniteInteger(process.env.TOGGLE_COOLDOWN_M
 // ════════════════════════════════════════════════════════════════════════════
 //  📜  LOG CAPTURE — Ring Buffer (กัน RAM บวม)
 // ════════════════════════════════════════════════════════════════════════════
+const MUTED_ALWAYS_SUBSTRINGS = Object.freeze([
+    "[WEBHOOK]",
+    "ALERT delivery unavailable",
+    "[SHADOW",
+    "MongoDB Connection Lost",
+    "MongoDB Error:",
+    "MongoDB save failed:",
+    "[ROLE_BTN]"
+]);
+
+const MUTED_GATEWAY_EVENTS = Object.freeze([
+    "event=error",
+    "event=shardError",
+    "event=shardDisconnect",
+    "event=shardReconnecting",
+    "event=shardResume"
+]);
+
+const MUTED_TAG_PHRASE_RULES = Object.freeze([
+    { tag: "[EVENT]", phrases: ["handleInteraction error:"] },
+    { tag: "[PROTECTION]", phrases: ["ModCase persistence failed safely", "Top-level message pipeline failed safely"] },
+    { tag: "[DB_SCHEDULER]", phrases: ["Automated backup failed:", "Automated backup exception:"] },
+    { tag: "[VERIFICATION]", phrases: ["maintenance failed:"] },
+    { tag: "[VERIFICATIONWEBHOOK]", upper: true, phrases: ["Error recovering active job", "performStartupRecovery failed:", "Delivery failed for id="] },
+    { tag: "[VERIFICATIONWEBHOOKMANAGER]", upper: true, phrases: ["Worker error for guild="] },
+    { tag: "[OAUTH_MANAGER]", phrases: ["background sweep error:"] },
+    { tag: "[COMMANDS]", phrases: ["Slash command registration remains degraded", "Slash command registration could not start"] },
+    { tag: "[JOINCAMPAIGN]", upper: true, phrases: ["ถูกกู้คืนเกินขีดจำกัด", "ไม่พบเซิร์ฟเวอร์ปลายทาง", "ไม่สามารถดึงรายชื่อสมาชิก", "ไม่สามารถกู้คืนงานเดิมได้"] },
+    { tag: "[WORKER]", phrases: ["Max reconnect failed state was not persisted", "Max reconnect attempts", "Token invalidated (WS)", "Login failed for"] },
+    { tag: "[MEMORY]", phrases: ["Critical memory sustained"] }
+]);
+
+function isMutedSettingError(line) {
+    const isSettingFailure = line.includes("Failed to get setting") || line.includes("Failed to set setting");
+    return isSettingFailure && /timed out|Topology is closed|not connected|ECONNRESET/i.test(line);
+}
+
+function isMutedGatewayOrCrashLine(line) {
+    if (line.includes("[GATEWAY]") && MUTED_GATEWAY_EVENTS.some(ev => line.includes(ev))) return true;
+    if (line.includes("[SLASH]") && line.includes("Error in")) return true;
+    return line.includes("[CRITICAL]") && (line.includes("uncaughtException") || line.includes("unhandledRejection"));
+}
+
 function isMutedLogLine(line) {
-    if (line.includes("[WEBHOOK]") || line.includes("ALERT delivery unavailable")) return true;
-    if (line.includes("[SHADOW")) return true;
-    return line.includes("MongoDB Connection Lost") ||
-        line.includes("MongoDB Error:") ||
-        line.includes("MongoDB save failed:") ||
-        (line.includes("[GATEWAY]") && (line.includes("event=error") || line.includes("event=shardError") || line.includes("event=shardDisconnect") || line.includes("event=shardResume"))) ||
-        line.includes("[SLASH] ❌ Error in") ||
-        line.includes("[CRITICAL] uncaughtException") ||
-        line.includes("[CRITICAL] unhandledRejection");
+    const text = String(line || "");
+    if (MUTED_ALWAYS_SUBSTRINGS.some(sub => text.includes(sub))) return true;
+    if (isMutedSettingError(text) || isMutedGatewayOrCrashLine(text)) return true;
+
+    const upperLine = text.toUpperCase();
+    return MUTED_TAG_PHRASE_RULES.some(rule => {
+        const hasTag = rule.upper ? upperLine.includes(rule.tag) : text.includes(rule.tag);
+        return hasTag && rule.phrases.some(phrase => text.includes(phrase));
+    });
 }
 
 const LOG_CATEGORY_RULES = Object.freeze([
-    { category: "DATABASE", keywords: ["DATA", "MONGO", "SQLITE"] },
+    { category: "DATABASE", keywords: ["DATA", "MONGO", "SQLITE", "DB"] },
     { category: "VOICE", keywords: ["VOICE", "WORKER", "SESSION", "AUTODEAF", "NATURAL", "HEARTBEAT"] },
-    { category: "VERIFICATION", keywords: ["VERIFY", "OAUTH", "SNAPSHOT"] },
+    { category: "VERIFICATION", keywords: ["VERIFY", "OAUTH", "SNAPSHOT", "VERIFICATION"] },
     { category: "GATEWAY", keywords: ["GATEWAY", "SHARD"] },
-    { category: "COMMAND", keywords: ["COMMAND", "SLASH", "ROLE"] },
+    { category: "COMMAND", keywords: ["COMMAND", "SLASH", "ROLE", "PANEL"] },
     { category: "SECURITY", keywords: ["SECURITY", "PROTECTION", "RAID", "SPAM"] },
-    { category: "QUEST", keywords: ["QUEST"] },
-    { category: "MODERATION", keywords: ["MODCASE"] },
+    { category: "QUEST", keywords: ["QUEST", "SCHEDULEDRUNNER"] },
+    { category: "CAMPAIGN", keywords: ["CAMPAIGN", "JOINCAMPAIGN"] },
+    { category: "MODERATION", keywords: ["MODCASE", "CLEAR"] },
     { category: "RUNTIME", keywords: ["HTTP", "API", "ROUTE"] },
     { category: "SYSTEM", keywords: ["CRITICAL", "FATAL"] }
 ]);
+
+const SUBSYSTEM_LABELS = Object.freeze({
+    HEARTBEAT: "Heartbeat",
+    WORKER: "Voice Worker",
+    VOICE: "Voice",
+    SESSION: "Session",
+    DATABASE: "Database",
+    DB_SCHEDULER: "DB Scheduler",
+    GATEWAY: "Gateway",
+    SLASH: "Slash Command",
+    COMMANDS: "Commands",
+    PANEL: "Panel",
+    CLEAR: "Clear",
+    VERIFY: "Verification",
+    VERIFICATIONWEBHOOK: "Verification Webhook",
+    VERIFICATIONWEBHOOKMANAGER: "Verification Webhook",
+    OAUTH_MANAGER: "OAuth Manager",
+    QUEST: "Quest",
+    SCHEDULEDRUNNER: "Quest Scheduler",
+    JOINCAMPAIGN: "Join Campaign",
+    PROTECTION: "Protection",
+    SECURITY: "Security",
+    MODCASE: "ModCase",
+    AUTODEAF: "AutoDeaf",
+    NATURAL: "Natural",
+    HTTP: "HTTP",
+    API: "API",
+    RUNTIME: "Runtime"
+});
 
 function deriveLogCategory(rawTag) {
     if (typeof rawTag !== "string") return "RUNTIME";
@@ -84,6 +157,40 @@ function deriveLogCategory(rawTag) {
         }
     }
     return "RUNTIME";
+}
+
+function formatSubsystemLabel(rawTag) {
+    if (SUBSYSTEM_LABELS[rawTag]) return SUBSYSTEM_LABELS[rawTag];
+    return String(rawTag || "RUNTIME")
+        .replace(/[_-]+/g, " ")
+        .trim()
+        .toLowerCase()
+        .replace(/\b[a-z]/g, ch => ch.toUpperCase()) || "Runtime";
+}
+
+function stripLeadingLogDecorations(text) {
+    let out = String(text || "").trimStart();
+    // Iteratively peel any leading [TAG] / [❌ FAIL] brackets (supports future subsystems without hardcoding)
+    while (out.startsWith("[")) {
+        const closeIdx = out.indexOf("]");
+        if (closeIdx <= 0 || closeIdx > 48) break;
+        const remainder = out.slice(closeIdx + 1).trimStart();
+        if (!remainder) break;
+        out = remainder;
+    }
+    return out
+        .replace(/^(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|\uFE0F)+\s*/u, "")
+        .trim();
+}
+
+function formatConsoleAlertDescription(cleanMsg) {
+    const colonIdx = cleanMsg.indexOf(": ");
+    if (colonIdx > 4 && colonIdx < cleanMsg.length - 2) {
+        const headline = cleanMsg.slice(0, colonIdx).trim();
+        const detail = cleanMsg.slice(colonIdx + 2).trim();
+        return `${headline}\n\`\`\`\n${detail.slice(0, 800)}\n\`\`\``;
+    }
+    return cleanMsg.slice(0, 1000);
 }
 
 function initLogCapture(maxLogs = MAX_LOGS_DEFAULT) {
@@ -105,14 +212,15 @@ function initLogCapture(maxLogs = MAX_LOGS_DEFAULT) {
 
         if (isMutedLogLine(line)) return;
 
-        // Determine subsystem category from tags in log text (skipping generic BOT/LEVEL tags)
+        // Determine subsystem category from tags in log text (skipping generic BOT/BOOT/LEVEL tags)
         const rawTag = [...line.matchAll(/\[([^[\]]{1,64})\]/g)]
             .map(m => m[1].trim().toUpperCase())
-            .find(t => !["BOT", "OK", "INFO", "WARN", "FAIL", "ERROR", "CRITICAL"].includes(t.replace(/[^A-Z]/g, ""))) || "RUNTIME";
+            .find(t => !["BOT", "BOOT", "OK", "INFO", "WARN", "FAIL", "ERROR", "CRITICAL"].includes(t.replace(/[^A-Z]/g, ""))) || "RUNTIME";
         const category = deriveLogCategory(rawTag);
+        const subsystemLabel = formatSubsystemLabel(rawTag);
 
-        // Clean message text for dedupe key and embed
-        const cleanMsg = line.replace(/^\[(?:BOT|GATEWAY|DATABASE|WORKER|SESSION|SLASH|SECURITY|VERIFY|QUEST|PROTECTION|RUNTIME|AUTODEAF|NATURAL|HEARTBEAT|MODCASE|ROLE_BTN|HTTP|API)[^\]]*\]\s*/i, "").trim();
+        const cleanMsg = stripLeadingLogDecorations(line);
+        if (!cleanMsg) return;
 
         // Fingerprint for deduplication
         const fingerprint = `${level}:${category}:${cleanMsg.slice(0, 120)}`;
@@ -132,23 +240,23 @@ function initLogCapture(maxLogs = MAX_LOGS_DEFAULT) {
         try {
             const isError = level === "error";
             const severity = isError ? "ERROR" : "WARNING";
-            const title = isError ? `${category} ERROR DETECTED` : `${category} WARNING DETECTED`;
+            const title = isError ? `ข้อผิดพลาด (${subsystemLabel})` : `คำเตือน (${subsystemLabel})`;
             const code = `${category.toLowerCase()}.${isError ? "log_error" : "log_warning"}`;
+            const unixNow = Math.floor(now / 1000);
 
             webhooks.sendAlertWebhook(webhooks.buildWebhookEventPayload({
                 target: "ALERT",
                 severity,
                 category,
                 code,
-                state: "OPEN",
                 title,
-                description: line.slice(0, 1000),
-                impact: isError ? "พบข้อผิดพลาดในระบบ Runtime หรือฐานข้อมูล ซึ่งอาจกระทบต่อบริการ" : "ระบบตรวจพบการแจ้งเตือนที่ควรเฝ้าระวังความเสถียร",
-                action: "ตรวจสอบข้อความแจ้งเตือนและบริบทการทำงานในระบบ",
+                description: formatConsoleAlertDescription(cleanMsg),
                 context: {
-                    "ประเภท": isError ? "ข้อผิดพลาด (Error)" : "คำเตือน (Warning)",
-                    "หมวดหมู่": category
-                }
+                    "ส่วนงาน": subsystemLabel
+                },
+                fields: [
+                    { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+                ]
             })).catch(() => {});
         } catch {
             // Logging must never crash the bot process
@@ -194,25 +302,6 @@ function criticalFingerprint(type, error) {
     return [type, safeError(error), sanitizeLogText(firstStackFrame(error))].join("|");
 }
 
-function buildCriticalSummaryPayload(entry, cooldownMs) {
-    return buildWebhookEventPayload({
-        target: "ALERT",
-        severity: "CRITICAL",
-        category: "SYSTEM",
-        code: `runtime.${entry.type}.repeated`,
-        state: "UPDATE",
-        title: "ข้อผิดพลาดระดับวิกฤตเกิดซ้ำ",
-        description: entry.message,
-        impact: "Process ยังพบข้อผิดพลาดชนิดเดิมซ้ำภายในช่วงควบคุมข้อความ",
-        action: "ตรวจ Runtime Log และ Stack Trace ของเหตุการณ์แรก",
-        context: {
-            "ประเภท": entry.type,
-            "เกิดซ้ำเพิ่ม": `${entry.duplicates} ครั้ง`,
-            "ช่วงเวลา": `${Math.round(cooldownMs / 1000)} วินาที`
-        }
-    });
-}
-
 class CriticalAlertDispatcher {
     constructor(options = {}) {
         this.send = options.send || sendAlertWebhook;
@@ -236,8 +325,6 @@ class CriticalAlertDispatcher {
         const entry = this.entries.get(key);
         if (!entry) return;
         this.entries.delete(key);
-        if (entry.duplicates < 1) return;
-        await this.send(buildCriticalSummaryPayload(entry, this.cooldownMs)).catch(() => {});
     }
 
     async dispatch(type, error, payload) {
@@ -381,10 +468,9 @@ function initCrashShield(config) {
             category: "RUNTIME",
             code: "runtime.uncaught_exception",
             state: "OPEN",
-            title: "UNCAUGHT EXCEPTION",
-            description: `${safeError(err)}\n\n${sanitizeLogText(err.stack || "").substring(0, 800)}`,
-            impact: "Process อยู่ในสถานะไม่สมบูรณ์และจำเป็นต้องเริ่มระบบใหม่เพื่อความปลอดภัย",
-            action: "ตรวจ Stack Trace และ Runtime Log ทันที"
+            title: "เกิดข้อผิดพลาดร้ายแรง (Uncaught Exception)",
+            description: `\`\`\`\n${safeError(err)}\n\n${sanitizeLogText(err.stack || "").substring(0, 800)}\n\`\`\``,
+            action: "ตรวจ Stack Trace ใน Runtime Log และรีสตาร์ตระบบหากจำเป็น"
         }));
         if (!crashShieldReady) {
             await new Promise(r => setTimeout(r, 1500));
@@ -406,11 +492,8 @@ function initCrashShield(config) {
                 severity: "WARNING",
                 category: "GATEWAY",
                 code: "gateway.transient_rejection_shielded",
-                state: "UPDATE",
-                title: "TRANSIENT GATEWAY REJECTION SHIELDED",
-                description: `${sanitizeLogText(msg).substring(0, 900)}\n\nระบบตรวจพบข้อผิดพลาดเครือข่ายชั่วคราวของ Discord/Gateway และทำการป้องกันไม่ให้ระบบหยุดทำงาน โดย Gateway จะทำการ Reconnect/Resume อัตโนมัติ`,
-                impact: "การเชื่อมต่อ Gateway อาจกระตุกชั่วขณะ แต่ระบบหลักยังคงทำงานต่อเนื่อง",
-                action: "ระบบจะเชื่อมต่อใหม่โดยอัตโนมัติ ไม่จำเป็นต้องเริ่มระบบใหม่"
+                title: "กันอาการ Gateway สะดุดชั่วคราวแล้ว",
+                description: `บอทยังทำงานต่อปกติ (กำลังรอเชื่อมต่อใหม่)\n\`\`\`\n${sanitizeLogText(msg).substring(0, 700)}\n\`\`\``
             })).catch(() => {});
             return;
         }
@@ -422,9 +505,8 @@ function initCrashShield(config) {
             category: "RUNTIME",
             code: "runtime.unhandled_rejection",
             state: "OPEN",
-            title: "UNHANDLED REJECTION",
-            description: sanitizeLogText(msg).substring(0, 900),
-            impact: "งานเบื้องหลังบางส่วนอาจหยุดหรือทิ้งสถานะไม่สมบูรณ์",
+            title: "พบ Promise Error ที่ไม่ได้ดักจับ",
+            description: `\`\`\`\n${sanitizeLogText(msg).substring(0, 900)}\n\`\`\``,
             action: "ตรวจ Runtime Log เพื่อหาต้นทางของ Promise"
         }));
         if (!crashShieldReady) {

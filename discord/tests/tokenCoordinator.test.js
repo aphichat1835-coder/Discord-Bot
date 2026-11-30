@@ -421,3 +421,160 @@ test('_acquireRateLimitSlot rejects immediately when signal is already aborted',
     );
 });
 
+test('reset clears remembered rawTokens so resolveRawToken returns only the hash', () => {
+    const rawToken = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.fghijklmnopqrstuvwxyz12345';
+    const hash = tokenCoordinator.hashToken(rawToken);
+    tokenCoordinator.rememberToken(rawToken);
+    assert.equal(tokenCoordinator.resolveRawToken(hash), rawToken);
+
+    tokenCoordinator.reset();
+    assert.equal(tokenCoordinator.resolveRawToken(hash), hash);
+});
+
+test('releaseQuarantine live probe never restores profileCache after re-quarantine', async () => {
+    const { fetchTokenProfileLive } = require('../tokens/coordinator/tokenProfileHelper');
+    assert.equal(typeof fetchTokenProfileLive, 'function');
+
+    const rawToken = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.reQuarantineRaceToken12345';
+    const hash = tokenCoordinator.hashToken(rawToken);
+    const originalEnv = process.env.NODE_TEST_CONTEXT;
+    const originalFetch = global.fetch;
+
+    let resolveFetch;
+    global.fetch = () => new Promise(resolve => {
+        resolveFetch = resolve;
+    });
+
+    try {
+        delete process.env.NODE_TEST_CONTEXT;
+        const origNodeEnv = process.env.NODE_ENV;
+        process.env.NODE_ENV = 'production';
+        try {
+            tokenCoordinator.quarantineToken(rawToken, 'Initial 401');
+            assert.equal(tokenCoordinator.releaseQuarantine(rawToken), true);
+            await Promise.resolve();
+
+            // Re-quarantine before async live probe completes
+            tokenCoordinator.quarantineToken(rawToken, 'Re-quarantined during probe');
+
+            resolveFetch({
+                ok: true,
+                status: 200,
+                json: async () => ({ id: '999888777666555444', username: 'RaceUser', premium_type: 0 })
+            });
+            await new Promise(resolve => setTimeout(resolve, 25));
+
+            assert.equal(tokenCoordinator.isQuarantined(rawToken), true);
+            assert.equal(tokenCoordinator.getCachedTokenProfile(rawToken), null);
+            assert.equal(tokenCoordinator.getCachedTokenProfile(hash), null);
+        } finally {
+            if (originalEnv === undefined) delete process.env.NODE_TEST_CONTEXT;
+            else process.env.NODE_TEST_CONTEXT = originalEnv;
+            if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = origNodeEnv;
+        }
+    } finally {
+        global.fetch = originalFetch;
+    }
+});
+
+test('fetchTokenProfileLive keeps abort deadline active while reading response body', async () => {
+    const { fetchTokenProfileLive } = require('../tokens/coordinator/tokenProfileHelper');
+    const rawToken = 'MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.slowBodyTimeoutToken12345';
+    const originalFetch = global.fetch;
+    const originalSetTimeout = global.setTimeout;
+
+    global.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, ms === 5000 ? 30 : ms, ...args);
+    global.fetch = async (_url, opts) => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise((_resolve, reject) => {
+            if (opts?.signal?.aborted) {
+                reject(new Error('Aborted'));
+                return;
+            }
+            opts?.signal?.addEventListener('abort', () => reject(new Error('Body read aborted')), { once: true });
+        })
+    });
+
+    try {
+        const profile = await fetchTokenProfileLive(rawToken);
+        assert.equal(profile, null);
+    } finally {
+        global.setTimeout = originalSetTimeout;
+        global.fetch = originalFetch;
+    }
+});
+
+test('tokenProfileHelper handles bot fallback, Nitro categories, avatar URLs, and account fields', async () => {
+    const {
+        fetchTokenProfileLive,
+        resolveDiscordUserAvatarUrl,
+        buildTokenAccountFields
+    } = require('../tokens/coordinator/tokenProfileHelper');
+    const originalFetch = global.fetch;
+
+    assert.equal(await fetchTokenProfileLive('invalid'), null);
+    assert.equal(resolveDiscordUserAvatarUrl(null), null);
+    assert.equal(
+        resolveDiscordUserAvatarUrl({ id: '123456789012345678', avatar: 'a_animated' }),
+        'https://cdn.discordapp.com/avatars/123456789012345678/a_animated.gif?size=256'
+    );
+    assert.equal(
+        resolveDiscordUserAvatarUrl({ id: '123456789012345678', avatar: 'static_hash' }),
+        'https://cdn.discordapp.com/avatars/123456789012345678/static_hash.png?size=256'
+    );
+    assert.equal(
+        resolveDiscordUserAvatarUrl({ id: 'not-a-bigint' }),
+        'https://cdn.discordapp.com/embed/avatars/0.png'
+    );
+
+    const hashOnly = 'a'.repeat(64);
+    const hashFields = buildTokenAccountFields(hashOnly, null, [
+        { name: 'Note', value: 'kept', inline: true },
+        { name: 'Empty', value: '' }
+    ]);
+    assert.equal(hashFields.length, 2);
+    assert.match(hashFields[0].name, /Token Hash/);
+    assert.equal(hashFields[1].name, 'Note');
+
+    try {
+        // 1. 401 on User endpoint -> falls back to Bot token
+        global.fetch = async (_url, opts) => {
+            const auth = opts?.headers?.Authorization || '';
+            if (auth.startsWith('Bot ')) {
+                return { ok: true, status: 200, json: async () => ({ id: '555', username: 'BotAcc', bot: true }) };
+            }
+            return { ok: false, status: 401 };
+        };
+        const botProfile = await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.botFallbackToken1234567');
+        assert.equal(botProfile.isBot, true);
+        assert.equal(botProfile.nitroPlan, 'Bot Account');
+        assert.equal(botProfile.category, 'bot');
+
+        // 2. Nitro Classic (1), Boost (2), Basic (3), and non-401 error
+        for (const [premiumType, expectedPlan, expectedCategory] of [
+            [1, 'Nitro Classic', 'nitro'],
+            [2, 'Nitro (Boost)', 'boost'],
+            [3, 'Nitro Basic', 'nitro']
+        ]) {
+            global.fetch = async () => ({
+                ok: true,
+                status: 200,
+                json: async () => ({ id: '777', username: 'NitroAcc', premium_type: premiumType })
+            });
+            const p = await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.nitroCheckToken12345678');
+            assert.equal(p.nitroPlan, expectedPlan);
+            assert.equal(p.category, expectedCategory);
+        }
+
+        global.fetch = async () => ({ ok: false, status: 403 });
+        assert.equal(await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.forbiddenToken123456789'), null);
+
+        global.fetch = async () => { throw new Error('network down'); };
+        assert.equal(await fetchTokenProfileLive('MTIzNDU2Nzg5MDEyMzQ1Njc4.Gabcde.networkErrorToken123456'), null);
+    } finally {
+        global.fetch = originalFetch;
+    }
+});
+

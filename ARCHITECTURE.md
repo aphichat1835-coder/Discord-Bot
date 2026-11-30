@@ -47,7 +47,7 @@ Authoritative orchestration is `discord/index.js`.
 1. Validate environment and initialize process guards.
 2. Create the Express app and register main, Owner, and verification routes.
 3. Listen on `process.env.PORT || 3000`.
-4. Connect MongoDB through `discord/sessionManager.js`.
+4. Connect MongoDB through `discord/voiceWorker/sessionManager.js`.
 5. Load persisted bot/session state.
 6. Run the initial bounded verification lifecycle: migration, canonical
    IP-history backfill, snapshot rollback recovery/cleanup, retention, reveal
@@ -76,17 +76,18 @@ channel routing, queues, reconciliation, and dashboard are not part of runtime.
 
 Webhook producers use a shared event envelope with a stable event code,
 category, severity, optional lifecycle state, impact, action, and bounded
-context. `WEBHOOK_LOG_URL` receives informational, successful, and recoverable
-warning events; `ALERT_WEBHOOK_URL` receives errors, critical failures, and
-events requiring Owner action. Duplicate fingerprints are isolated by target
-and summarized after a bounded window. Voice notifications distinguish an
-individual session outcome from an Owner-level system incident: reconnect,
-recovery, and terminal exhaustion stay in the session DM/Dashboard flow, while
-an unacknowledged database state transition reaches the action-required
-webhook. Join Campaign sends only start and finish summaries; live progress
-remains in the Owner Dashboard. When an event has a real Discord subject, its
-embed uses the relevant guild icon and/or account avatar; system-only events do
-not invent a profile image.
+context. `WEBHOOK_LOG_URL` receives operational command/activity logs and
+recoverable audit events; `ALERT_WEBHOOK_URL` receives errors, critical
+failures, action-required incidents, and system/gateway/memory/SQLite lifecycle
+alerts. Duplicate fingerprints are isolated by target and suppressed silently
+within a bounded cooldown window. Voice notifications distinguish an individual
+session outcome from an Owner-level system incident: reconnect, recovery, and
+terminal exhaustion stay in the session DM/Dashboard flow, while an
+unacknowledged database state transition reaches the action-required webhook.
+Join Campaign sends only start and finish summaries; live progress remains in
+the Owner Dashboard. When an event has a real Discord subject, its embed uses the
+relevant guild icon and/or account avatar, falling back to the bot profile
+avatar once initialized.
 
 Owner-only internal events preserve configured values without a fixed field,
 depth, array, or string-truncation boundary. A record beyond the safe setting
@@ -100,46 +101,43 @@ continuation payloads when one Discord message cannot hold the full event.
 .
 ├── discord/
 │   ├── index.js                  single runtime entry
-│   ├── sessionManager.js         shared MongoDB connection and bot state
-│   ├── commands.js
-│   ├── commands/                 slash command modules
-│   ├── core/                     env, HTTP, feature flags, safe logging, webhooks
-│   ├── tokens/                   Token Hub: coordinator and OAuth subsystems
-│   │   ├── coordinator/          Token coordinator, rate limiter, quarantine, activity, profile cache
-│   │   ├── oauth/                OAuth token manager: refresh, storage, candidate query, recovery, migration
-│   │   ├── tokenCoordinator.js   compatibility facade -> ./coordinator
-│   │   ├── oauthTokenManager.js  compatibility facade -> ./oauth
-│   │   └── index.js              central Token Hub public entry point
+│   ├── commands.js               slash command router facade
+│   ├── commands/                 19 slash commands & panel handlers
+│   ├── core/                     env, HTTP, feature flags, safe logging, webhooks, webhookFormatters, discordBuilders, discordMappings, dal/
+│   ├── tokens/                   Token Hub: coordinator/ (incl. tokenProfileHelper) + oauth/ + facades (tokenCoordinator.js, oauthTokenManager.js)
 │   ├── dm/                       shared DM design, volatile outage recovery, durable outbox, and retry
-│   ├── features/                 protection, role button, Join Campaign
+│   ├── features/                 protection, role button, voiceAdmin, dmBroadcast, tokenChecker, joinCampaign/
 │   ├── guards/                   command/dashboard guards
-│   ├── index/                    Owner web/API modules and lifecycle helpers
-│   │   ├── adminRoutes.js        Token Hub APIs, scheduled quests, command audit and toggles
-│   │   ├── memoryMonitor.js      V8 heap pressure, memory trend tracking, emergency cleanup
-│   │   └── system.js             Crash shield, transient gateway error classifier, cron jobs
+│   ├── index/                    Owner web/API modules, events/ subhandlers, memoryMonitor, crash shield (system.js)
 │   ├── logging/                  moderation cases and reconciliation
 │   ├── sessions/                 voice session helpers
-│   ├── quest/                    Discord Quest automation subsystem (engine, crypto, DM throttler, logs)
-│   ├── voiceWorker/              voice worker implementation (lean caching, AutoDeaf, Natural timers)
-│   ├── verification/
-│   │   ├── runtime.js            mounts routes/assets into the main Express app
-│   │   ├── lifecycle.js          migration, history, snapshots, retention, and token refresh
-│   │   ├── ownerService.js       in-process Owner queries and audited IP reveal
-│   │   ├── page.js               Owner Dashboard guild chooser
-│   │   ├── guildPage.js          five-section Owner guild workspace
-│   │   ├── ownerStyles.js        Owner Dashboard-compatible Verification styles
-│   │   ├── routes/               OAuth and Owner guild APIs
-│   │   ├── models/               existing verification model/collection names
-│   │   ├── utils/                Discord API, crypto, state, IP/device, serializers
-│   │   ├── views/                public callback HTML
-│   │   └── public/               verification CSS/browser JavaScript
-│   └── tests/                    Node built-in tests (500 passing tests)
-├── verification-tests/          Node built-in tests with focused expect/mock adapters
-├── scripts/                     guards, diagnostics, additive migration
-├── docs/                        focused operational notes
-├── render.yaml                  one root Web Service
-└── package.json                 single dependency and command manifest
+│   ├── quest/                    Discord Quest automation subsystem (engine, crypto, DM throttler, questWebhookLogs, logs)
+│   ├── voiceWorker/              isolated Self-Client voice worker + sessionManager.js + runtime persistence
+│   ├── systemProvider.js & /     owner-locked provider & subsystem (digest-verified, do not edit without approval)
+│   ├── verification/             OAuth callback, owner guild workspace, models/, routes/, services/, utils/, views/
+│   └── tests/                    Node built-in tests (101 non-voice Discord test files + 21 voice/session test files)
+├── database/
+│   ├── index.js                  shared database lifecycle facade
+│   ├── mongo/                    MongoDB connection, models/, shared schemas
+│   ├── sqlite/                   WAL-mode SQLite connection, cache/, maintenance/, 14 migrations/, repositories/
+│   ├── repositories/             domain repository facades (cache, dm, quest, verification, voice)
+│   └── services/                 Database Center diagnostics & overview service
+├── verification-tests/           Node built-in verification test suites (52 test files)
+├── test/database/                Node built-in SQLite & MongoDB test suites (28 test files)
+├── scripts/                      static/runtime guards (check*.js), DB maintenance tools, additive migration
+├── docs/                         binding policies (OWNER_INTENT_POLICY.md, SELF_CLIENT_POLICY.md) & runbooks
+├── render.yaml                   one root Web Service
+└── package.json                  single dependency and command manifest
 ```
+
+### Placement rules for new code & AI agents
+
+- **Core utilities & adapters:** `discord/core/` (UI builders in `discord/core/discordBuilders.js` and channel/activity/intent mappings in `discord/core/discordMappings.js`; legacy `discordCompat.js` removed).
+- **Auth & permission guards:** `discord/guards/`.
+- **Slash commands & command panels:** `discord/commands/` + registration in `discord/commands/registry.js`.
+- **Standalone bot features:** `discord/features/<feature>/` (reusing shared guards, Token Hub, and `database/repositories/`).
+- **Database persistence:** never write raw SQL in commands/features; place SQLite tables in `database/sqlite/migrations/` and expose queries through `database/repositories/` or `database/sqlite/repositories/`.
+- **Tests:** Discord/bot unit & integration tests go under `discord/tests/` (voice/session files named `voice*.test.js` or `session*.test.js`), verification tests under `verification-tests/`, and SQLite/Mongo persistence tests under `test/database/`.
 
 ### Master Token Coordinator & Concurrency Hub
 
@@ -583,7 +581,7 @@ Do not commit real values.
 
 ## 11. Validation
 
-The project enforces zero-regression quality gates with 100% pass baseline across 500 automated tests:
+The project enforces zero-regression quality gates with 100% pass baseline across 2,052 automated tests (4 suites / 202 test files):
 
 ```bash
 npm run check
@@ -593,11 +591,12 @@ npm audit --audit-level=high
 ```
 
 Individual test suites:
-- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs.
-- `npm run test:voice`: Voice worker, session manager, and voice cache tests.
-- `npm run test:verification`: Single-process verification runtime and OAuth contracts.
+- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (886 tests across 101 test files).
+- `npm run test:voice`: Voice worker, session manager, and voice cache tests (226 tests across 21 test files).
+- `npm run test:verification`: Single-process verification runtime and OAuth contracts (712 tests across 52 test files).
+- `npm run test:database`: SQLite and MongoDB persistence, telemetry, and recovery tests (228 tests across 28 test files).
 
-CI installs only the root lockfile, runs all three suites, checks the protected
+CI installs only the root lockfile, runs all four suites, checks the protected
 paths, and audits the root dependency graph.
 
 ## Owner-approved self-client dependency

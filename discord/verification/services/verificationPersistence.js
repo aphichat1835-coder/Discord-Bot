@@ -55,15 +55,16 @@ function notifyRollbackOutcome(roleApplied, rollbackSucceeded, guildId, userId, 
     if (!roleApplied || typeof sendWebhookEventSafe !== "function") return;
     sendWebhookEventSafe({
         target: "ALERT",
-        severity: rollbackSucceeded ? "WARN" : "ERROR",
+        severity: rollbackSucceeded ? "WARNING" : "ERROR",
         category: "VERIFICATION",
         code: rollbackSucceeded ? "verification.persistence_failure_rolled_back" : "verification.persistence_rollback_failed",
         state: "OPEN",
         guildId,
-        title: rollbackSucceeded ? "PERSISTENCE FAILURE (ROLLED BACK)" : "PERSISTENCE ROLLBACK FAILED",
+        title: rollbackSucceeded ? "บันทึกไม่ครบ ย้อนยศกลับแล้ว" : "บันทึกไม่ครบ และย้อนยศไม่สำเร็จ",
         description: rollbackSucceeded
             ? `บันทึกข้อมูลสำคัญไม่ครบ จึงย้อนยศสมาชิกกลับแล้ว (userId=${userId}, roleId=${roleId})`
-            : `การย้อนยศสมาชิกล้มเหลวหลังข้อมูลสำคัญบันทึกไม่ครบ (userId=${userId}, roleId=${roleId}): ต้องตรวจสอบด้วยตนเอง`
+            : `การย้อนยศสมาชิกล้มเหลวหลังข้อมูลสำคัญบันทึกไม่ครบ (userId=${userId}, roleId=${roleId})`,
+        ...(rollbackSucceeded ? {} : { action: "ตรวจสอบยศและการบันทึกข้อมูลของสมาชิกด้วยตนเอง" })
     }).catch(() => {});
 }
 
@@ -83,8 +84,9 @@ async function persistRecoveryRecord(saveRecovery, recovery, guildId, userId, ro
             code: "verification.recovery_record_save_failed",
             state: "OPEN",
             guildId,
-            title: "RECOVERY RECORD SAVE FAILED",
-            description: `ไม่สามารถบันทึกประวัติการกู้คืน (Recovery Record) ลงฐานข้อมูลได้ (userId=${userId}, roleId=${roleId}): ข้อมูลสำคัญอาจตกหล่น ต้องตรวจสอบทันที`
+            title: "บันทึก Recovery Record ไม่สำเร็จ",
+            description: `ไม่สามารถบันทึกประวัติการกู้คืนลงฐานข้อมูลได้ (userId=${userId}, roleId=${roleId})`,
+            action: "ตรวจสอบการเชื่อมต่อ MongoDB และสถานะการยืนยันตัวตนของสมาชิกทันที"
         }).catch(() => {});
     }
     return recoveryPersisted;

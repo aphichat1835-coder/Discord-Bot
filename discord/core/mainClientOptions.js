@@ -1,7 +1,7 @@
 "use strict";
 
 const { Options } = require("discord.js");
-const { Intents } = require("./discordCompat");
+const { Intents } = require("./discordMappings");
 const { readFiniteInteger } = require("./numbers");
 
 function boundedNumber(rawValue, fallback, minimum, maximum = 10_000) {

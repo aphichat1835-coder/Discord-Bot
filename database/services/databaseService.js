@@ -459,19 +459,22 @@ function notifyIntegrityCorrupted(intRows, fkRows, dbPath = null) {
     if (!canSendAlert("sqlite_integrity_corrupted")) return;
     recordAlertSent("sqlite_integrity_corrupted");
     try {
+        const unixNow = Math.floor(Date.now() / 1000);
         sendWebhookEvent({
             target: "ALERT",
             severity: "CRITICAL",
             category: "DATA",
             code: "sqlite.integrity.corrupted",
-            title: "🚨 ตรวจพบความเสียหายในไฟล์ฐานข้อมูล SQLite (Integrity Corrupted)",
-            description: "ระบบตรวจพบความเสียหายของโครงสร้าง B-Tree หรือ Foreign Key ในไฟล์ SQLite Database ระหว่างการตรวจสอบ Integrity Check",
+            title: "ตรวจพบความเสียหายในไฟล์ฐานข้อมูล SQLite",
+            description: "พบความผิดปกติของโครงสร้าง B-Tree หรือ Foreign Key ระหว่าง Integrity Check",
             context: {
                 "Integrity Status": Array.isArray(intRows) ? JSON.stringify(intRows).slice(0, 500) : String(intRows),
                 "Foreign Key Errors": fkRows?.length > 0 ? JSON.stringify(fkRows).slice(0, 500) : "None",
-                "ไฟล์ฐานข้อมูล": dbPath || getCurrentDbPath() || resolveDbPath(),
-                "เวลาที่เกิด": new Date().toISOString()
-            }
+                "ไฟล์ฐานข้อมูล": dbPath || getCurrentDbPath() || resolveDbPath()
+            },
+            fields: [
+                { name: "เวลา", value: `<t:${unixNow}:T> (<t:${unixNow}:R>)`, inline: true, raw: true }
+            ]
         }).catch(() => {});
     } catch (_err) {
         // Best-effort webhook notification failure

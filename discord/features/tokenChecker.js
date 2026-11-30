@@ -1,6 +1,6 @@
 'use strict';
 
-const { MessageEmbed } = require('../core/discordCompat');
+const { MessageEmbed } = require('../core/discordBuilders');
 const { buildUserHeaders } = require('../quest/core/clientProfile');
 const tokenCoordinator = require('../tokens/tokenCoordinator');
 const config = require('../config.json');
@@ -90,96 +90,79 @@ const DISCORD_USER_ME_URL = 'https://discord.com/api/v9/users/@me';
 const DISCORD_BILLING_SUBS_URL = 'https://discord.com/api/v9/users/@me/billing/subscriptions';
 const DISCORD_BOT_APP_ME_URL = 'https://discord.com/api/v9/oauth2/applications/@me';
 const DISCORD_BOT_GUILDS_URL = 'https://discord.com/api/v9/users/@me/guilds';
+const DISCORD_API_ENDPOINTS = new Map([
+    ['userMe', DISCORD_USER_ME_URL],
+    ['billingSubs', DISCORD_BILLING_SUBS_URL],
+    ['botAppMe', DISCORD_BOT_APP_ME_URL],
+    ['botGuilds', DISCORD_BOT_GUILDS_URL]
+]);
 
-async function fetchDiscordUser(token) {
+async function _fetchDiscordResponse(endpointKey, headers, timeoutMs) {
+    const safeUrl = DISCORD_API_ENDPOINTS.get(endpointKey);
+    if (!safeUrl) {
+        throw new TypeError(`Unsupported Discord API endpoint key: ${String(endpointKey)}`);
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
     try {
-        return await fetch(DISCORD_USER_ME_URL, {
+        const res = await fetch(safeUrl, { // nosemgrep -- safeUrl is resolved from static Discord API URL constants in DISCORD_API_ENDPOINTS.
             method: 'GET',
-            headers: buildUserHeaders(token, '/users/@me'),
+            headers,
             signal: controller.signal
         });
+        if (!res?.ok) {
+            return { ok: false, status: res?.status, json: async () => null };
+        }
+        const data = await res.json().catch(() => null);
+        return { ok: true, status: res.status, json: async () => data };
     } finally {
         clearTimeout(timer);
     }
+}
+
+async function fetchDiscordUser(token) {
+    return _fetchDiscordResponse('userMe', buildUserHeaders(token, '/users/@me'), 8000);
 }
 
 async function fetchDiscordBot(token) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    try {
-        return await fetch(DISCORD_USER_ME_URL, {
-            method: 'GET',
-            headers: {
-                Authorization: `Bot ${token}`,
-                'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
-                Accept: 'application/json'
-            },
-            signal: controller.signal
-        });
-    } finally {
-        clearTimeout(timer);
-    }
+    return _fetchDiscordResponse('userMe', {
+        Authorization: `Bot ${token}`,
+        'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
+        Accept: 'application/json'
+    }, 8000);
 }
 
 async function fetchDiscordBotApplication(token) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
     try {
-        const res = await fetch(DISCORD_BOT_APP_ME_URL, {
-            method: 'GET',
-            headers: {
-                Authorization: `Bot ${token}`,
-                'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
-                Accept: 'application/json'
-            },
-            signal: controller.signal
-        });
-        if (!res.ok) return null;
-        return await res.json().catch(() => null);
+        const res = await _fetchDiscordResponse('botAppMe', {
+            Authorization: `Bot ${token}`,
+            'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
+            Accept: 'application/json'
+        }, 8000);
+        return res.ok ? await res.json() : null;
     } catch {
         return null;
-    } finally {
-        clearTimeout(timer);
     }
 }
 
 async function fetchDiscordBotGuilds(token) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
     try {
-        const res = await fetch(DISCORD_BOT_GUILDS_URL, {
-            method: 'GET',
-            headers: {
-                Authorization: `Bot ${token}`,
-                'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
-                Accept: 'application/json'
-            },
-            signal: controller.signal
-        });
+        const res = await _fetchDiscordResponse('botGuilds', {
+            Authorization: `Bot ${token}`,
+            'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
+            Accept: 'application/json'
+        }, 8000);
         if (!res.ok) return null;
-        const guilds = await res.json().catch(() => null);
+        const guilds = await res.json();
         return Array.isArray(guilds) ? guilds : null;
     } catch {
         return null;
-    } finally {
-        clearTimeout(timer);
     }
 }
 
 async function fetchDiscordSubscriptions(token) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
-    try {
-        return await fetch(DISCORD_BILLING_SUBS_URL, {
-            method: 'GET',
-            headers: buildUserHeaders(token, '/users/@me/billing/subscriptions'),
-            signal: controller.signal
-        });
-    } finally {
-        clearTimeout(timer);
-    }
+    return _fetchDiscordResponse('billingSubs', buildUserHeaders(token, '/users/@me/billing/subscriptions'), 6000);
 }
 
 async function fetchNitroSubscription(token) {
@@ -356,8 +339,8 @@ async function checkSingleToken(token, options = {}) {
         };
     }
 
-    // Check in-memory profile cache unless forceRefresh is requested
-    if (!options?.forceRefresh) {
+    // Check in-memory profile cache unless forceRefresh is requested or token is quarantined
+    if (!options?.forceRefresh && !tokenCoordinator.isQuarantined?.(cleanToken)) {
         const cached = tokenCoordinator.getCachedTokenProfile(cleanToken);
         if (cached) {
             return cached;
@@ -869,5 +852,8 @@ module.exports = {
     buildValidBotProfile,
     fetchDiscordBot,
     fetchDiscordBotApplication,
-    fetchDiscordBotGuilds
+    fetchDiscordBotGuilds,
+    _test: {
+        _fetchDiscordResponse
+    }
 };

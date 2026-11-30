@@ -23,14 +23,12 @@ async function runScheduledSweep() {
             code: "oauth.background_sweep_error",
             severity: "CRITICAL",
             state: "OPEN",
-            title: "OAUTH BACKGROUND SWEEP FAILED",
-            description: "ตรวจพบข้อผิดพลาดร้ายแรงระหว่างการรัน Background Sweep สำหรับต่ออายุ OAuth Token อัตโนมัติ",
+            title: "Background Sweep ต่ออายุ OAuth ล้มเหลว",
+            description: `\`\`\`\n${safeError(err) || "Unknown sweep error"}\n\`\`\``,
+            action: "ตรวจสอบการเชื่อมต่อ MongoDB และ Error Log",
             fields: [
-                { name: "สถานะ", value: "OPEN" },
-                { name: "Error Code", value: err?.code || "SWEEP_FAILED" },
-                { name: "สาเหตุ", value: safeError(err) || "Unknown sweep error" },
-                { name: "ผลกระทบ", value: "การต่ออายุโทเคนเบื้องหลังอาจหยุดชะงัก โทเคนที่ใกล้หมดอายุอาจไม่ได้รับการรีเฟรชทันเวลา" },
-                { name: "สิ่งที่ควรทำ", value: "ตรวจสอบการเชื่อมต่อฐานข้อมูล MongoDB หรือตรวจสอบ Error Log ในเซิร์ฟเวอร์" }
+                { name: "รหัส", value: err?.code || "SWEEP_FAILED", inline: true },
+                { name: "สาเหตุ", value: safeError(err) || "Unknown sweep error", inline: false }
             ],
             dedupeKey: "oauth-sweep-error",
             dedupeMs: 15 * 60 * 1000

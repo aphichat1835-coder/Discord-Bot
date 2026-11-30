@@ -41,7 +41,7 @@ function createHarness(options = {}) {
     };
 }
 
-test("critical alert dispatcher sends first occurrence and summarizes duplicates", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("critical alert dispatcher sends first occurrence and suppresses duplicates silently without summary card", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const harness = createHarness();
     const error = new Error("same failure");
 
@@ -50,9 +50,7 @@ test("critical alert dispatcher sends first occurrence and summarizes duplicates
     assert.equal(harness.sent.length, 1);
 
     await harness.timers[0].callback();
-    assert.equal(harness.sent.length, 2);
-    assert.match(harness.sent[1].embeds[0].title, /ข้อผิดพลาดระดับวิกฤตเกิดซ้ำ/);
-    assert.equal(harness.sent[1].embeds[0].fields.some(field => /1 ครั้ง/.test(field.value)), true);
+    assert.equal(harness.sent.length, 1);
     assert.equal(harness.dispatcher.entries.size, 0);
 });
 

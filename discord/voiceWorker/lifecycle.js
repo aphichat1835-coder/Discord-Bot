@@ -608,14 +608,13 @@ async function handleMaxReconnectReached({ sessionId, tokenHash, connection, gui
                 category: "DATA",
                 code: "voice.session.failure_state_persistence_failed",
                 state: "OPEN",
-                title: "บันทึกสถานะ Voice Session ที่หยุดทำงานไม่ได้",
-                description: "Session หยุดหลังเชื่อมต่อใหม่ไม่สำเร็จ แต่ฐานข้อมูลไม่ยืนยันการเปลี่ยนสถานะ",
-                impact: "Dashboard อาจยังแสดงสถานะ Session ไม่ตรงกับการทำงานจริง",
-                action: "ตรวจ MongoDB และสถานะ Session แล้วนำรายการค้างออกหากจำเป็น",
+                title: "บันทึกสถานะ Voice Session ที่หยุดแล้วไม่ได้",
+                description: "Session หยุดหลังเชื่อมต่อซ้ำไม่สำเร็จ แต่ฐานข้อมูลไม่ยืนยันการเปลี่ยนสถานะ",
+                action: "ตรวจ MongoDB และเคลียร์รายการค้างใน Dashboard หากยังแสดงค้าง",
                 context: {
                     "Session": getSessionShortId(sessionId),
                     "Guild ID": failedSession.serverId || guildId,
-                    "รหัสข้อผิดพลาด": markResult?.safeError || "persistence_unacknowledged"
+                    "รหัส": markResult?.safeError || "persistence_unacknowledged"
                 },
                 sourceIconUrl: getDiscordGuildIconUrl(guild),
                 thumbnailUrl: failedSession.accountAvatar,
@@ -922,6 +921,7 @@ async function ensureVoiceSessionInternal(input = {}, deps = {}) {
 
     const token = cleanToken(input.token);
     validateToken(token);
+    tokenCoordinator.rememberToken?.(token);
 
     const { guildId, channelId } = normalizeVoiceTarget(input);
     const guildName = input.guildName || "เซิร์ฟเวอร์ไม่ทราบชื่อ";
@@ -1325,6 +1325,28 @@ async function autoResume() {
     console.log(`[WORKER] ✅ Auto-resume complete: active=${activeToResume} resumed=${resumed} failed=${failed} skipped=${skipped} total=${sessions.size}`);
 }
 
+function withDefaultRecoveryDeps(deps = {}) {
+    return {
+        connectToVoice,
+        resolveOrLoginSessionClient,
+        verifyTargetVoiceChannel,
+        handlePreflightFailure,
+        ...deps
+    };
+}
+
+function recoverSessionConnectionWithDefaults(sessionId, tokenHash, deps = {}) {
+    return recoverSessionConnection(sessionId, tokenHash, withDefaultRecoveryDeps(deps));
+}
+
+function scheduleHealthRecoveryWithDefaults(sessionId, session, tokenHash, now, deps = {}) {
+    return scheduleHealthRecovery(sessionId, session, tokenHash, now, withDefaultRecoveryDeps(deps));
+}
+
+function forceReconnectSessionWithDefaults(sessionId, deps = {}) {
+    return forceReconnectSession(sessionId, withDefaultRecoveryDeps(deps));
+}
+
 async function healthCheck() {
     if (st.isShuttingDown) return;
     if (st.healthCheckRunning) {
@@ -1337,10 +1359,11 @@ async function healthCheck() {
     try {
         const sessions = sessionManager.getAllSessions();
         const now = Date.now();
+        const recoveryDeps = withDefaultRecoveryDeps();
 
         for (const [sessionId, session] of sessions) {
             if (st.isShuttingDown) break;
-            processSessionHealthCheck(sessionId, session, now);
+            processSessionHealthCheck(sessionId, session, now, recoveryDeps);
         }
     } finally {
         st.healthCheckRunning = false;
@@ -1368,9 +1391,9 @@ module.exports = {
     stopAll,
     pauseAll,
     autoResume,
-    recoverSessionConnection,
-    forceReconnectSession,
-    scheduleHealthRecovery,
+    recoverSessionConnection: recoverSessionConnectionWithDefaults,
+    forceReconnectSession: forceReconnectSessionWithDefaults,
+    scheduleHealthRecovery: scheduleHealthRecoveryWithDefaults,
     healthCheck,
     cleanupIdleSessions,
     clearHibernateTimer,

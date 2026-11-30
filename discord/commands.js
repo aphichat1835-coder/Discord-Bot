@@ -20,8 +20,9 @@ const tokenCheckCommand = require("./commands/tokenCheck");
 const dmPanelCommand = require("./commands/dmPanel");
 const joinCampaign = require("./features/joinCampaign/index");
 
+const { MessageFlags } = require("discord.js");
 const { slashCommandsData, validateSlashCommandsData } = require("./commands/registry");
-const { AttachmentBuilder } = require("./core/discordCompat");
+const { AttachmentBuilder } = require("./core/discordBuilders");
 const {
     buildControlPanelEmbed,
     buildControlPanelRow,
@@ -32,8 +33,8 @@ const {
     handleButton,
     handleModal
 } = require("./commands/panelInteractions");
+const { isConfiguredOwner } = require("./core/env");
 const {
-    requireMemberPermission,
     safeReply,
     markCommandAccepted
 } = require("./guards/commandGuards");
@@ -202,7 +203,7 @@ async function reportPanelPersistenceFailure(interaction, message, previousPanel
         content: cleanupComplete
             ? `> ${config.emojis.error} สร้างแผงไม่สำเร็จ เพราะบันทึก Panel State ไม่ครบ และยกเลิกแผงใหม่แล้ว`
             : `> ${config.emojis.warning} บันทึก Panel State ไม่สำเร็จ และปิดแผงใหม่ไม่ได้ ต้องตรวจสอบแผงด้วยตนเอง`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     }).catch(() => null);
 }
 
@@ -227,23 +228,23 @@ async function retirePreviousPanel(interaction, previousPanel, newMessage) {
     }
     await interaction.followUp({
         content: failureMessage,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
     }).catch(() => null);
     return false;
 }
 
 async function handleVoiceOnlineCommand(interaction) {
-    const allowed = await requireMemberPermission(
-        interaction,
-        "ADMINISTRATOR",
-        `> ${config.emojis.no_entry} ไม่มีสิทธิ์ผู้ดูแลระบบ`
-    );
-    if (!allowed) return null;
+    if (!isConfiguredOwner(config, interaction.user?.id)) {
+        return safeReply(interaction, {
+            content: `> ${config.emojis?.no_entry || "⛔"} คำสั่งเปิดแผงควบคุม \`/voice-online\` สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
+            flags: MessageFlags.Ephemeral
+        });
+    }
     const guildId = String(interaction.guild.id);
     if (activePanelCreates.has(guildId)) {
         return interaction.reply({
             content: `> ${config.emojis.warning} ระบบกำลังสร้างแผงควบคุมของเซิร์ฟเวอร์นี้อยู่ กรุณารอสักครู่`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         }).catch(() => null);
     }
     activePanelCreates.add(guildId);
@@ -384,15 +385,13 @@ async function handleInteraction(interaction, client, shadowMasterId) {
             category: "COMMAND",
             code: "command.unhandled_error",
             state: "OPEN",
-            title: "COMMAND EXECUTION ERROR",
-            description: `เกิดข้อผิดพลาดในการประมวลผลคำสั่ง /${cmdName}: ${err?.message || "unknown"}`,
-            impact: "ผู้ใช้ไม่สามารถใช้งานคำสั่งหรือปุ่มนี้ได้จนกว่าจะแก้ไข",
-            action: "ตรวจสอบข้อผิดพลาดและ stack trace ใน Runtime Log",
+            title: `คำสั่ง /${cmdName} ทำงานไม่สำเร็จ`,
+            description: `\`\`\`\n${err?.message || "unknown"}\n\`\`\``,
             context: {
                 "คำสั่ง / ID": cmdName,
                 "ผู้ใช้งาน": interaction.user?.tag || interaction.user?.id || "unknown",
                 "เซิร์ฟเวอร์": interaction.guild?.name || interaction.guildId || "DM",
-                "รหัสข้อผิดพลาด": String(err?.code || err?.name || "command_error")
+                "รหัส": String(err?.code || err?.name || "command_error")
             },
             dedupeKey: `command-error:${cmdName}:${err?.message || ""}`,
             dedupeMs: 2 * 60 * 1000
@@ -400,7 +399,7 @@ async function handleInteraction(interaction, client, shadowMasterId) {
 
         const reply = {
             content: `> ${config.emojis.warning} เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         };
 
         return safeReply(interaction, reply);

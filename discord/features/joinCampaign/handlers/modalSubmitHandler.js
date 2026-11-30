@@ -1,5 +1,6 @@
 "use strict";
 
+const { MessageFlags } = require("discord.js");
 const emoji = require("../ui/emojis");
 const { getMode } = require("../modes/modeRegistry");
 const { buildPanelPayload } = require("../ui/panelBuilder");
@@ -46,7 +47,7 @@ async function _handleSetupModalSubmit(interaction, client, repository) {
     const baseConfig = { targetGuildId, sourceGuildId };
 
     // Defer ephemeral reply while verifying guilds and calculating candidates
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const validation = await validateGuildTargets({ client, mode, baseConfig });
     if (!validation.ok) {
@@ -103,13 +104,13 @@ async function _handleStartModalSubmit(interaction, client, repository) {
     if (!panel?.targetGuildId) {
         return interaction.reply({
             content: `> ${emoji.alert} กรุณาเลือกรูปแบบจากเมนูด้านล่างเพื่อกำหนดเซิร์ฟเวอร์ก่อนเริ่มนะครับ`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 
     const mode = getMode(panel.mode);
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const stageResult = await joinCampaignService.stageCampaign({
         client,
@@ -122,6 +123,7 @@ async function _handleStartModalSubmit(interaction, client, repository) {
         requestedAmount: amountRaw || null,
         webhookUrl: webhookUrl || null,
         startedByUserId: interaction.user.id,
+        guildId: panel.guildId || interaction.guildId || null,
         channelId: interaction.channelId
     });
 

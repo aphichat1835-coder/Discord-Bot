@@ -1,4 +1,4 @@
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 const config = require("../config.json");
 const sessionManager = require("../voiceWorker/sessionManager");
 const { requireMemberPermission, checkRoleHierarchy, safeDefer, markCommandAccepted } = require("../guards/commandGuards");
@@ -25,13 +25,13 @@ async function requireModerationPermission(interaction, _action) {
 
 function rejectMissingTarget(interaction, target) {
     if (target) return null;
-    return interaction.reply({ content: `> ${config.emojis?.error || "❌"} ไม่พบสมาชิกเป้าหมายในเซิร์ฟเวอร์`, ephemeral: true });
+    return interaction.reply({ content: `> ${config.emojis?.error || "❌"} ไม่พบสมาชิกเป้าหมายในเซิร์ฟเวอร์`, flags: MessageFlags.Ephemeral });
 }
 
 function rejectHierarchy(interaction, client, target) {
     const hierarchy = checkRoleHierarchy({ interaction, target, client, config });
     if (hierarchy.ok) return null;
-    return interaction.reply({ content: hierarchy.content, ephemeral: true });
+    return interaction.reply({ content: hierarchy.content, flags: MessageFlags.Ephemeral });
 }
 
 function rejectUnmanageableTarget(interaction, target, action) {
@@ -40,16 +40,16 @@ function rejectUnmanageableTarget(interaction, target, action) {
     // do not use `manageable` as the ban decision.
     if (action === "ban") {
         if (target.bannable === true) return null;
-        return interaction.reply({ content: `> ${config.emojis?.error || "❌"} บอทไม่สามารถแบนสมาชิกท่านนี้ได้`, ephemeral: true });
+        return interaction.reply({ content: `> ${config.emojis?.error || "❌"} บอทไม่สามารถแบนสมาชิกท่านนี้ได้`, flags: MessageFlags.Ephemeral });
     }
 
     if (target.manageable) return null;
-    return interaction.reply({ content: `> ${config.emojis?.error || "❌"} บอทไม่มีสิทธิ์จัดการสมาชิกท่านนี้`, ephemeral: true });
+    return interaction.reply({ content: `> ${config.emojis?.error || "❌"} บอทไม่มีสิทธิ์จัดการสมาชิกท่านนี้`, flags: MessageFlags.Ephemeral });
 }
 
 function rejectInvalidDuration(interaction, duration) {
     if (duration.ok) return null;
-    return interaction.reply({ content: duration.content, ephemeral: true });
+    return interaction.reply({ content: duration.content, flags: MessageFlags.Ephemeral });
 }
 
 async function validateModerationRequest(interaction, client, input) {
@@ -133,14 +133,13 @@ async function performModeration(interaction, input, deps = {}) {
                 category: "DATABASE",
                 code: "moderation.case.failure_state_missing",
                 state: "OPEN",
-                title: "MODCASE FAILURE STATE MISSING",
-                description: "การลงโทษไม่สำเร็จ และระบบไม่สามารถเปลี่ยน ModCase เป็นสถานะไม่สำเร็จได้",
-                impact: "สถานะในฐานข้อมูลอาจยังแสดงว่ารอดำเนินการ",
-                action: "ตรวจ ModCase และแก้สถานะให้ตรงกับผลจาก Discord",
+                title: "อัปเดตสถานะ ModCase ไม่สำเร็จ",
+                description: "การลงโทษไม่สำเร็จ และไม่สามารถอัปเดตสถานะเคสในฐานข้อมูลได้",
+                action: "ตรวจ ModCase และปรับสถานะให้ตรงกับผลจริง",
                 context: {
                     "Guild ID": pendingCase.guildId,
-                    "หมายเลขเคส": pendingCase.caseNumber,
-                    "รหัสข้อผิดพลาด": failedMetadata.failureCode
+                    "เคส": `#${pendingCase.caseNumber}`,
+                    "รหัส": failedMetadata.failureCode
                 },
                 sourceIconUrl: getDiscordGuildIconUrl(interaction.guild),
                 thumbnailUrl: getDiscordAvatarUrl(input.target?.user),
@@ -163,13 +162,12 @@ async function performModeration(interaction, input, deps = {}) {
             category: "DATABASE",
             code: "moderation.case.completion_state_missing",
             state: "OPEN",
-            title: "MODCASE COMPLETION STATE MISSING",
-            description: "Discord ดำเนินการสำเร็จ แต่ระบบไม่สามารถเปลี่ยน ModCase เป็นสถานะเสร็จสิ้นได้",
-            impact: "ประวัติ Moderation แสดงสถานะไม่ตรงกับการดำเนินการจริง",
-            action: "ตรวจ ModCase และเปลี่ยนสถานะเป็นเสร็จสิ้น",
+            title: "ปิดสถานะ ModCase ไม่สำเร็จ",
+            description: "ลงโทษบน Discord สำเร็จแล้ว แต่ฐานข้อมูลไม่อัปเดตสถานะเป็นเสร็จสิ้น",
+            action: "ตรวจ ModCase และอัปเดตสถานะให้ตรงกัน",
             context: {
                 "Guild ID": pendingCase.guildId,
-                "หมายเลขเคส": pendingCase.caseNumber
+                "เคส": `#${pendingCase.caseNumber}`
             },
             sourceIconUrl: getDiscordGuildIconUrl(interaction.guild),
             thumbnailUrl: getDiscordAvatarUrl(input.target?.user),
@@ -209,15 +207,13 @@ function failureReply(interaction, err) {
         category: "MODERATION",
         code: "moderation.execution_failed",
         state: "OPEN",
-        title: "ACTION FAILED",
-        description: `เกิดข้อผิดพลาดขณะดำเนินการ moderation: ${err.message || err}`,
+        title: "ดำเนินการลงโทษไม่สำเร็จ",
+        description: `\`\`\`\n${err.message || err}\n\`\`\``,
         fields: [
-            { name: "สถานะ", value: "OPEN" },
-            { name: "ผลกระทบ", value: "ไม่สามารถลงโทษสมาชิกเป้าหมายได้ตามที่ผู้ใช้ร้องขอ" },
-            { name: "สิ่งที่ควรทำ", value: "ตรวจสอบสิทธิ์ของบอทและตำแหน่ง Role ของบอท" },
-            { name: "เซิร์ฟเวอร์", value: `${interaction.guild?.name || "N/A"} (\`${interaction.guild?.id || "N/A"}\`)` },
-            { name: "รหัสข้อผิดพลาด", value: String(err.code || err.name || "unknown") }
+            { name: "เซิร์ฟเวอร์", value: `${interaction.guild?.name || "N/A"} (\`${interaction.guild?.id || "N/A"}\`)`, inline: true },
+            { name: "รหัส", value: String(err.code || err.name || "unknown"), inline: true }
         ],
+        action: "ตรวจสิทธิ์และลำดับ Role ของบอท",
         sourceIconUrl: getDiscordGuildIconUrl(interaction.guild)
     }).catch(() => {});
     return interaction.editReply({ content: moderationErrorReply(err) });
@@ -258,15 +254,13 @@ async function handleModerationCommand(interaction, client) {
             severity: "SUCCESS",
             category: "MODERATION",
             code: `moderation.${input.action}`,
-            title: `MEMBER ${input.action.toUpperCase()}`,
-            description: `ดำเนินการคำสั่ง ${input.action} สำเร็จ`,
+            title: `ดำเนินการ ${input.action} สำเร็จ`,
+            description: `ลงโทษ ${input.target?.user?.tag || input.target?.id || "N/A"} ด้วย \`${input.action}\` เรียบร้อย (Case #${result.caseDoc?.caseNumber || "N/A"})`,
             fields: [
-                { name: "ผู้ดำเนินการ", value: `${interaction.user.tag} (\`${interaction.user.id}\`)` },
-                { name: "เซิร์ฟเวอร์", value: `${interaction.guild.name} (\`${interaction.guild.id}\`)` },
-                { name: "เป้าหมาย", value: `${input.target?.user?.tag || input.target?.id || "N/A"} (\`${input.target?.id || "N/A"}\`)` },
-                { name: "การกระทำ", value: input.action },
-                { name: "ผลลัพธ์", value: `สำเร็จ (Case #${result.caseDoc?.caseNumber || "N/A"})` },
-                input.reason ? { name: "รายละเอียด", value: input.reason } : null
+                { name: "ผู้ดำเนินการ", value: `${interaction.user.tag} (\`${interaction.user.id}\`)`, inline: true },
+                { name: "เซิร์ฟเวอร์", value: `${interaction.guild.name} (\`${interaction.guild.id}\`)`, inline: true },
+                { name: "เป้าหมาย", value: `${input.target?.user?.tag || input.target?.id || "N/A"} (\`${input.target?.id || "N/A"}\`)`, inline: true },
+                input.reason ? { name: "รายละเอียด", value: input.reason, inline: false } : null
             ].filter(Boolean),
             sourceIconUrl: getDiscordGuildIconUrl(interaction.guild),
             thumbnailUrl: getDiscordAvatarUrl(input.target?.user)

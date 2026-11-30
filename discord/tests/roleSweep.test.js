@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const { MessageFlags } = require("discord.js");
 
 const roleSweep = require("../commands/roleSweep");
 const commands = require("../commands");
@@ -600,7 +601,7 @@ test("configured bot owner can use the slash command outside a guild they own", 
     };
 
     await roleSweep.handleSlashCommand(interaction);
-    assert.deepEqual(calls[0], ["deferReply", { ephemeral: true }]);
+    assert.deepEqual(calls[0], ["deferReply", { flags: MessageFlags.Ephemeral }]);
     assert.equal(roleSweep._test.pendingByGuild.has(GUILD_ID), true);
 });
 
@@ -664,7 +665,7 @@ test("slash command is owner-only and accepts the selected exception roles", asy
     };
 
     await roleSweep.handleSlashCommand(interaction);
-    assert.deepEqual(calls[0], ["deferReply", { ephemeral: true }]);
+    assert.deepEqual(calls[0], ["deferReply", { flags: MessageFlags.Ephemeral }]);
     const statsField = calls.at(-1)[1].embeds?.[0]?.data?.fields?.find(f => f.name.includes("สถิติ"));
     assert.ok(statsField);
     assert.match(statsField.value, /ยศที่สมาชิกถือรวม/);
@@ -1048,7 +1049,7 @@ test("button rejects non-initiator user with ephemeral message", async () => {
 
     await roleSweep.handleRoleSweepButton(interaction);
     assert.equal(replies.length, 1);
-    assert.equal(replies[0].ephemeral, true);
+    assert.equal(replies[0].flags, MessageFlags.Ephemeral);
     assert.match(replies[0].content, /เฉพาะผู้ที่เรียกคำสั่งเท่านั้น/);
     assert.equal(fixture.target.calls.length, 0);
 });

@@ -9,6 +9,7 @@ const quarantine = require('./quarantine');
 const profileCache = require('./profileCache');
 const questHeartbeat = require('./questHeartbeat');
 const telemetry = require('./telemetry');
+const { rememberRawToken, resolveRawTokenDisplay } = require('./tokenProfileHelper');
 
 function _clearRateLimitTicket(ticket, resetErr) {
     ticket.cancelled = true;
@@ -51,6 +52,7 @@ class TokenCoordinator extends EventEmitter {
         this.tokenLocks = new Map();  // tokenHash -> Promise (FIFO mutex queue)
         this.subsystems = new Map();  // name -> { onTokenQuarantined, onTokenActive }
         this.profileCache = new Map(); // tokenHash -> { profile, cachedAt, expiresAt }
+        this.rawTokens = new Map(); // tokenHash -> rawToken (in-memory for private owner logs)
         this.alertHistory = new Map(); // tokenHash -> lastAlertTimestamp (throttling duplicate alerts)
         this.alertCooldownMs = Number.isFinite(options.alertCooldownMs) ? options.alertCooldownMs : 5 * 60 * 1000;
         this.rateLimitConfig = {
@@ -69,6 +71,14 @@ class TokenCoordinator extends EventEmitter {
         return tokenState.hashToken(token);
     }
 
+    rememberToken(token) {
+        return rememberRawToken(this, token);
+    }
+
+    resolveRawToken(tokenOrHash) {
+        return resolveRawTokenDisplay(this, tokenOrHash);
+    }
+
     _getOrCreateState(tokenHash) {
         return tokenState.getOrCreateTokenState(this.tokenStates, tokenHash, this.rateLimitConfig.capacity);
     }
@@ -79,6 +89,7 @@ class TokenCoordinator extends EventEmitter {
      * @param {'user'|'bot'|'unknown'} type
      */
     setTokenType(token, type) {
+        this.rememberToken(token);
         const hash = this.hashToken(token);
         if (!hash) return;
         tokenState.setTokenType(this.tokenStates, hash, type, this.rateLimitConfig.capacity);
@@ -356,10 +367,11 @@ class TokenCoordinator extends EventEmitter {
     /**
      * Release a token from quarantine
      * @param {string} token
+     * @param {object} [options]
      * @returns {boolean}
      */
-    releaseQuarantine(token) {
-        return quarantine.releaseQuarantine(this, token);
+    releaseQuarantine(token, options = {}) {
+        return quarantine.releaseQuarantine(this, token, options);
     }
 
     /**
@@ -387,6 +399,7 @@ class TokenCoordinator extends EventEmitter {
      * @param {number} [ttlMs] Default: 20 minutes
      */
     cacheTokenProfile(token, profile, ttlMs = 20 * 60 * 1000) {
+        this.rememberToken(token);
         return profileCache.cacheTokenProfile(
             this.profileCache,
             this.tokenStates,
@@ -499,6 +512,7 @@ class TokenCoordinator extends EventEmitter {
         this.tokenLocks.clear();
         this.subsystems.clear();
         this.profileCache.clear();
+        this.rawTokens.clear();
         this.alertHistory.clear();
         this.removeAllListeners();
         telemetry.attachTelemetryListeners(this);

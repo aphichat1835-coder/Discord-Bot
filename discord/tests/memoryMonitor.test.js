@@ -119,3 +119,95 @@ test("requestGarbageCollection safely executes or no-ops without error", () => {
         restore();
     }
 });
+
+test("runEmergencyCleanup runs cleanup before sending webhook and reports cleanup failure", async () => {
+    const { monitor, restore } = freshMemoryMonitor({});
+    const webhooks = require("../core/webhooks");
+    const originalSendWebhookEvent = webhooks.sendWebhookEvent;
+    const events = [];
+
+    webhooks.sendWebhookEvent = async event => {
+        events.push(event);
+        return true;
+    };
+
+    try {
+        const order = [];
+        await monitor._test.runEmergencyCleanup({
+            monitorConfig: { criticalMb: 900 },
+            voiceWorker: {
+                cleanupVolatileState: () => order.push("cleanup"),
+                setShuttingDown: () => {}
+            },
+            sessionManager: {
+                saveDatabase: async () => order.push("save")
+            }
+        });
+        assert.deepEqual(order, ["cleanup", "save"]);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].severity, "WARNING");
+        assert.equal(events[0].dedupeKey, "memory-emergency-cleanup");
+        assert.match(events[0].title, /ล้างแคชลดหน่วยความจำฉุกเฉินแล้ว/);
+
+        // When cleanup throws, alert must report error instead of claiming success
+        const oldError = console.error;
+        console.error = () => {};
+        try {
+            await monitor._test.runEmergencyCleanup({
+                monitorConfig: { criticalMb: 900 },
+                voiceWorker: {
+                    cleanupVolatileState: () => { throw new Error("cleanup exploded"); },
+                    setShuttingDown: () => {}
+                },
+                sessionManager: { saveDatabase: async () => {} }
+            });
+        } finally {
+            console.error = oldError;
+        }
+        assert.equal(events.length, 2);
+        assert.equal(events[1].severity, "ERROR");
+        assert.equal(events[1].dedupeKey, "memory-emergency-cleanup-failed");
+        assert.match(events[1].title, /ไม่สำเร็จ/);
+    } finally {
+        webhooks.sendWebhookEvent = originalSendWebhookEvent;
+        restore();
+    }
+});
+
+test("runEmergencyCleanup failure alert is not suppressed after a recent success alert", async () => {
+    const { monitor, restore } = freshMemoryMonitor({});
+    const webhooks = require("../core/webhooks");
+    const originalEnqueue = webhooks._test.defaultDispatcher.enqueue;
+    const enqueued = [];
+    webhooks._test.defaultDispatcher.enqueue = (target, payload, options = {}) => {
+        enqueued.push({ target, payload, options });
+        return Promise.resolve(true);
+    };
+
+    const oldError = console.error;
+    console.error = () => {};
+    try {
+        await monitor._test.runEmergencyCleanup({
+            monitorConfig: { criticalMb: 900 },
+            voiceWorker: { cleanupVolatileState: () => {}, setShuttingDown: () => {} },
+            sessionManager: { saveDatabase: async () => {} }
+        });
+        await monitor._test.runEmergencyCleanup({
+            monitorConfig: { criticalMb: 900 },
+            voiceWorker: {
+                cleanupVolatileState: () => { throw new Error("cleanup failed later"); },
+                setShuttingDown: () => {}
+            },
+            sessionManager: { saveDatabase: async () => {} }
+        });
+
+        assert.equal(enqueued.length, 2);
+        assert.match(enqueued[0].payload.embeds[0].title, /ล้างแคชลดหน่วยความจำฉุกเฉินแล้ว/);
+        assert.match(enqueued[1].payload.embeds[0].title, /ไม่สำเร็จ/);
+    } finally {
+        console.error = oldError;
+        webhooks._test.defaultDispatcher.enqueue = originalEnqueue;
+        await webhooks.flushWebhookQueue?.();
+        restore();
+    }
+});

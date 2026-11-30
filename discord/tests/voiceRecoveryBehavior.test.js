@@ -171,4 +171,118 @@ test("stopSession on already-failed session force-deletes cleanly without STOP_F
     assert.equal(sessionManager.getAllSessions().has(testSessionId), false);
 });
 
+test("lifecycle.recoverSessionConnection injects default connectToVoice when deps omit it", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const sessionManager = require("../voiceWorker/sessionManager");
+    const session = recoverySession();
+    session.client = { isReady: () => true, guilds: { cache: new Map(), fetch: async () => null } };
+    const originalError = console.error;
+    const errors = [];
+    console.error = (...args) => errors.push(args.join(" "));
+
+    sessionManager.getAllSessions().set(session.sessionId, session);
+    try {
+        await lifecycle.recoverSessionConnection(session.sessionId, "token-hash", {
+            getSession: () => session,
+            isShuttingDown: () => false,
+            isSessionRunnable: () => true,
+            verifyTargetVoiceChannel: async () => ({ ok: true }),
+            recordRecoveryAttempt: async () => ({ attempts: 1 }),
+            maxReconnectAttempts: 3,
+            randomInt: () => 0,
+            delay: async () => {},
+            unlockSession: () => {}
+        });
+    } finally {
+        sessionManager.getAllSessions().delete(session.sessionId);
+        console.error = originalError;
+    }
+
+    assert.equal(
+        errors.some(line => line.includes("connect is not a function")),
+        false,
+        "Default connectToVoice dependency must be wired when omitted"
+    );
+    assert.equal(
+        errors.some(line => line.includes("GUILD_NOT_FOUND")),
+        true,
+        "Recovery should invoke real connectToVoice and reach guild lookup"
+    );
+});
+
+test("lifecycle.healthCheck wires default recovery dependencies and reaches connectToVoice", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const sessionManager = require("../voiceWorker/sessionManager");
+    const { recoveryQueue } = require("../voiceWorker/queue");
+    const sessionId = "vc_healthcheck_default_deps_test";
+    let guildFetchCount = 0;
+    const session = {
+        sessionId,
+        serverId: "guild-missing",
+        voiceId: "voice-missing",
+        tokenHash: "token-hash-healthcheck",
+        state: "active",
+        reconnecting: false,
+        client: {
+            isReady: () => true,
+            guilds: {
+                cache: new Map(),
+                fetch: async () => {
+                    guildFetchCount++;
+                    if (guildFetchCount === 1) {
+                        return {
+                            id: "guild-missing",
+                            channels: {
+                                cache: new Map(),
+                                fetch: async () => ({ id: "voice-missing", isVoice: () => true })
+                            }
+                        };
+                    }
+                    return null;
+                }
+            }
+        },
+        connection: null
+    };
+    const originalError = console.error;
+    const errors = [];
+    console.error = (...args) => errors.push(args.join(" "));
+
+    sessionManager.getAllSessions().set(sessionId, session);
+    try {
+        await lifecycle.healthCheck();
+        const waitDeadline = Date.now() + 5000;
+        while (Date.now() < waitDeadline) {
+            if (recoveryQueue.pending === 0 && !session.reconnecting && errors.some(line => line.includes(sessionId))) {
+                break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+    } finally {
+        sessionManager.getAllSessions().delete(sessionId);
+        console.error = originalError;
+    }
+
+    assert.equal(
+        errors.some(line => line.includes("connectToVoice dependency is missing")),
+        false,
+        "healthCheck recovery must supply default connectToVoice dependency"
+    );
+    assert.equal(
+        errors.some(line => line.includes("connect is not a function")),
+        false,
+        "healthCheck recovery must never fail with connect is not a function"
+    );
+    assert.equal(
+        errors.some(line => line.includes("GUILD_NOT_FOUND")),
+        true,
+        "healthCheck recovery must finish queued jitter and invoke real connectToVoice"
+    );
+});
+
+test("restoreRecoveryVoiceConnection rejects missing connectToVoice dependency", async () => {
+    await assert.rejects(
+        () => lifecycle._test.restoreRecoveryVoiceConnection("s1", "hash1", { client: {} }, {}),
+        /connectToVoice dependency is missing/
+    );
+});
+
 

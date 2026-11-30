@@ -272,9 +272,9 @@ describe("VerificationWebhookManager Delivery Pipeline Suite", () => {
         test("sendThrottledAlert deduplicates alert within 60 seconds", () => {
             const { sendThrottledAlert } = _test;
             expect(() => {
-                sendThrottledAlert({ key: "test_alert_key_1", severity: "WARN", code: "test_code", title: "Test", description: "Test alert" });
+                sendThrottledAlert({ key: "test_alert_key_1", severity: "WARNING", code: "test_code", title: "Test", description: "Test alert" });
                 // Second call with same key is throttled
-                sendThrottledAlert({ key: "test_alert_key_1", severity: "WARN", code: "test_code", title: "Test", description: "Test alert" });
+                sendThrottledAlert({ key: "test_alert_key_1", severity: "WARNING", code: "test_code", title: "Test", description: "Test alert" });
             }).not.toThrow();
         });
 

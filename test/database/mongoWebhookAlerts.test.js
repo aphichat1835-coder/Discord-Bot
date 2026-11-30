@@ -114,6 +114,16 @@ describe("Database Webhooks Alert Lifecycle Suite", () => {
         assert.equal(lostAlerts.length, 0);
     });
 
+    test("MongoDB alerts are suppressed when external connection owner manages lifecycle alerts", () => {
+        mongo.setExternalConnectionOwner(true);
+        mongo.mongoose.connection.emit("connected");
+        assert.equal(mongo.isMongoConnected(), false, "readyState is still 0 in mock test, state updated safely");
+        mongo.mongoose.connection.emit("disconnected");
+        mongo.mongoose.connection.emit("connected");
+
+        assert.equal(getPrimaryAlerts().length, 0, "No duplicate DATA alerts should fire when sessionManager owns Mongo alerts");
+    });
+
     // ─── 2. SQLITE DEEP INTEGRITY CORRUPTION ALERT ──────────────────────────
 
     test("notifyIntegrityCorrupted dispatches CRITICAL alert and respects 15m throttle", async () => {
@@ -190,6 +200,28 @@ describe("Database Webhooks Alert Lifecycle Suite", () => {
         const dropAlerts = getPrimaryAlerts().filter(s => s.options.eventCode === "sqlite.telemetry.buffer_dropped");
         assert.equal(dropAlerts.length, 1);
         assert.match(dropAlerts[0].payload.embeds[0].title, /VoiceEventRepository/);
+
+        const timeField = dropAlerts[0].payload.embeds[0].fields.find(f => f.name === "เวลา");
+        assert.ok(timeField);
+        assert.match(timeField.value, /^<t:\d+:T> \(<t:\d+:R>\)$/);
+        assert.equal(timeField.value.includes("\\>"), false, "Discord timestamp must not be markdown-escaped");
+    });
+
+    test("MongoDB restoration alerts remain un-suppressed across consecutive outages within 60s", () => {
+        mongo.mongoose.connection.emit("connected");
+        mongo.mongoose.connection.emit("disconnected");
+        mongo.mongoose.connection.emit("connected");
+
+        mongo.mongoose.connection.emit("disconnected");
+        mongo.mongoose.connection.emit("connected");
+
+        const restoredAlerts = getPrimaryAlerts().filter(s => s.options.eventCode === "mongo.connection.restored");
+        assert.equal(restoredAlerts.length, 2, "Second outage restoration within 60s must not be suppressed by dedupe");
+        for (const alert of restoredAlerts) {
+            const timeField = alert.payload.embeds[0].fields.find(f => f.name === "เวลา");
+            assert.ok(timeField);
+            assert.match(timeField.value, /^<t:\d+:T> \(<t:\d+:R>\)$/);
+        }
     });
 });
 

@@ -1807,7 +1807,7 @@ test("oauthTokenManager: dispatches oauth.token_exhausted alert when refreshFail
     expect(alert.code).toBe("oauth.token_exhausted");
     expect(alert.severity).toBe("ERROR");
     expect(alert.state).toBe("OPEN");
-    expect(alert.title).toBe("OAUTH REFRESH EXHAUSTED");
+    expect(alert.title).toBe("รีเฟรช OAuth Token ไม่สำเร็จครบโควตา");
     expect(alert.dedupeKey).toBe("oauth-exhausted:user-exhaust-123:oauth");
     expect(alert.fields.some(f => f.name === "User ID" && f.value === "user-exhaust-123")).toBe(true);
     expect(alert.fields.some(f => f.name === "รอบที่ล้มเหลว" && f.value === "3/3")).toBe(true);
@@ -1859,7 +1859,7 @@ test("oauthTokenManager: dispatches oauth.token_decrypt_failed alert when refres
     expect(decryptAlert.event.category).toBe("TOKEN");
     expect(decryptAlert.event.severity).toBe("CRITICAL");
     expect(decryptAlert.event.state).toBe("OPEN");
-    expect(decryptAlert.event.title).toBe("OAUTH TOKEN DECRYPT FAILED");
+    expect(decryptAlert.event.title).toBe("ถอดรหัส OAuth Refresh Token ไม่ได้");
     expect(decryptAlert.event.dedupeKey).toBe("oauth-decrypt-failed:user-corrupt-456:oauth");
     expect(decryptAlert.event.fields.some(f => f.name === "User ID" && f.value === "user-corrupt-456")).toBe(true);
   } finally {
@@ -1891,7 +1891,7 @@ test("oauthTokenManager: dispatches oauth.background_sweep_error alert when back
     expect(sweepAlert.event.category).toBe("TOKEN");
     expect(sweepAlert.event.severity).toBe("CRITICAL");
     expect(sweepAlert.event.state).toBe("OPEN");
-    expect(sweepAlert.event.title).toBe("OAUTH BACKGROUND SWEEP FAILED");
+    expect(sweepAlert.event.title).toBe("Background Sweep ต่ออายุ OAuth ล้มเหลว");
     expect(sweepAlert.event.dedupeKey).toBe("oauth-sweep-error");
     expect(sweepAlert.event.fields.some(f => f.name === "สาเหตุ" && f.value.includes("MongoDB connection terminated"))).toBe(true);
   } finally {

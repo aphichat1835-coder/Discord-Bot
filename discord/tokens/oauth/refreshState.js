@@ -87,16 +87,14 @@ async function markRefreshFailure(doc, err, { model = OAuthUser, now = Date.now(
                     code: "oauth.token_exhausted",
                     severity: "ERROR",
                     state: "OPEN",
-                    title: "OAUTH REFRESH EXHAUSTED",
-                    description: "การรีเฟรช OAuth Token ล้มเหลวจนครบขีดจำกัดสูงสุด ระบบได้ตัดสิทธิ์และหยุดการต่ออายุเพื่อความปลอดภัย",
+                    title: "รีเฟรช OAuth Token ไม่สำเร็จครบโควตา",
+                    description: `ระบบตัดสิทธิ์และหยุดต่ออายุโทเคนนี้แล้ว\n\`\`\`\n${safeError(err) || "Unknown refresh error"}\n\`\`\``,
+                    action: "ให้ผู้ใช้ยืนยันตัวตนใหม่ หรือตรวจสอบใน Owner Recovery Center",
                     fields: [
-                        { name: "สถานะ", value: "OPEN" },
-                        { name: "User ID", value: String(userId) },
-                        { name: "Token Field", value: String(tokenField) },
-                        { name: "รอบที่ล้มเหลว", value: `${nextFailCount}/${effectiveFailMax}` },
-                        { name: "สาเหตุ", value: safeError(err) || "Unknown refresh error" },
-                        { name: "ผลกระทบ", value: "ผู้ใช้จะไม่สามารถใช้งานฟังก์ชันที่ต้องพึ่งพา OAuth Token ได้จนกว่าจะยืนยันตัวตนใหม่" },
-                        { name: "สิ่งที่ควรทำ", value: "แจ้งให้ผู้ใช้ยืนยันตัวตนใหม่ หรือตรวจสอบใน Owner Recovery Center" }
+                        { name: "User ID", value: String(userId), inline: true },
+                        { name: "Token Field", value: String(tokenField), inline: true },
+                        { name: "รอบที่ล้มเหลว", value: `${nextFailCount}/${effectiveFailMax}`, inline: true },
+                        { name: "สาเหตุ", value: safeError(err) || "Unknown refresh error", inline: false }
                     ],
                     dedupeKey: `oauth-exhausted:${userId}:${tokenField}`,
                     dedupeMs: 15 * 60 * 1000

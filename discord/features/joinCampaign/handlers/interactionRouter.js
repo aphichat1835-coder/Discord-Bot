@@ -1,5 +1,6 @@
 "use strict";
 
+const { MessageFlags } = require("discord.js");
 const emoji = require("../ui/emojis");
 const { isOwner } = require("./commandHandler");
 const { getMode } = require("../modes/modeRegistry");
@@ -32,7 +33,7 @@ async function _handleStartButton(interaction, repository) {
     if (joinCampaignService.isRunning) {
         await interaction.reply({
             content: `> ${emoji.loading} ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จสิ้นก่อนนะครับ`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
         return;
     }
@@ -115,7 +116,7 @@ async function handleJoinCampaignInteraction(interaction, client) {
     if (!isOwner(interaction)) {
         const reply = {
             content: `> ${emoji.no_entry} ปุ่มควบคุมนี้ใช้ได้เฉพาะ **เจ้าของบอท** เท่านั้นครับ`,
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         };
         if (interaction.replied || interaction.deferred) await interaction.followUp(reply);
         else await interaction.reply(reply);

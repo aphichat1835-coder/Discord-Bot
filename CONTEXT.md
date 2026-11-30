@@ -36,7 +36,7 @@ verification-only project. The same runtime contains:
 - One repository.
 - One Node.js 24.18 LTS process started by `npm start`.
 - One Express app and one public port: `PORT || 3000`.
-- One Mongoose connection owned by `discord/sessionManager.js`.
+- One Mongoose connection owned by `discord/voiceWorker/sessionManager.js`.
 - One public HTTPS origin for the bot-control dashboard and OAuth callback.
 - The primary bot uses `discord.js` v14; the isolated Voice account client
   remains on its separately versioned self-client package.
@@ -75,20 +75,21 @@ booleans only; detailed diagnostics remain behind Owner authentication.
 
 | Area | Source |
 | --- | --- |
-| Runtime orchestration | `discord/index.js`, `discord/index/system.js` |
-| Main HTTP APIs and health | `discord/index/server.js` |
-| Bot-control pages/auth | `discord/index/views.js`, `discord/index/auth.js` |
-| Token Hub & Admin routes | `discord/index/adminRoutes.js` |
-| Token Hub (Entry point) | `discord/tokens/index.js` |
+| Runtime orchestration & events | `discord/index.js`, `discord/index/system.js`, `discord/index/events/` |
+| Main HTTP APIs and health | `discord/index/server.js`, `discord/index/databaseRoutes.js`, `discord/index/joinCampaignRoutes.js`, `discord/index/voiceRoutes.js` |
+| Bot-control pages/auth | `discord/index/views.js`, `discord/index/viewStyles.js`, `discord/index/auth.js`, `discord/index/databaseCenterPage.js`, `discord/index/joinCampaignPage.js` |
+| Core utilities, DAL & Discord UI/mapping split | `discord/core/`, `discord/core/dal/`, `discord/core/discordBuilders.js`, `discord/core/discordMappings.js`, `discord/core/webhooks.js`, `discord/core/webhookFormatters.js` |
+| Command & dashboard guards | `discord/guards/commandGuards.js`, `discord/guards/dashboardGuards.js` |
+| Token Hub & Admin routes | `discord/index/adminRoutes.js`, `discord/tokens/index.js` |
 | Token Coordinator | `discord/tokens/coordinator/` (facade: `discord/tokens/tokenCoordinator.js`) |
 | Memory Monitor | `discord/index/memoryMonitor.js` |
 | Quest automation subsystem | `discord/quest/` |
 | Owner verification bridge | `discord/index/verifyOwner.js` |
-| Persistence | `discord/voiceWorker/sessionManager.js` |
-| Commands | `discord/commands.js`, `discord/commands/` |
-| Voice/session | `discord/voiceWorker/`, `discord/sessions/` |
-| Moderation cases | `discord/logging/modCaseManager.js` |
-| Protection/role button | `discord/features/` |
+| Persistence & 3-tier DB layer | `discord/voiceWorker/sessionManager.js`, `database/index.js`, `database/mongo/`, `database/sqlite/`, `database/repositories/`, `database/services/` |
+| Commands | `discord/commands.js`, `discord/commands/` (19 commands in `registry.js`) |
+| Voice/session (isolated self-client) | `discord/voiceWorker/`, `discord/sessions/` |
+| Moderation cases | `discord/logging/modCaseManager.js`, `discord/logging/modCaseStore.js` |
+| Protection, role button, DM broadcast, Join Campaign | `discord/features/`, `discord/features/joinCampaign/` |
 | Verification runtime | `discord/verification/runtime.js`, `discord/verification/lifecycle.js` |
 | Verification routes | `discord/verification/routes/` |
 | Verification persistence | `discord/verification/models/` |
@@ -97,8 +98,8 @@ booleans only; detailed diagnostics remain behind Owner authentication.
 | OAuth/IP/device/crypto helpers | `discord/verification/utils/` |
 | Verification management UI | `discord/verification/page.js`, `guildPage.js`, `ownerStyles.js`, `public/js/guild-dashboard.js` |
 | Public callback UI | `discord/verification/views/callback.html`, `public/css/`, `public/js/callback.js` |
-| Verification tests | `verification-tests/` |
-| Migration/guards | `scripts/` |
+| Automated test suites | `discord/tests/` (122 files: 101 Discord + 21 Voice/Session), `verification-tests/` (52 files), `test/database/` (28 files) |
+| Migration/guards & DB CLI | `scripts/`, `scripts/db/` |
 
 ## Public and Owner verification flow
 

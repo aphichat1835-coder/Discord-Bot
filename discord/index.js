@@ -18,7 +18,7 @@ const { setupTelemetryRouter, initializeSystemHooks, shutdownSystemHooks, isProt
 const crypto  = require("node:crypto");
 const express = require("express");
 const { Client, Events } = require("discord.js");
-const { resolveActivityType } = require("./core/discordCompat");
+const { resolveActivityType } = require("./core/discordMappings");
 const { buildMainClientOptions } = require("./core/mainClientOptions");
 const config         = require("./config.json");
 const { isConfiguredOwner, resolveOwnerIds, validateRequiredEnv } = require("./core/env");
@@ -51,7 +51,8 @@ const {
     getWebhookDiagnostics,
     getOwnerDashboardBaseUrl,
     getDiscordAvatarUrl,
-    getDiscordGuildIconUrl
+    getDiscordGuildIconUrl,
+    setDefaultBotProfile
 } = require("./core/webhooks");
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -230,10 +231,9 @@ async function registerSlashCommandsWithRetry() {
             category: "COMMAND",
             code: "commands.registration.degraded",
             state: "OPEN",
-            title: "SLASH REGISTRATION DEGRADED",
-            description: "ระบบลองใหม่ครบจำนวนที่กำหนดแล้ว แต่คำสั่งอาจแสดงไม่ครบ",
-            impact: "ผู้ใช้อาจไม่เห็นหรือเรียกใช้ Slash Commands บางคำสั่ง",
-            action: "ตรวจสถานะ Discord API และสิทธิ์ของแอป แล้วเริ่มบอทใหม่",
+            title: "ลงทะเบียนคำสั่ง Slash ไม่ครบ",
+            description: "ระบบลองส่งคำสั่งใหม่ครบโควตาแล้ว คำสั่งบางส่วนอาจยังไม่แสดงใน Discord",
+            action: "ตรวจสถานะ Discord API และสิทธิ์แอป แล้วรีสตาร์ตบอทใหม่",
             dedupeKey: "commands-registration-degraded",
             dedupeMs: 15 * 60 * 1000
         }).catch(() => {});
@@ -246,11 +246,10 @@ async function registerSlashCommandsWithRetry() {
             category: "COMMAND",
             code: "commands.registration.start_failed",
             state: "OPEN",
-            title: "SLASH REGISTRATION START FAILED",
-            description: "ขั้นตอนลงทะเบียนคำสั่งหยุดก่อนเริ่มส่งข้อมูลไป Discord",
-            impact: "Slash Commands อาจไม่พร้อมใช้งาน",
-            action: "ตรวจ Error ใน Runtime Log แล้วเริ่มบอทใหม่",
-            context: { "รหัสข้อผิดพลาด": err?.code || err?.name || "registration_start_failed" },
+            title: "เริ่มลงทะเบียนคำสั่ง Slash ไม่ได้",
+            description: "ไม่สามารถเริ่มส่งรายการคำสั่งไปยัง Discord ได้",
+            action: "ตรวจ Error ใน Runtime Log แล้วรีสตาร์ตบอทใหม่",
+            context: { "รหัส": err?.code || err?.name || "registration_start_failed" },
             dedupeKey: "commands-registration-start-failed",
             dedupeMs: 15 * 60 * 1000
         }).catch(() => {});
@@ -496,7 +495,7 @@ async function startBot() {
         if (client.isReady()) return true;
         return await new Promise(resolve => {
             const timer = setTimeout(() => {
-                client.off("ready", onReady);
+                client.off(Events.ClientReady, onReady);
                 if (client.isReady()) {
                     resolve(true);
                     return;
@@ -603,6 +602,10 @@ async function initializeClientReady() {
     const readyStartedAt = Date.now();
     system.botReadyAt = Date.now();
     system.crashShieldReady = true;
+    setDefaultBotProfile({
+        avatarUrl: getDiscordAvatarUrl(client.user),
+        tag: client.user?.tag || null
+    });
     bootLog.success("DISCORD", "Discord ready event received", { user: client.user.tag });
     voiceWorker.setShuttingDown(false);
     dmService.start();

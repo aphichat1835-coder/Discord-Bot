@@ -1,10 +1,17 @@
 "use strict";
 
-const { ActionRowBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, ChannelSelectMenuBuilder, ChannelType, EmbedBuilder, PermissionFlagsBits } = require("discord.js");
+const { ActionRowBuilder, AuditLogEvent, ButtonBuilder, ButtonStyle, ChannelSelectMenuBuilder, ChannelType, EmbedBuilder, MessageFlags, PermissionFlagsBits } = require("discord.js");
 const config = require("../config.json");
 const { isConfiguredOwner } = require("../core/env");
 const { markCommandAccepted } = require("../guards/commandGuards");
-const { sendWebhookEvent } = require("../core/webhooks");
+const {
+    isResultFullSuccess,
+    isResultPartialWarning,
+    buildPersistenceFailureContext,
+    reportPersistenceFailure,
+    reportEnforcementFailure,
+    dispatchVoiceAdminCommandLog
+} = require("./voiceAdminWebhooks");
 const VoiceAdminRepository = require("../../database/sqlite/repositories/core/VoiceAdminRepository");
 
 const ACTION_WORKER_LIMIT = 8;
@@ -290,40 +297,6 @@ function pruneRuntimeCaches(now = Date.now()) {
     trimOldestEntries(cachedAuditUnlocks, MAX_AUDIT_CACHE_KEYS);
     trimOldestEntries(processedAuditEntries, MAX_PROCESSED_AUDIT_ENTRIES);
     trimOldestEntries(notices, MAX_NOTICE_POINTERS);
-}
-function buildPersistenceFailureContext(operation, context = {}) {
-    const errorCode = context.error?.code || context.error?.name || context.code || "unknown";
-    return {
-        "การทำงาน": String(operation),
-        "Guild ID": String(context.guildId || "unknown"),
-        "User ID": String(context.userId || "unknown"),
-        "ประเภท": context.type || "unknown",
-        "รหัสข้อผิดพลาด": String(errorCode)
-    };
-}
-async function reportPersistenceFailure(operation, context = {}) {
-    await sendWebhookEvent({
-        severity: "ERROR", category: "VOICE_ADMIN", code: "voiceadmin.persistence_failed", state: "OPEN",
-        title: "บันทึก Voice Admin lock ไม่สำเร็จ",
-        description: "ระบบไม่ยืนยันสถานะ lock จากฐานข้อมูล จึงไม่อ้างว่างานสำเร็จ",
-        impact: "สถานะใน Discord และ lock ถาวรอาจต้องตรวจสอบ",
-        action: "ตรวจ MongoDB และลองคำสั่งใหม่หลังระบบกลับมาปกติ",
-        context: buildPersistenceFailureContext(operation, context),
-        dedupeKey: `voiceadmin-persistence:${operation}:${context.guildId || "unknown"}:${context.userId || "unknown"}:${context.type || "unknown"}`,
-        dedupeMs: 15 * 60 * 1000
-    }).catch(() => {});
-}
-async function reportEnforcementFailure(operation, context = {}) {
-    await sendWebhookEvent({
-        severity: "ERROR", category: "VOICE_ADMIN", code: "voiceadmin.enforcement_failed", state: "OPEN",
-        title: "บังคับ Voice Admin lock ไม่สำเร็จ",
-        description: "บอตยังยืนยันการปิดสถานะใน Discord ไม่ได้หลังลองซ้ำตามจำนวนที่กำหนด",
-        impact: "lock ยังคงถูกเก็บไว้ แต่สถานะเสียงอาจยังไม่ตรงตาม lock ชั่วคราว",
-        action: "ตรวจสิทธิ์บอตและ Discord API แล้วระบบจะลองอีกครั้งเมื่อมี Voice event ใหม่",
-        context: { "การทำงาน": String(operation), "Guild ID": String(context.guildId || "unknown"), "User ID": String(context.userId || "unknown"), "ประเภท": String(context.type || "unknown"), "รหัสข้อผิดพลาด": String(context.code || "discord_api_failed") },
-        dedupeKey: `voiceadmin-enforcement:${operation}:${context.guildId || "unknown"}:${context.userId || "unknown"}:${context.type || "unknown"}`,
-        dedupeMs: 15 * 60 * 1000
-    }).catch(() => {});
 }
 function operationWasAcknowledged(result, { allowUpsert = false, allowDeleteZero = false } = {}) {
     if (result?.acknowledged !== true) return false;
@@ -1031,8 +1004,8 @@ async function runPanelAction(interaction, action, destination = null) {
 }
 async function handleVoiceAdminCommand(interaction) {
     const access = verifyVoiceAdminAccess(interaction.member, interaction.channel);
-    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, ephemeral: true });
-    const reply = await interaction.reply({ ...buildPanel(interaction.channel), ephemeral: true });
+    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, flags: MessageFlags.Ephemeral });
+    const reply = await interaction.reply({ ...buildPanel(interaction.channel), flags: MessageFlags.Ephemeral });
     markCommandAccepted(interaction);
     return reply;
 }
@@ -1071,19 +1044,22 @@ function _resolveActionLoadingText(action) {
 
 async function _executePanelAction(interaction, action, destination) {
     await interaction.editReply(buildPanel(interaction.channel, `> ${_resolveActionLoadingText(action)}`, action)).catch(() => {});
+    const commandLabel = `/voice-admin (${PANEL_ACTION_NAMES[action] || action})`;
     try {
         const result = await runPanelAction(interaction, action, destination);
+        dispatchVoiceAdminCommandLog({ guild: interaction.guild, channel: interaction.channel, destination, actor: interaction.user, commandLabel, sourceType: "แผงปุ่ม", result });
         return interaction.editReply(buildPanel(interaction.channel, `${resultEmoji(result)} ${buildResult("ผลการทำงาน", result)}`, action));
     }
     catch (error) {
         const detail = describePanelActionFailure(error);
+        dispatchVoiceAdminCommandLog({ guild: interaction.guild, channel: interaction.channel, destination, actor: interaction.user, commandLabel, sourceType: "แผงปุ่ม", errorDetail: detail });
         return interaction.editReply(buildPanel(interaction.channel, `> ${config.emojis?.CROSS_pmt || config.emojis?.error || "❌"} ${detail}`, action));
     }
 }
 
 async function handleVoiceAdminInteraction(interaction) {
     const access = verifyVoiceAdminAccess(interaction.member, interaction.channel);
-    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, ephemeral: true });
+    if (access) return interaction.reply({ content: `> ${config.emojis?.no_entry || "⛔"} ${access}`, flags: MessageFlags.Ephemeral });
     if (interaction.customId === IDS.REFRESH) return interaction.update(buildPanel(interaction.channel));
     await interaction.deferUpdate();
     const action = PANEL_ACTION_MAP[interaction.customId];
@@ -1135,19 +1111,6 @@ async function sendSecretMessage(message, payload) {
         return message.channel.send(formatted);
     }
     return null;
-}
-
-function isResultFullSuccess(result) {
-    const targeted = Number(result?.targeted || 0);
-    const succeeded = Number(result?.succeeded || 0);
-    const incomplete = Number(result?.failed || 0) + Number(result?.skipped || 0) + Number(result?.timedOut || 0) + Number(result?.persistenceFailed || 0);
-    return targeted > 0 && succeeded === targeted && incomplete === 0;
-}
-
-function isResultPartialWarning(result) {
-    const targeted = Number(result?.targeted || 0);
-    const succeeded = Number(result?.succeeded || 0);
-    return succeeded > 0 || targeted === 0 || Number(result?.skipped || 0) > 0 || Number(result?.timedOut || 0) > 0;
 }
 
 function resultColor(result) {
@@ -1248,13 +1211,13 @@ async function getSecretMoveDestination(message, destinationId) {
     if (!/^\d{17,22}$/.test(rawId)) throw makeError("VOICE_ADMIN_DESTINATION_INVALID");
     return message.guild.channels.cache.get(rawId) || message.guild.channels.fetch(rawId).catch(() => null);
 }
-async function runSecretVoiceCommand(message, parsed, members) {
+async function runSecretVoiceCommand(message, parsed, members, resolvedDestination = null) {
     switch (parsed.command) {
         case "ตัดหมด":
             await ensureBotPermission(message.guild, message.channel, "disconnect");
             return disconnectMembers(message.guild, message.channel, members);
         case "ย้ายหมด":
-            return moveMembers(message.guild, message.channel, await getSecretMoveDestination(message, parsed.argument), members);
+            return moveMembers(message.guild, message.channel, resolvedDestination || await getSecretMoveDestination(message, parsed.argument), members);
         case "ปิดไมค์หมด":
             await ensureBotPermission(message.guild, message.channel, "mute");
             return lockVoiceState(message.guild, members, "mute", message.author.id, { ownerForced: parsed.includeAdministrators, source: message.channel });
@@ -1288,8 +1251,21 @@ async function handleSecretMessage(message) {
         content: `> ${loadingProgressEmoji} กำลังดำเนินการ...`
     }).catch(() => null);
 
+    let destinationChannel = null;
     try {
-        const result = await runSecretVoiceCommand(message, parsed, members);
+        if (parsed.command === "ย้ายหมด") {
+            destinationChannel = await getSecretMoveDestination(message, parsed.argument).catch(() => null);
+        }
+        const result = await runSecretVoiceCommand(message, parsed, members, destinationChannel);
+        dispatchVoiceAdminCommandLog({
+            guild: message.guild,
+            channel: message.channel,
+            destination: destinationChannel,
+            actor: message.author,
+            commandLabel: `${parsed.prefix}${parsed.command}`,
+            sourceType: "คำสั่งลับ",
+            result
+        });
         const pendingMessage = await pendingPromise;
         const payload = { embeds: [buildSecretResultEmbed(parsed.command, result, message.guild)] };
         if (typeof pendingMessage?.edit === "function") {
@@ -1301,6 +1277,15 @@ async function handleSecretMessage(message) {
         }
     } catch (error) {
         const detail = describeSecretCommandFailure(error);
+        dispatchVoiceAdminCommandLog({
+            guild: message.guild,
+            channel: message.channel,
+            destination: destinationChannel,
+            actor: message.author,
+            commandLabel: `${parsed.prefix}${parsed.command}`,
+            sourceType: "คำสั่งลับ",
+            errorDetail: detail
+        });
         const pendingMessage = await pendingPromise;
         const payload = { embeds: [buildSecretErrorEmbed(detail, message.guild)] };
         if (typeof pendingMessage?.edit === "function") {
@@ -1698,7 +1683,7 @@ module.exports = {
     handleVoiceAdminCommand, isVoiceAdminInteraction, handleVoiceAdminInteraction, handleSecretMessage,
     handleVoiceStateUpdate, handleAuditLogEntry, handleMemberUpdate, handleMemberRemove, reconcileConnectedLocks,
     _test: {
-        parseSecretCommand, sourceMembers, isVoiceChannel, isStillInSource, buildResult, resultEmoji, buildPersistenceFailureContext, getLock, setCachedLock, lockKey, noticeKey, BULK_SKIPPED,
+        parseSecretCommand, sourceMembers, isVoiceChannel, isStillInSource, buildResult, resultEmoji, buildPersistenceFailureContext, reportPersistenceFailure, dispatchVoiceAdminCommandLog, getLock, setCachedLock, lockKey, noticeKey, BULK_SKIPPED,
         changeContains, buildPanel, PANEL_ACTION_NAMES, resolvePanelActionName, isAdministrator, verifyVoiceAdminAccess, runBulkUnsafe, withDeadline, isVoiceAdminInteraction,
         operationWasAcknowledged, writeLock, clearLockField, clearBothLocks, clearAllLocksForMember, lockVoiceState,
         unlockVoiceState, unlockBoth, disconnectMembers, moveMembers, ensureBotPermission, runPanelAction, setVoiceBoth,

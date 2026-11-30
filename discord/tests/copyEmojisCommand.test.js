@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { PermissionFlagsBits } = require("discord.js");
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
 
 const utility = require("../commands/utility");
 const {
@@ -283,7 +283,7 @@ test("handleSteal rejects when no custom emojis found", async () => {
     await handleSteal(interaction, { delayMs: 0 });
 
     assert.equal(replies.length, 1);
-    assert.equal(replies[0].ephemeral, true);
+    assert.equal(replies[0].flags, MessageFlags.Ephemeral);
     assert.ok(replies[0].embeds[0].data.title.includes("ไม่พบอิโมจิ Custom"));
 });
 
@@ -293,7 +293,7 @@ test("handleSteal rejects when > 50 emojis provided", async () => {
     await handleSteal(interaction, { delayMs: 0 });
 
     assert.equal(replies.length, 1);
-    assert.equal(replies[0].ephemeral, true);
+    assert.equal(replies[0].flags, MessageFlags.Ephemeral);
     assert.ok(replies[0].embeds[0].data.title.includes("เกินขีดจำกัด"));
 });
 
@@ -303,7 +303,7 @@ test("handleSteal rejects when activeEmojiCopies already has the guild id", asyn
     try {
         await handleSteal(interaction, { delayMs: 0 });
         assert.equal(replies.length, 1);
-        assert.equal(replies[0].ephemeral, true);
+        assert.equal(replies[0].flags, MessageFlags.Ephemeral);
         assert.ok(replies[0].embeds[0].data.title.includes("กำลังดำเนินการคัดลอก"));
     } finally {
         activeEmojiCopies.delete(interaction.guild.id);
@@ -319,7 +319,7 @@ test("handleSteal rejects immediately when quota Smart Pre-Check fails", async (
 
     await handleSteal(interaction, { delayMs: 0 });
     assert.equal(replies.length, 1);
-    assert.equal(replies[0].ephemeral, true);
+    assert.equal(replies[0].flags, MessageFlags.Ephemeral);
     assert.ok(replies[0].embeds[0].data.title.includes("ช่องเก็บอิโมจิทั่วไป"));
 });
 

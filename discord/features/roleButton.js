@@ -4,8 +4,8 @@
  * สร้าง role button panels ที่ซับซ้อนกว่า verification
  * สำหรับอนาคต: multi-role panels, role menus
  */
-const { PermissionFlagsBits } = require("discord.js");
-const { MessageEmbed, MessageActionRow, MessageButton, MessageSelectMenu } = require('../core/discordCompat');
+const { MessageFlags, PermissionFlagsBits } = require("discord.js");
+const { MessageEmbed, MessageActionRow, MessageButton, MessageSelectMenu } = require('../core/discordBuilders');
 const config = require('../config.json');
 
 const MAX_BUTTONS_PER_ROW = 5;
@@ -152,7 +152,7 @@ async function handleRoleSelectMenu(interaction, member, guild) {
     const selectedRoleIds = interaction.values.map(v => v.replace('role_', ''));
     const allPanelRoleIds = interaction.component.options.map(o => o.value.replace('role_', ''));
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const results = {
         added: [],
@@ -188,13 +188,13 @@ async function handleRoleInteraction(interaction) {
 
 async function toggleRole(interaction, member, guild, roleId) {
     if (!interaction.deferred && !interaction.replied) {
-        await interaction.deferReply({ ephemeral: true });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     }
     const sendResponse = async (payload) => {
         if (interaction.deferred || interaction.replied) {
             return interaction.editReply(payload);
         }
-        return interaction.reply({ ...payload, ephemeral: true });
+        return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
     };
 
     const role = guild.roles.cache.get(roleId);

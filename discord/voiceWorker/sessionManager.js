@@ -319,25 +319,104 @@ const MONGO_POOL_CONFIG = {
     socketTimeoutMS: 45000
 };
 
+let disconnectAlertTimer = null;
+let disconnectStartedAt = 0;
+let disconnectAlertDispatched = false;
+let isExplicitMongoDisconnect = false;
+let mongoIncidentSeq = 0;
+let currentMongoIncidentId = 0;
+
+function resolveMongoAlertGraceMs() {
+    if (process.env.MONGO_ALERT_GRACE_MS !== undefined) {
+        const parsed = Number(process.env.MONGO_ALERT_GRACE_MS);
+        if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    if (process.env.NODE_ENV === "test" || process.env.NODE_TEST_CONTEXT) {
+        return 0;
+    }
+    return 20000;
+}
+
+function clearDisconnectAlertTimer() {
+    if (disconnectAlertTimer) {
+        clearTimeout(disconnectAlertTimer);
+        disconnectAlertTimer = null;
+    }
+}
+
+function formatMongoDowntimeThai(ms) {
+    const totalSec = Math.max(1, Math.round(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins > 0 && secs > 0) return `${mins} นาที ${secs} วินาที`;
+    if (mins > 0) return `${mins} นาที`;
+    return `${secs} วินาที`;
+}
+
+function dispatchMongoLostAlert() {
+    disconnectAlertDispatched = true;
+    lastConnectionLostAlertAt = Date.now();
+    if (!currentMongoIncidentId) currentMongoIncidentId = ++mongoIncidentSeq;
+    const host = mongoose.connection?.host || "Atlas Cluster";
+    const startedUnix = Math.floor((disconnectStartedAt || Date.now()) / 1000);
+    webhooks.sendWebhookEvent({
+        target: "ALERT",
+        severity: "CRITICAL",
+        category: "DATABASE",
+        code: "database.connection_lost",
+        state: "OPEN",
+        title: "MongoDB ขาดการเชื่อมต่อ",
+        description: "ไม่สามารถเชื่อมต่อฐานข้อมูลได้ชั่วคราว (Session, Verification และ ModCase อาจค้างบันทึก)",
+        context: {
+            "โฮสต์": host
+        },
+        fields: [
+            { name: "เริ่มหลุด", value: `<t:${startedUnix}:T> (<t:${startedUnix}:R>)`, inline: true, raw: true }
+        ],
+        dedupeKey: "database-connection-lost",
+        dedupeMs: 5 * 60 * 1000
+    }).catch(() => {});
+}
+
 mongoose.connection.on("connected", () => {
     console.log("[DATABASE] 🟢 MongoDB Connection Active.");
     dbConnected = true;
     lastConnectionLostAlertAt = 0;
+    clearDisconnectAlertTimer();
     flushPendingSessionDeletes().catch((err) => {
         console.error(`[DATABASE] ❌ Pending session delete flush failed: ${sanitizeLifecycleError(err.message)}`);
     });
     if (hadPreviousConnectionLoss) {
+        const wasDispatched = disconnectAlertDispatched || resolveMongoAlertGraceMs() === 0;
+        const downMs = disconnectStartedAt ? Date.now() - disconnectStartedAt : 0;
+        const incidentId = currentMongoIncidentId || ++mongoIncidentSeq;
         hadPreviousConnectionLoss = false;
+        disconnectAlertDispatched = false;
+        disconnectStartedAt = 0;
+        currentMongoIncidentId = 0;
+
+        if (!wasDispatched) {
+            if (downMs > 0) {
+                console.log(`[DATABASE] ℹ️ MongoDB reconnected within grace window (${formatMongoDowntimeThai(downMs)}) — alert suppressed.`);
+            }
+            return;
+        }
+
+        const durationText = downMs >= 1000 ? ` (หลุดไป ${formatMongoDowntimeThai(downMs)})` : "";
         webhooks.sendWebhookEvent({
             target: "ALERT",
             severity: "SUCCESS",
             category: "DATABASE",
             code: "database.connection_restored",
             state: "RESOLVED",
-            title: "CONNECTION RESTORED",
-            description: "การเชื่อมต่อกับ MongoDB กลับมาใช้งานได้ตามปกติแล้ว",
-            impact: "ระบบกลับมาทำงานและบันทึกข้อมูลได้ตามปกติ",
-            action: "ไม่ต้องดำเนินการใดๆ ระบบจัดการต่อเนื่องอัตโนมัติ"
+            title: "MongoDB กลับมาเชื่อมต่อแล้ว",
+            description: `เชื่อมต่อคลัสเตอร์ได้ตามปกติแล้ว${durationText}`,
+            context: {
+                "โฮสต์": mongoose.connection?.host || "Atlas Cluster",
+                "ฐานข้อมูล": mongoose.connection?.name || "N/A"
+            },
+            dedupeKey: `database-connection-restored:${incidentId}`,
+            dedupeMs: 60 * 1000
         }).catch(() => {});
     }
 });
@@ -345,43 +424,48 @@ mongoose.connection.on("connected", () => {
 mongoose.connection.on("disconnected", () => {
     console.error("[DATABASE] 🔴 MongoDB Connection Lost.");
     dbConnected = false;
+    if (isExplicitMongoDisconnect) return;
+
     hadPreviousConnectionLoss = true;
-    lastConnectionLostAlertAt = Date.now();
-    webhooks.sendWebhookEvent({
-        target: "ALERT",
-        severity: "CRITICAL",
-        category: "DATABASE",
-        code: "database.connection_lost",
-        state: "OPEN",
-        title: "CONNECTION LOST",
-        description: "การเชื่อมต่อกับ MongoDB ขาดหาย ระบบไม่สามารถบันทึกหรืออ่านข้อมูลได้ชั่วคราว",
-        impact: "Session, Verification, ModCase และ Token state อาจไม่ถูกบันทึก",
-        action: "ตรวจสอบสถานะ MongoDB Server หรือ URL การเชื่อมต่อ",
-        dedupeKey: "database-connection-lost",
-        dedupeMs: 5 * 60 * 1000
-    }).catch(() => {});
+    if (!disconnectStartedAt) {
+        disconnectStartedAt = Date.now();
+    }
+    const graceMs = resolveMongoAlertGraceMs();
+    if (graceMs <= 0) {
+        dispatchMongoLostAlert();
+        return;
+    }
+    if (!disconnectAlertTimer && !disconnectAlertDispatched) {
+        disconnectAlertTimer = setTimeout(() => {
+            disconnectAlertTimer = null;
+            if (!dbConnected && !isExplicitMongoDisconnect) {
+                dispatchMongoLostAlert();
+            }
+        }, graceMs);
+        disconnectAlertTimer.unref?.();
+    }
 });
 
 mongoose.connection.on("error", (err) => {
     console.error(`[DATABASE] ❌ MongoDB Error: ${err.message}`);
     dbConnected = false;
     hadPreviousConnectionLoss = true;
-    // Dual-incident guard: suppress secondary error alert if connection_lost CRITICAL alert was just dispatched
-    if (Date.now() - lastConnectionLostAlertAt < DB_DUAL_INCIDENT_WINDOW_MS) {
+    // Dual-incident guard: suppress secondary error alert if connection_lost alert was just dispatched or pending within grace
+    if (disconnectAlertTimer || (Date.now() - lastConnectionLostAlertAt < DB_DUAL_INCIDENT_WINDOW_MS)) {
         return;
     }
+    disconnectAlertDispatched = true;
+    if (!currentMongoIncidentId) currentMongoIncidentId = ++mongoIncidentSeq;
     webhooks.sendWebhookEvent({
         target: "ALERT",
         severity: "ERROR",
         category: "DATABASE",
         code: "database.error",
         state: "OPEN",
-        title: "CONNECTION ERROR",
-        description: `เกิดข้อผิดพลาดในการเชื่อมต่อ MongoDB: ${err?.message || "unknown"}`,
-        impact: "คำสั่งที่ต้องใช้ฐานข้อมูลอาจทำงานล้มเหลว",
-        action: "ตรวจสอบสถานะและการเชื่อมต่อของ MongoDB",
+        title: "การเชื่อมต่อ MongoDB ขัดข้อง",
+        description: `\`\`\`\n${err?.message || "unknown"}\n\`\`\``,
         context: {
-            "รหัสข้อผิดพลาด": String(err?.code || err?.name || "database_error")
+            "รหัส": String(err?.code || err?.name || "database_error")
         },
         dedupeKey: "database-error",
         dedupeMs: 5 * 60 * 1000
@@ -392,6 +476,9 @@ async function connectDB() {
     if (!process.env.MONGO_URI) {
         throw new Error("[DATABASE] ❌ FATAL: Missing MONGO_URI Environment Variable. System cannot start.");
     }
+
+    isExplicitMongoDisconnect = false;
+    mongoose.connection.__mongoConnectionAlertsOwnedBy = "sessionManager";
 
     await mongoose.connect(process.env.MONGO_URI, {
         serverSelectionTimeoutMS: MONGO_POOL_CONFIG.serverSelectionTimeoutMS,
@@ -406,6 +493,8 @@ async function connectDB() {
 }
 
 async function disconnectDB() {
+    isExplicitMongoDisconnect = true;
+    clearDisconnectAlertTimer();
     try {
         if (mongoose.connection.readyState !== 0) {
             await flushPendingSessionDeletes();
@@ -800,12 +889,11 @@ async function saveDatabase(deps = {}) {
             category: "DATABASE",
             code: "session.persistence_failed",
             state: "OPEN",
-            title: "SESSION PERSISTENCE FAILED",
-            description: `ไม่สามารถบันทึกสถานะเซสชันเสียงลง MongoDB ได้: ${err?.message || "unknown"}`,
-            impact: "สถานะ Voice Session ล่าสุดอาจไม่ถูกบันทึกหากบอทรีสตาร์ทกะทันหัน",
-            action: "ตรวจสอบการเชื่อมต่อ MongoDB และพื้นที่จัดเก็บ",
+            title: "บันทึก Voice Session ลงฐานข้อมูลไม่สำเร็จ",
+            description: `\`\`\`\n${err?.message || "unknown"}\n\`\`\``,
+            action: "ตรวจสอบการเชื่อมต่อ MongoDB",
             context: {
-                "รหัสข้อผิดพลาด": String(err?.code || err?.name || "save_failed")
+                "รหัส": String(err?.code || err?.name || "save_failed")
             },
             dedupeKey: "session-persistence-failed",
             dedupeMs: 10 * 60 * 1000
@@ -863,13 +951,11 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
             category: "VOICE",
             code: "voice.capacity_reached",
             state: "OPEN",
-            title: "VOICE CAPACITY REACHED",
-            description: `ระบบเปิดเซสชันเสียงเต็มขีดจำกัดแล้ว (${activeSessionCount}/${configuredMaxSessions} เซสชัน)`,
-            impact: "ผู้ใช้ไม่สามารถเพิ่มเซสชันเสียงใหม่ได้จนกว่าจะมีเซสชันเดิมถูกลบหรือหยุดทำงาน",
-            action: "ตรวจสอบจำนวนเซสชันในระบบ หรือพิจารณาปรับเพิ่ม maxSessions ในการตั้งค่า",
+            title: "เปิด Voice Session เต็มโควตาแล้ว",
+            description: `ใช้งานครบ ${activeSessionCount}/${configuredMaxSessions} เซสชันแล้ว ไม่สามารถเปิดเพิ่มได้`,
             context: {
-                "จำนวนเซสชันปัจจุบัน": `${activeSessionCount}/${configuredMaxSessions}`,
-                "ผู้ขอดำเนินการ": sanitizeLogText(ownerId || "unknown")
+                "ใช้งานอยู่": `${activeSessionCount}/${configuredMaxSessions}`,
+                "ผู้ขอ": sanitizeLogText(ownerId || "unknown")
             },
             dedupeKey: "voice-capacity-reached",
             dedupeMs: 5 * 60 * 1000

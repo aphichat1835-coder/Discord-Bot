@@ -7,12 +7,21 @@ const {
     MessageButton,
     Modal,
     TextInputComponent
-} = require('../core/discordCompat');
+} = require('../core/discordBuilders');
 const config = require('../config.json');
 const { IDS } = require('./customIds');
 const { safeReply, safeDefer, markCommandAccepted } = require('../guards/commandGuards');
 const { isConfiguredOwner } = require('../core/env');
 const tokenChecker = require('../features/tokenChecker');
+const webhooks = require('../core/webhooks');
+const {
+    buildDiscordChannelUrl,
+    buildDiscordMessageUrl,
+    formatBlueLink,
+    formatInlineCode,
+    chunkLinesToRawFields,
+    formatAccountDisplayName
+} = require('../core/webhookFormatters');
 
 const MAX_BATCH_TOKENS = 20;
 const TOKEN_CHECK_BANNER_ATTACHMENT_NAME = 'token-check-banner.gif';
@@ -115,6 +124,46 @@ async function handleTokenCheckButton(interaction) {
     return interaction.showModal(modal);
 }
 
+function dispatchTokenCheckLog(interaction, results) {
+    try {
+        const list = Array.isArray(results) ? results : [];
+        const validCount = list.filter((r) => r?.valid).length;
+        const panelUrl = interaction.message?.id
+            ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
+            : buildDiscordChannelUrl(interaction.guildId, interaction.channelId);
+        const locationLink = panelUrl
+            ? formatBlueLink('เปิดห้อง /token-check', panelUrl)
+            : 'Direct / ไม่ระบุห้อง';
+        const lines = list.map((r, idx) => {
+            if (r?.valid) {
+                const display = formatAccountDisplayName(r);
+                let badge = '';
+                if (r.isBot) badge = ' `[BOT]`';
+                else if (r.nitroPlan) badge = ` · ${r.nitroPlan}`;
+                return `${idx + 1}. **${display}**${badge} (\`${r.id}\`)\nToken: ${formatInlineCode(r.token)}`;
+            }
+            return `${idx + 1}. ใช้งานไม่ได้ (${r?.errorMessage || r?.errorType || 'INVALID'})\nToken: ${formatInlineCode(r?.token || '')}`;
+        });
+        const singleValid = list.length === 1 && list[0]?.valid ? list[0] : null;
+
+        webhooks.sendWebhookEvent({
+            target: 'LOG',
+            severity: 'INFO',
+            category: 'TOKEN',
+            code: 'token.checked',
+            title: 'ตรวจสอบ Token (/token-check)',
+            description: `<@${interaction.user?.id}> ตรวจสอบ ${list.length} Token (ใช้งานได้ ${validCount} · ใช้ไม่ได้ ${list.length - validCount})`,
+            fields: [
+                { name: 'ผู้ตรวจสอบ', value: `<@${interaction.user?.id}> · \`${interaction.user?.tag || interaction.user?.id}\` (\`${interaction.user?.id}\`)`, inline: false, raw: true },
+                { name: 'ตำแหน่งที่ใช้', value: locationLink, inline: true, raw: true },
+                ...chunkLinesToRawFields(`รายการที่ตรวจสอบ (${list.length} Token)`, lines)
+            ],
+            sourceIconUrl: webhooks.getDiscordGuildIconUrl(interaction.guild),
+            thumbnailUrl: singleValid?.avatarUrl || webhooks.getDiscordAvatarUrl(interaction.user)
+        }).catch(() => {});
+    } catch {}
+}
+
 async function handleTokenCheckModal(interaction) {
     const rawInput = interaction.fields.getTextInputValue(IDS.FIELD_TOKEN_INPUT) || '';
     const tokens = [...new Set(rawInput.split('\n').map(t => t.trim()).filter(Boolean))];
@@ -143,6 +192,7 @@ async function handleTokenCheckModal(interaction) {
             }).catch(() => null);
 
             const result = await tokenChecker.checkSingleToken(tokens[0]);
+            dispatchTokenCheckLog(interaction, [result]);
             const embed = tokenChecker.buildSingleTokenEmbed(result);
             return await interaction.editReply({ content: null, embeds: [embed] });
         }
@@ -162,6 +212,7 @@ async function handleTokenCheckModal(interaction) {
                 }).catch(() => null);
             }
         });
+        dispatchTokenCheckLog(interaction, batchData?.results || []);
         const embed = tokenChecker.buildBatchSummaryEmbed(batchData);
         return await interaction.editReply({ content: null, embeds: [embed] });
     } catch (error) {

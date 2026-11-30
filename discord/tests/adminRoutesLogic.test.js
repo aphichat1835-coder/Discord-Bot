@@ -554,3 +554,84 @@ test('registerAdminRoutes: endpoints handle requests correctly', async () => {
     assert.equal(resClearCache.statusCode, 200);
 });
 
+test('registerAdminRoutes: quarantine release resolves raw token from sessionManager even with uppercase hash', () => {
+    const tokenCoordinator = require('../tokens/tokenCoordinator');
+    const origRelease = tokenCoordinator.releaseQuarantine;
+    const origResolve = tokenCoordinator.resolveRawToken;
+    const capturedTargets = [];
+
+    const rawToken = 'SessionRawToken1234567890.AbCdEf.1234567890';
+    const expectedHash = tokenCoordinator.hashToken(rawToken);
+    const routes = {};
+
+    tokenCoordinator.resolveRawToken = (input) => String(input || '').trim().toLowerCase();
+    tokenCoordinator.releaseQuarantine = (target, opts) => {
+        capturedTargets.push({ target, opts });
+        return true;
+    };
+
+    try {
+        registerAdminRoutes({
+            app: {
+                get: () => {},
+                post: (path, ...handlers) => { routes[`POST ${path}`] = handlers[handlers.length - 1]; },
+                delete: () => {}
+            },
+            express: { json: () => (_req, _res, next) => next?.() },
+            sessionManager: {
+                getAllSessions: () => new Map([['sess_1', { sessionId: 'sess_1', tokenHash: expectedHash }]]),
+                getSessionToken: (id) => (id === 'sess_1' ? rawToken : null)
+            },
+            voiceWorker: {},
+            commands: { slashCommandsData: [] },
+            client: { isReady: () => true, guilds: { cache: new Map() } },
+            checkAuth: () => true,
+            disabledCommands: new Set(),
+            commandAuditLog: [],
+            toggleCooldowns: new Map(),
+            startRotateTimer: async () => {},
+            ROTATE_MESSAGES_MAX: 10
+        });
+
+        const res = {
+            statusCode: 200,
+            body: null,
+            status(code) { this.statusCode = code; return this; },
+            json(payload) { this.body = payload; return this; }
+        };
+        routes['POST /api/token-hub/quarantine/release'](
+            { body: { tokenHash: `  ${expectedHash.toUpperCase()}  ` } },
+            res
+        );
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.released, true);
+        assert.equal(capturedTargets.length, 1);
+        assert.equal(capturedTargets[0].target, rawToken);
+        assert.equal(capturedTargets[0].opts.releasedBy, 'Owner Dashboard');
+    } finally {
+        tokenCoordinator.releaseQuarantine = origRelease;
+        tokenCoordinator.resolveRawToken = origResolve;
+    }
+});
+
+test('resolveQuarantineReleaseTarget resolves from coordinator first, then sessionManager, then returns hash', () => {
+    const { _test } = require('../index/adminRoutes');
+    const hash = 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890';
+    assert.equal(
+        _test.resolveQuarantineReleaseTarget({ resolveRawToken: () => 'raw-from-hub' }, null, hash),
+        'raw-from-hub'
+    );
+    assert.equal(
+        _test.resolveQuarantineReleaseTarget(
+            { resolveRawToken: () => hash, hashToken: () => hash },
+            { getAllSessions: () => new Map([['s1', { sessionId: 's1', token: 'enc' }]]), getSessionToken: () => 'raw-from-session' },
+            hash
+        ),
+        'raw-from-session'
+    );
+    assert.equal(
+        _test.resolveQuarantineReleaseTarget({ resolveRawToken: () => hash }, null, hash),
+        hash
+    );
+});
+

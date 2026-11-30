@@ -7,11 +7,20 @@ const {
     MessageButton,
     Modal,
     TextInputComponent
-} = require('../core/discordCompat');
+} = require('../core/discordBuilders');
 const config = require('../config.json');
 const { IDS } = require('./customIds');
 const { isConfiguredOwner } = require('../core/env');
 const { safeReply, safeDefer } = require('../guards/commandGuards');
+const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require('../core/webhooks');
+const {
+    buildDiscordGuildUrl,
+    buildDiscordChannelUrl,
+    buildDiscordMessageUrl,
+    formatBlueLink,
+    formatCodeWrappedText,
+    formatInlineCode
+} = require('../core/webhookFormatters');
 
 const DM_PANEL_BANNER_ATTACHMENT_NAME = 'dm-panel-banner.gif';
 
@@ -179,6 +188,49 @@ function _handleDmPanelOpenButton(interaction) {
     return showDmPanelModal(interaction);
 }
 
+function _dispatchDmBroadcastStartedLog(interaction, staged) {
+    try {
+        const targetGuildUrl = buildDiscordGuildUrl(staged.guildId);
+        const targetGuildName = staged.guild?.name || staged.guildId;
+        const targetGuildLink = formatBlueLink(targetGuildName, targetGuildUrl, targetGuildName);
+        const panelUrl = interaction.message?.id
+            ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
+            : buildDiscordChannelUrl(interaction.guildId, interaction.channelId);
+        const targetGuildObj = interaction.client?.guilds?.cache?.get?.(staged.guildId) || null;
+        const botTag = staged.botUser?.tag || 'Helper Bot';
+        const botId = staged.botUser?.id || '-';
+
+        sendWebhookEvent({
+            target: 'LOG',
+            severity: 'INFO',
+            category: 'COMMAND',
+            code: 'dm_panel.broadcast_started',
+            title: 'เริ่มกระจายข้อความ DM (/dm-panel)',
+            description: `<@${interaction.user.id}> สั่งส่ง DM ไปยัง ${targetGuildLink} (${staged.targetCount} คน)`,
+            fields: [
+                { name: 'ผู้ดำเนินการ', value: `<@${interaction.user.id}> · \`${interaction.user.tag || interaction.user.id}\` (\`${interaction.user.id}\`)`, inline: false, raw: true },
+                { name: 'เซิร์ฟเวอร์เป้าหมาย', value: `${targetGuildLink} (\`${staged.guildId}\`) · ${staged.targetCount} คน`, inline: true, raw: true },
+                ...(panelUrl ? [{ name: 'แผงที่สั่ง', value: formatBlueLink('เปิดห้อง /dm-panel', panelUrl), inline: true, raw: true }] : []),
+                { name: 'บอทตัวรอง', value: `**${botTag}** (\`${botId}\`)\nToken: ${formatInlineCode(staged.token)}`, inline: false, raw: true },
+                { name: 'ข้อความที่ส่ง', value: formatCodeWrappedText(staged.message, 900), inline: false, raw: true }
+            ],
+            sourceIconUrl: staged.guild?.iconUrl || getDiscordGuildIconUrl(targetGuildObj) || getDiscordGuildIconUrl(interaction.guild),
+            thumbnailUrl: staged.botUser?.avatarUrl || getDiscordAvatarUrl(interaction.user)
+        }).catch(() => {});
+    } catch {}
+}
+
+function _buildDmStartedSuccessEmbed(staged) {
+    return new MessageEmbed()
+        .setColor(config.system?.themeColors?.success || '#57F287')
+        .setTitle(`${config.emojis?.activate || '🚀'} เริ่มการกระจายข้อความ DM แล้ว!`)
+        .setDescription(
+            `บอทตัวรอง **${staged.botUser?.tag || 'Helper Bot'}** เริ่มทำการส่งข้อความไปยังสมาชิกจำนวน **${staged.targetCount}** คน ในเซิร์ฟเวอร์ **${staged.guild?.name || staged.guildId}**\n\n` +
+            `• คุณสามารถดูความคืบหน้าแบบ Real-time ได้ในช่อง Webhook ที่ระบุไว้\n` +
+            `• เมื่อส่งครบทุกคน ระบบจะส่งรายงานสรุปยอดรวมและตัดการเชื่อมต่ออัตโนมัติ`
+        );
+}
+
 async function _handleDmConfirmButton(interaction) {
     const staged = getStagedBroadcast(interaction.user.id);
     if (!staged) {
@@ -216,17 +268,9 @@ async function _handleDmConfirmButton(interaction) {
         });
     }
 
-    const successEmbed = new MessageEmbed()
-        .setColor(config.system?.themeColors?.success || '#57F287')
-        .setTitle(`${config.emojis?.activate || '🚀'} เริ่มการกระจายข้อความ DM แล้ว!`)
-        .setDescription(
-            `บอทตัวรอง **${staged.botUser?.tag || 'Helper Bot'}** เริ่มทำการส่งข้อความไปยังสมาชิกจำนวน **${staged.targetCount}** คน ในเซิร์ฟเวอร์ **${staged.guild?.name || staged.guildId}**\n\n` +
-            `• คุณสามารถดูความคืบหน้าแบบ Real-time ได้ในช่อง Webhook ที่ระบุไว้\n` +
-            `• เมื่อส่งครบทุกคน ระบบจะส่งรายงานสรุปยอดรวมและตัดการเชื่อมต่ออัตโนมัติ`
-        );
-
+    _dispatchDmBroadcastStartedLog(interaction, staged);
     return interaction.update({
-        embeds: [successEmbed],
+        embeds: [_buildDmStartedSuccessEmbed(staged)],
         components: []
     });
 }

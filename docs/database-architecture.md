@@ -31,22 +31,23 @@ The Phomueangtai Personal Multi-Tool Discord Bot employs a **3-Tier Hybrid Datab
 ### Tier 1: RAM (In-Memory Hot State)
 - **Purpose**: Ultra-fast access for volatile, sub-second operations.
 - **Data Held**:
-  - Active Voice connections and ephemeral WebSocket state (`discord/sessionManager.js`).
+  - Active Voice connections and ephemeral WebSocket state (`discord/voiceWorker/sessionManager.js`).
   - Cache stampede mutexes and in-flight promises.
   - Rate limit counters and recent access debounce buffers (e.g. 30s touch buffer for cache entries).
 - **Durability**: Ephemeral; rebuilt on process restart.
 
-### Tier 2: SQLite (`better-sqlite3@13.0.3`) (Local Operational DB)
-- **Purpose**: High-frequency writes, durable queues, execution logs, ephemeral security nonces, and structured operational cache. Offloads write pressure from MongoDB Atlas.
+### Tier 2: SQLite (`better-sqlite3@^13.2.0`) (Local Operational DB)
+- **Purpose**: High-frequency writes, durable queues, execution logs, ephemeral security nonces, and structured operational cache (25 tables across migrations `001`–`014`). Offloads write pressure from MongoDB Atlas.
 - **Data Held**:
-  - **Queues**: `dm_notifications` (worker queue with atomic claiming and retry lifecycle).
-  - **Quest Subsystem**: `quest_logs`, `quest_accounts`, `quest_details`, `scheduled_runners`.
-  - **Ephemeral Tokens**: `verification_state_nonce` (OAuth state validation with TTL), `verification_recovery` (durable state machine recovery).
-  - **Telemetry & History**: `voice_events`, `command_events`, `session_events`, `runtime_events`.
+  - **Queues & Webhook Delivery**: `dm_notifications`, `verification_webhook_jobs`, `verification_webhook_deliveries`.
+  - **Quest & Scheduled Runners**: `quest_logs`, `quest_accounts`, `quest_details`, `scheduled_runners`.
+  - **Join Campaign & Voice Admin**: `join_campaign_jobs`, `join_campaign_items`, `join_campaign_panels`, `voice_admin_locks`, `voice_admin_notices`.
+  - **Ephemeral Tokens & Recovery**: `verification_state_nonce`, `verification_recovery`, `p0_journal_receipts`.
+  - **Telemetry & Runtime State**: `voice_events`, `command_events`, `session_events`, `runtime_events`, `voice_session_runtime`, `maintenance_runs`, `database_meta`, `schema_migrations`.
   - **Local Cache**: `cache_entries`, `asset_cache`.
 - **Durability**: Full ACID durability on local disk using Write-Ahead Logging (`WAL`).
 
-### Tier 3: MongoDB (`mongoose@^9.8.0`) (Authoritative Cloud Database)
+### Tier 3: MongoDB (`mongoose@^9.13.1`) (Authoritative Cloud Database)
 - **Purpose**: Critical identity, verification authority, security intelligence, and long-term audits.
 - **Data Held**:
   - Verification configurations (`GuildConfig`).

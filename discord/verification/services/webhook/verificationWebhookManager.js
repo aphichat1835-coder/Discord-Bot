@@ -6,7 +6,7 @@ const GuildConfig = require("../../models/GuildConfig");
 const VerifyLog = require("../../models/VerifyLog");
 const OAuthUser = require("../../models/OAuthUser");
 const { verificationWebhookRepository } = require("../../../../database/sqlite/repositories/core/VerificationWebhookRepository");
-const { validateWebhookUrl, sendWebhookEvent } = require("../../../core/webhooks");
+const { DISCORD_WEBHOOK_HOSTS, validateWebhookUrl, sendWebhookEvent } = require("../../../core/webhooks");
 const { decryptToken, decryptIP } = require("../../utils/crypto");
 
 const alertDedupMap = new Map();
@@ -630,24 +630,48 @@ async function _parseRetryAfterSeconds(res) {
     return Math.max(0.5, Math.min(60, Number(retryAfter) || 2));
 }
 
-async function _handleWebhook429(webhookUrl, body, res, attempt) {
-    const safeSeconds = await _parseRetryAfterSeconds(res);
-    const backoffMs = Math.round(safeSeconds * 1000) + 500;
+async function _handleWebhook429(webhookUrl, body, retryAfterSeconds, attempt) {
+    const backoffMs = Math.round(retryAfterSeconds * 1000) + 500;
     urlBackoffUntil.set(webhookUrl, Date.now() + backoffMs);
-    console.warn(`[VerificationWebhook] Rate limited (429) for ${webhookUrl}. Backing off for ${safeSeconds}s...`);
+    console.warn(`[VerificationWebhook] Rate limited (429) for ${webhookUrl}. Backing off for ${retryAfterSeconds}s...`);
     await sleep(backoffMs);
     if (attempt < 5) {
         return postWebhookMessage(webhookUrl, body, attempt + 1);
     }
-    throw new Error(`rate_limited_retry_exhausted:${safeSeconds}`);
+    throw new Error(`rate_limited_retry_exhausted:${retryAfterSeconds}`);
+}
+
+function assertSafeWebhookTargetUrl(webhookUrl) {
+    let parsed;
+    try {
+        parsed = new URL(String(webhookUrl || "").trim());
+    } catch {
+        const err = new Error("invalid_webhook_url");
+        err.code = "invalid_webhook_url";
+        throw err;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    const validPath = /^\/api(?:\/v\d+)?\/webhooks\/[^/]+\/[^/]+$/.test(parsed.pathname);
+    if (
+        parsed.protocol !== "https:" ||
+        !DISCORD_WEBHOOK_HOSTS.has(hostname) ||
+        Boolean(parsed.username || parsed.password) ||
+        !validPath
+    ) {
+        const err = new Error("disallowed_webhook_url");
+        err.code = "disallowed_webhook_url";
+        throw err;
+    }
+    return parsed.toString();
 }
 
 /**
  * Sends a single webhook message with automatic 429 retry backoff and fetch timeout.
  */
 async function postWebhookMessage(webhookUrl, body, attempt = 1) {
+    const safeWebhookUrl = assertSafeWebhookTargetUrl(webhookUrl);
     const now = Date.now();
-    const backoffUntil = urlBackoffUntil.get(webhookUrl);
+    const backoffUntil = urlBackoffUntil.get(safeWebhookUrl);
     if (backoffUntil && backoffUntil > now) {
         const waitMs = Math.min(60000, backoffUntil - now);
         await sleep(waitMs);
@@ -658,9 +682,9 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
         controller.abort(new Error("webhook_request_timeout"));
     }, WEBHOOK_FETCH_TIMEOUT_MS);
 
-    let res;
+    let retryAfterSeconds = null;
     try {
-        res = await fetch(webhookUrl, {
+        const res = await fetch(safeWebhookUrl, { // nosemgrep -- safeWebhookUrl is validated for HTTPS, official Discord webhook hosts, no credentials, and webhook path.
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -669,6 +693,16 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
             }),
             signal: controller.signal
         });
+
+        if (res.status === 429) {
+            retryAfterSeconds = await _parseRetryAfterSeconds(res);
+        } else if (!res.ok) {
+            const errorText = await res.text().catch(() => "");
+            const httpError = new Error(`webhook_http_${res.status}:${errorText.slice(0, 100)}`);
+            httpError.status = res.status;
+            httpError.code = `webhook_http_${res.status}`;
+            throw httpError;
+        }
     } catch (fetchErr) {
         if (fetchErr.name === "AbortError" || fetchErr.message === "webhook_request_timeout") {
             const timeoutError = new Error(`webhook_request_timeout:${WEBHOOK_FETCH_TIMEOUT_MS}ms`);
@@ -680,19 +714,11 @@ async function postWebhookMessage(webhookUrl, body, attempt = 1) {
         clearTimeout(timeoutId);
     }
 
-    if (res.status === 429) {
-        return _handleWebhook429(webhookUrl, body, res, attempt);
+    if (retryAfterSeconds !== null) {
+        return _handleWebhook429(safeWebhookUrl, body, retryAfterSeconds, attempt);
     }
 
-    if (!res.ok) {
-        const errorText = await res.text().catch(() => "");
-        const httpError = new Error(`webhook_http_${res.status}:${errorText.slice(0, 100)}`);
-        httpError.status = res.status;
-        httpError.code = `webhook_http_${res.status}`;
-        throw httpError;
-    }
-
-    urlBackoffUntil.delete(webhookUrl);
+    urlBackoffUntil.delete(safeWebhookUrl);
     return true;
 }
 
@@ -709,7 +735,12 @@ function isPermanentWebhookError(err) {
     if (status && [400, 401, 403, 404, 405, 410].includes(status)) {
         return true;
     }
-    if (err.code === "destination_changed_during_delivery" || err.message === "destination_changed_during_delivery") {
+    if (
+        err.code === "destination_changed_during_delivery" ||
+        err.message === "destination_changed_during_delivery" ||
+        err.code === "invalid_webhook_url" ||
+        err.code === "disallowed_webhook_url"
+    ) {
         return true;
     }
     return false;
@@ -822,8 +853,8 @@ class VerificationWebhookManager {
                 key: `job_recovery_fail_${job.guild_id}_${job.job_id}`,
                 severity: "ERROR",
                 code: "verification.webhook_job_recovery_failed",
-                title: "JOB RECOVERY FAILED",
-                description: `การกู้คืนงานประมวลผลย้อนหลังล้มเหลว (jobId=${job.job_id}, guildId=${job.guild_id}): ${jobErr?.message || jobErr}`,
+                title: "กู้คืนงาน Webhook ย้อนหลังไม่สำเร็จ",
+                description: `การกู้คืนงานประมวลผลย้อนหลังล้มเหลว (jobId=${job.job_id}, guildId=${job.guild_id})\n\`\`\`\n${jobErr?.message || jobErr}\n\`\`\``,
                 guildId: job.guild_id
             });
             if (typeof this.repo.resetJobLease === "function") {
@@ -1004,8 +1035,8 @@ class VerificationWebhookManager {
                 key: "startup_recovery_failure",
                 severity: "ERROR",
                 code: "verification.webhook_startup_recovery_failed",
-                title: "STARTUP RECOVERY FAILED",
-                description: `การกู้คืนระบบคิว Webhook ตอนเริ่มระบบล้มเหลว: ${err?.message || err}`
+                title: "กู้คืนคิว Webhook ตอนเริ่มระบบไม่สำเร็จ",
+                description: `\`\`\`\n${err?.message || err}\n\`\`\``
             });
             return false;
         } finally {
@@ -1329,8 +1360,8 @@ class VerificationWebhookManager {
                 key: `worker_unhandled_error_${safeGuildId}`,
                 severity: "ERROR",
                 code: "verification.webhook_worker_error",
-                title: "WEBHOOK WORKER UNHANDLED ERROR",
-                description: `เกิดข้อผิดพลาดในการทำงานของ Worker สำหรับ Guild ${safeGuildId}: ${err?.message || err}`,
+                title: "Verification Webhook Worker ขัดข้อง",
+                description: `\`\`\`\n${err?.message || err}\n\`\`\``,
                 guildId: safeGuildId
             });
             await GuildConfig.updateOne({ guildId: safeGuildId }, {
@@ -1581,10 +1612,10 @@ class VerificationWebhookManager {
             this.repo.markDeliveryFailed(item.delivery_id, "destination_version_obsolete", "Delivery belongs to older webhook URL version", item.destination_version);
             sendThrottledAlert({
                 key: `dest_version_obsolete_${guildId}_${item.destination_version}`,
-                severity: "WARN",
+                severity: "WARNING",
                 code: "verification.webhook_destination_obsolete",
-                title: "WEBHOOK DESTINATION VERSION OBSOLETE",
-                description: `พบรายการส่งข้อมูลที่ตรงกับเวอร์ชัน Webhook เก่า (delivery=${item.delivery_id}, version=${item.destination_version}, active=${activeVersion}) รายการถูกยกเลิกตามนโยบาย`,
+                title: "รายการส่งตรงกับ Webhook เวอร์ชันเก่า",
+                description: `พบรายการส่งข้อมูลที่ตรงกับเวอร์ชัน Webhook เก่า (delivery=${item.delivery_id}, version=${item.destination_version}, active=${activeVersion}) จึงยกเลิกตามนโยบาย`,
                 guildId
             });
             return false;
@@ -1676,8 +1707,8 @@ class VerificationWebhookManager {
             key: `exhausted_${guildId}_${item.delivery_id}`,
             severity: "ERROR",
             code: isPermanent ? "verification.webhook_permanent_failure" : "verification.webhook_retry_exhausted",
-            title: isPermanent ? "WEBHOOK PERMANENT DELIVERY ERROR" : "WEBHOOK RETRY EXHAUSTED",
-            description: `การส่งข้อมูล Log Verify สำหรับ Guild ${guildId} ล้มเหลว (${failReason}): ${sendErr.message}`,
+            title: isPermanent ? "ส่ง Log Verify ไม่สำเร็จถาวร" : "ส่ง Log Verify ไม่สำเร็จครบโควตา",
+            description: `การส่งข้อมูล Log Verify ล้มเหลว (${failReason})\n\`\`\`\n${sendErr.message}\n\`\`\``,
             guildId
         });
         if (item.job_id) {
@@ -1757,9 +1788,9 @@ class VerificationWebhookManager {
             this.repo.markDeliveryFailed(item.delivery_id, "destination_version_obsolete", "Webhook URL or version changed before transmission", item.destination_version);
             sendThrottledAlert({
                 key: `dest_version_changed_${guildId}_${item.destination_version}`,
-                severity: "WARN",
+                severity: "WARNING",
                 code: "verification.webhook_destination_version_changed",
-                title: "WEBHOOK DESTINATION VERSION CHANGED",
+                title: "Webhook URL เปลี่ยนระหว่างเตรียมส่ง",
                 description: `Webhook URL หรือเวอร์ชันปลายทางเปลี่ยนระหว่างส่งข้อมูล (delivery=${item.delivery_id}, itemVersion=${item.destination_version}, activeVersion=${prePostVersion})`,
                 guildId
             });
@@ -1936,10 +1967,10 @@ class VerificationWebhookManager {
         if (finalStatus === "COMPLETED_WITH_FAILURES") {
             sendThrottledAlert({
                 key: `backfill_failures_${guildId}_${jobId}`,
-                severity: "WARN",
+                severity: "WARNING",
                 code: "verification.webhook_backfill_completed_with_failures",
-                title: "BACKFILL COMPLETED WITH FAILURES",
-                description: `การส่งข้อมูลย้อนหลังสำหรับ Guild ${guildId} เสร็จสิ้น แต่มีรายการล้มเหลว ${failures} รายการ`,
+                title: "ส่ง Log Verify ย้อนหลังเสร็จสิ้น (มีรายการล้มเหลว)",
+                description: `การส่งข้อมูลย้อนหลังเสร็จสิ้น แต่มีรายการล้มเหลว ${failures} รายการ`,
                 guildId
             });
         }

@@ -60,12 +60,29 @@ test("gateway diagnostics attach once and handle websocket lifecycle errors loca
         assert.equal(dispatched[1].code, "gateway.shard_error");
         assert.equal(dispatched[2].target, "ALERT"); // shardDisconnect -> ALERT (warning)
         assert.equal(dispatched[2].code, "gateway.shard_disconnected");
-        assert.equal(dispatched[3].target, "LOG"); // shardReconnecting -> LOG
+        assert.equal(dispatched[3].target, "ALERT"); // shardReconnecting -> ALERT
         assert.equal(dispatched[3].code, "gateway.shard_reconnecting");
-        assert.equal(dispatched[4].target, "ALERT"); // shardResume -> ALERT (RESOLVED)
+        assert.equal(dispatched[4].target, "ALERT"); // shardResume after open alert -> ALERT (RESOLVED)
         assert.equal(dispatched[4].code, "gateway.shard_resumed");
         assert.equal(dispatched[4].state, "RESOLVED");
         assert.equal(dispatched[4].severity, "SUCCESS");
+
+        // Second cycle: shardReconnecting -> shardResume without disconnect/error also routes to ALERT (without RESOLVED state)
+        client.emit("shardReconnecting", 3);
+        client.emit("shardResume", 3, 0);
+        assert.equal(dispatched.length, 7);
+        assert.equal(dispatched[5].target, "ALERT");
+        assert.equal(dispatched[6].target, "ALERT");
+        assert.equal(dispatched[6].state, undefined);
+        assert.equal(dispatched[6].code, "gateway.shard_resumed");
+
+        // Consecutive disconnect -> resume cycles on same shard must get distinct resume dedupeKeys
+        client.emit("shardDisconnect", { code: 1006 }, 2);
+        client.emit("shardResume", 2, 1);
+        assert.equal(dispatched.length, 9);
+        assert.equal(dispatched[8].code, "gateway.shard_resumed");
+        assert.equal(dispatched[8].state, "RESOLVED");
+        assert.notEqual(dispatched[8].dedupeKey, dispatched[4].dedupeKey);
     } finally {
         console.error = originalError;
         console.warn = originalWarn;

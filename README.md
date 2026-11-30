@@ -27,7 +27,7 @@ npm start
 ```
 
 Only `process.env.PORT || 3000` is opened. Verification reuses the Mongoose
-connection owned by `discord/sessionManager.js`; it does not call
+connection owned by `discord/voiceWorker/sessionManager.js`; it does not call
 `mongoose.connect()` during normal runtime.
 
 Boot order is HTTP → MongoDB/state → initial verification maintenance → Discord
@@ -69,10 +69,10 @@ all verification flows exclusively use unified `oauth`.
 
 ## Slash commands
 
-The runtime registers exactly 18 guild-only commands: `/voice-online`,
-`/serverinfo`, `/ping`, `/userinfo`, `/clear`, `/say`,
+The runtime registers exactly 19 guild-only commands: `/voice-online`,
+`/serverinfo`, `/ping`, `/userinfo`, `/user` (with `/user avatar`), `/clear`, `/say`,
 `/embed` (with `/embed create`), `/copy-emojis`, `/voice-admin`, `/ban`,
-`/kick`, `/timeout`, `/setup-verify`, `/re-role`, `/quest`, `/token-check`, and `/dm-panel`. Registration retries are bounded and
+`/kick`, `/timeout`, `/setup-verify`, `/re-role`, `/quest` (with `/quest panel`), `/token-check`, `/dm-panel`, and `/join-panel`. Registration retries are bounded and
 independent from panel restore and Voice auto-resume; `/health` and its `/ready`
 alias remain degraded until Discord accepts the current registry.
 
@@ -317,7 +317,7 @@ migration but does not replace an external backup for whole-database loss.
 
 ## Validation
 
-The project enforces zero-regression quality gates with 100% pass baseline across 500 automated tests:
+The project enforces zero-regression quality gates with 100% pass baseline across 2,052 automated tests (202 test files):
 
 ```bash
 npm run check
@@ -326,25 +326,26 @@ npm run check:coverage
 npm audit --audit-level=high
 ```
 
-`npm run check` runs 10 automated safety and compatibility gates:
+`npm run check` runs 11 automated safety, architecture, and compatibility gates:
 1. `check:protected`: Verifies tracked digest manifest for 7 owner-locked files.
 2. `check:protected-syntax`: Node syntax scan on protected files.
-3. `check:discord14`: Compatibility AST scan across 206 production JS files ensuring Discord.js v14 invariants.
+3. `check:discord14`: Compatibility AST scan across production Discord JS files ensuring Discord.js v14 invariants.
 4. `check:secrets`: Secret leak detection for credentials, keys, or private tokens.
 5. `check:all`: Syntax scan on all non-protected JavaScript files.
 6. `check:scripts`: Syntax scan on maintenance and diagnostic scripts.
 7. `check:memory-guards`: Bounded memory guard pattern verification.
 8. `check:runtime-safety`: CSRF, session persistence, voice identity, readiness, and Discord permission guards.
 9. `check:mongoose9`: AST compatibility checks for MongoDB Mongoose 9.
-10. `check:sqlite`: SQLite database schema, PRAGMAs, migrations (v10), and integrity health probe.
+10. `check:sqlite`: SQLite database schema, PRAGMAs, migrations (v14), and integrity health probe.
+11. `check:architecture`: Enforces clean `discordBuilders`/`discordMappings` separation, `discord.js-selfbot-v13` isolation in `discord/voiceWorker/`, SQL repository boundaries, and production file-size ceilings.
 
-Automated test suites (1,545 tests passing):
+Automated test suites (2,052 tests passing across 202 test files):
 
 ```bash
-npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (688 tests)
-npm run test:voice         # Voice worker, session manager, and voice cache tests (164 tests)
-npm run test:verification  # Single-process verification runtime and OAuth contracts (547 tests)
-npm run test:database      # SQLite and MongoDB persistence, audit, and recovery tests (146 tests)
+npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (886 tests / 101 files)
+npm run test:voice         # Voice worker, session manager, and voice cache tests (226 tests / 21 files)
+npm run test:verification  # Single-process verification runtime and OAuth contracts (712 tests / 52 files)
+npm run test:database      # SQLite and MongoDB persistence, audit, and recovery tests (228 tests / 28 files)
 ```
 
 `discord/systemProvider.js` and every file under `discord/systemProvider/` are

@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { afterEach, beforeEach, test } = require("node:test");
-const { AuditLogEvent, ChannelType, PermissionFlagsBits } = require("discord.js");
+const { AuditLogEvent, ChannelType, MessageFlags, PermissionFlagsBits } = require("discord.js");
 const voiceAdmin = require("../features/voiceAdmin");
 const config = require("../config.json");
 
@@ -481,7 +481,7 @@ test("command records cooldown only after an ephemeral panel was created", async
     };
     await voiceAdmin.handleVoiceAdminCommand(interaction);
     assert.equal(interaction.__commandAccepted, true);
-    assert.equal(interaction.payload.ephemeral, true);
+    assert.equal(interaction.payload.flags, MessageFlags.Ephemeral);
 });
 
 test("audit entries older than the lock cannot clear a newer lock", () => {
@@ -959,7 +959,7 @@ test("permission and component errors stay ephemeral and panel actions cover mut
     await assert.rejects(() => _test.runPanelAction(interaction, "invalid"), { code: "VOICE_ADMIN_ACTION_INVALID" });
     const noAccess = { member: target, channel: source, async reply(payload) { noAccess.payload = payload; } };
     await voiceAdmin.handleVoiceAdminInteraction(noAccess);
-    assert.equal(noAccess.payload.ephemeral, true);
+    assert.equal(noAccess.payload.flags, MessageFlags.Ephemeral);
 });
 
 test("secret mute, deafen, unlock and move commands cover both prefixes", async () => {
@@ -1744,6 +1744,45 @@ test("Smart Skip avoids redundant Discord API calls when members are already in 
     const resAdmin = await _test.lockVoiceState(guild, [adminUser], "mute", "admin");
     assert.equal(resAdmin.succeeded, 1);
     assert.equal(adminUser.calls.filter(c => c[0] === "mute").length, 0);
+});
+
+test("Voice Admin webhooks name SQLite on persistence failure and derive command severity from result counters", async () => {
+    const webhooks = require("../core/webhooks");
+    const originalSendWebhookEvent = webhooks.sendWebhookEvent;
+    const dispatched = [];
+    webhooks.sendWebhookEvent = async event => {
+        dispatched.push(event);
+        return true;
+    };
+
+    try {
+        await _test.reportPersistenceFailure("lock_write", { guildId: "g1", userId: "u1", type: "mute" });
+        assert.equal(dispatched.length, 1);
+        assert.match(dispatched[0].action, /SQLite/);
+        assert.equal(dispatched[0].action.includes("MongoDB"), false);
+
+        const basePayload = {
+            guild: { id: "g1", name: "Guild One", iconURL: () => null },
+            channel: { id: "c1", name: "Voice One" },
+            actor: { id: "a1", tag: "Actor#0001", displayAvatarURL: () => null },
+            commandLabel: "//ตัดหมด",
+            sourceType: "คำสั่งลับ"
+        };
+
+        _test.dispatchVoiceAdminCommandLog({ ...basePayload, result: { targeted: 2, succeeded: 2, failed: 0, skipped: 0, timedOut: 0 } });
+        _test.dispatchVoiceAdminCommandLog({ ...basePayload, result: { targeted: 2, succeeded: 1, failed: 1, skipped: 0, timedOut: 0 } });
+        _test.dispatchVoiceAdminCommandLog({ ...basePayload, result: { targeted: 2, succeeded: 0, failed: 2, skipped: 0, timedOut: 0 } });
+
+        assert.equal(dispatched.length, 4);
+        assert.equal(dispatched[1].severity, "SUCCESS");
+        assert.equal(dispatched[1].code, "voiceadmin.command_executed");
+        assert.equal(dispatched[2].severity, "WARNING");
+        assert.equal(dispatched[2].code, "voiceadmin.command_partial");
+        assert.equal(dispatched[3].severity, "ERROR");
+        assert.equal(dispatched[3].code, "voiceadmin.command_failed");
+    } finally {
+        webhooks.sendWebhookEvent = originalSendWebhookEvent;
+    }
 });
 
 

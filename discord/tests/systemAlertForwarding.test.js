@@ -6,7 +6,7 @@ const { EventEmitter } = require("node:events");
 const webhooks = require("../core/webhooks");
 const { registerGatewayDiagnostics } = require("../core/gatewayDiagnostics");
 
-test("systemAlertForwarding: shardResume emits green RESOLVED card to ALERT_WEBHOOK_URL", () => {
+test("systemAlertForwarding: shardReconnecting and shardResume route to ALERT and set RESOLVED only when closing an open alert", () => {
     const client = new EventEmitter();
     const dispatched = [];
     const origSend = webhooks.sendWebhookEvent;
@@ -17,17 +17,26 @@ test("systemAlertForwarding: shardResume emits green RESOLVED card to ALERT_WEBH
 
     try {
         registerGatewayDiagnostics(client, { clientName: "test-bot", context: "unit-test" });
-        client.emit("shardResume", 0, 5);
 
-        assert.equal(dispatched.length, 1);
-        const alert = dispatched[0];
+        // 1. Plain reconnect without prior alert -> ALERT target with state undefined
+        client.emit("shardReconnecting", 0);
+        client.emit("shardResume", 0, 2);
+        assert.equal(dispatched.length, 2);
+        assert.equal(dispatched[0].target, "ALERT");
+        assert.equal(dispatched[1].target, "ALERT");
+        assert.equal(dispatched[1].state, undefined);
+        assert.equal(dispatched[1].code, "gateway.shard_resumed");
+
+        // 2. Resume after shardDisconnect -> green RESOLVED card on ALERT
+        client.emit("shardDisconnect", { code: 1006 }, 0);
+        client.emit("shardResume", 0, 5);
+        assert.equal(dispatched.length, 4);
+        const alert = dispatched[3];
         assert.equal(alert.target, "ALERT");
         assert.equal(alert.severity, "SUCCESS");
         assert.equal(alert.state, "RESOLVED");
         assert.equal(alert.code, "gateway.shard_resumed");
-        assert.equal(alert.title, "GATEWAY RECONNECTED (RESOLVED)");
-        assert.ok(alert.description.includes("Shard 0"));
-        assert.ok(alert.fields.some(f => f.name === "สถานะ" && f.value === "แก้ไขแล้ว"));
+        assert.match(alert.title, /กลับมาเชื่อมต่อแล้ว/);
     } finally {
         webhooks.sendWebhookEvent = origSend;
     }
@@ -82,11 +91,10 @@ test("systemAlertForwarding: payload builder preserves RESOLVED state and green 
         category: "GATEWAY",
         code: "gateway.shard_resumed",
         state: "RESOLVED",
-        title: "GATEWAY RECONNECTED (RESOLVED)",
-        description: "Shard 0 เชื่อมต่อกลับมาสำเร็จแล้ว",
+        title: "Shard 0 กลับมาเชื่อมต่อแล้ว",
+        description: "เชื่อมต่อ Gateway กลับมาปกติ",
         fields: [
-            { name: "สถานะ", value: "แก้ไขแล้ว" },
-            { name: "Shard ID", value: "0" }
+            { name: "Shard", value: "0", inline: true }
         ]
     });
 
@@ -94,11 +102,11 @@ test("systemAlertForwarding: payload builder preserves RESOLVED state and green 
     const embed = payload.embeds[0];
     assert.equal(embed.color, 0x57F287); // Colors.Green
     assert.match(embed.title, /GATEWAY/);
-    assert.match(embed.author.name, /PHOMUEANGTAI • ACTION REQUIRED/);
-    assert.ok(embed.fields.some(f => f.name === "สถานะ" && f.value === "แก้ไขแล้ว"));
+    assert.match(embed.author.name, /PHOMUEANGTAI • ระบบกลับมาปกติ/);
+    assert.equal(embed.fields.some(f => f.name === "สถานะ"), false, "RESOLVED boilerplate field omitted unless explicitly supplied");
 });
 
-test("systemAlertForwarding: initLogCapture forwards console.error and console.warn to ALERT_WEBHOOK_URL", () => {
+test("systemAlertForwarding: initLogCapture formats console errors cleanly and mutes noisy lines", () => {
     const system = require("../index/system");
     const dispatched = [];
     const origSendAlert = webhooks.sendAlertWebhook;
@@ -116,24 +124,96 @@ test("systemAlertForwarding: initLogCapture forwards console.error and console.w
 
         console.error("[DATABASE] ❌ Failed to load approved guilds: Connection timeout");
         console.warn("[WORKER] ⚠️ VoiceConnection socket error for vc_12345: ETIMEDOUT");
+        console.error("[FUTURE_MODULE] ❌ Sync failed: upstream 504");
+        // Noisy lines that must be muted from ALERT forwarding
+        console.warn("[GATEWAY] client=main-bot context=primary-runtime event=shardReconnecting shard=0");
+        console.error("[DATABASE] ❌ Failed to get setting idleTimeoutHrs: connection <monitor> to 159.143.85.24:27017 timed out");
 
-        assert.equal(dispatched.length, 2);
+        assert.equal(dispatched.length, 3);
 
         // Error payload verification
         const errPayload = dispatched[0];
         assert.ok(errPayload.embeds && errPayload.embeds.length === 1);
         const errEmbed = errPayload.embeds[0];
         assert.equal(errEmbed.color, 0xED4245); // Red
-        assert.match(errEmbed.title, /DATABASE.*ERROR DETECTED/);
+        assert.match(errEmbed.title, /DATABASE · ข้อผิดพลาด \(Database\)/);
         assert.ok(errEmbed.description.includes("Failed to load approved guilds"));
+        assert.equal(errEmbed.description.includes("[DATABASE]"), false, "Raw bracket prefix stripped");
+        assert.equal(errEmbed.fields.some(f => f.name === "สิ่งที่ควรทำ" || f.name === "ผลกระทบ"), false, "AI boilerplate omitted");
 
         // Warning payload verification
         const warnPayload = dispatched[1];
         assert.ok(warnPayload.embeds && warnPayload.embeds.length === 1);
         const warnEmbed = warnPayload.embeds[0];
         assert.equal(warnEmbed.color, 0xFEE75C); // Yellow
-        assert.match(warnEmbed.title, /VOICE.*WARNING DETECTED/);
+        assert.match(warnEmbed.title, /VOICE · คำเตือน \(Voice Worker\)/);
         assert.ok(warnEmbed.description.includes("VoiceConnection socket error"));
+
+        // Future unknown subsystem tag verification
+        const futureEmbed = dispatched[2].embeds[0];
+        assert.match(futureEmbed.title, /RUNTIME · ข้อผิดพลาด \(Future Module\)/);
+        assert.equal(futureEmbed.description.includes("[FUTURE_MODULE]"), false);
+        assert.ok(futureEmbed.description.includes("upstream 504"));
+    } finally {
+        console.error = origConsoleError;
+        console.warn = origConsoleWarn;
+        console.log = origConsoleLog;
+        webhooks.sendAlertWebhook = origSendAlert;
+    }
+});
+
+test("systemAlertForwarding: initLogCapture mutes normalized duplicate-alert lines and handles BOOT/DB_SCHEDULER tags", () => {
+    const system = require("../index/system");
+    const dispatched = [];
+    const origSendAlert = webhooks.sendAlertWebhook;
+    webhooks.sendAlertWebhook = async (payload) => {
+        dispatched.push(payload);
+        return true;
+    };
+
+    const origConsoleError = console.error;
+    const origConsoleWarn = console.warn;
+    const origConsoleLog = console.log;
+
+    try {
+        system.initLogCapture(100);
+
+        // Must be muted even after normalizeRuntimeLine transforms "[SLASH] ❌ Error in" -> "[BOT] [❌ FAIL] [SLASH] Error in"
+        console.error("[SLASH] ❌ Error in /clear: Invalid Webhook Token");
+        console.error("[ROLE_BTN] ❌ Missing Permissions");
+        console.error("[DB_SCHEDULER] ❌ Automated backup exception: disk full");
+        console.error("[OAUTH_MANAGER] background sweep error: timeout");
+        console.error("[WORKER] 💀 Max reconnect attempts (5) reached for sess_1. Aborting.");
+        console.error("[BOOT] [❌ FAIL] [COMMANDS] Slash command registration could not start");
+        console.error("[VerificationWebhook] Error recovering active job job_1:", new Error("boom"));
+        console.error("[VerificationWebhook] performStartupRecovery failed:", new Error("boom"));
+        console.error("[VerificationWebhook] Delivery failed for id=deliv_1:", "500");
+        console.error("[VerificationWebhookManager] Worker error for guild=123:", new Error("boom"));
+        console.warn("[JoinCampaign] ⚠️ งาน job_1 ถูกกู้คืนเกินขีดจำกัด (5 ครั้ง)");
+        console.error("[JoinCampaign] ❌ ไม่สามารถกู้คืนงานเดิมได้:", "timeout");
+
+        assert.equal(dispatched.length, 0, "Duplicate/per-session error lines must be muted after normalization");
+
+        // Must not steal [BOOT] as subsystem label, and [DB_SCHEDULER] / [VerificationWebhook] must resolve clean labels
+        console.error("[BOOT] [❌ FAIL] [ROUTES] Owner verification routes failed");
+        console.error("[DB_SCHEDULER] ❌ WAL Checkpoint failed: SQLITE_BUSY");
+        console.error("[VerificationWebhook] Unexpected queue corruption detected");
+
+        assert.equal(dispatched.length, 3);
+
+        const bootEmbed = dispatched[0].embeds[0];
+        assert.match(bootEmbed.title, /RUNTIME · ข้อผิดพลาด \(Routes\)/);
+        assert.equal(bootEmbed.title.includes("(Boot)"), false);
+
+        const dbEmbed = dispatched[1].embeds[0];
+        assert.match(dbEmbed.title, /DATABASE · ข้อผิดพลาด \(DB Scheduler\)/);
+        const dbTimeField = dbEmbed.fields.find(f => f.name === "เวลา");
+        assert.ok(dbTimeField);
+        assert.match(dbTimeField.value, /^<t:\d+:T> \(<t:\d+:R>\)$/);
+        assert.equal(dbTimeField.value.includes("\\>"), false, "Console alert timestamp must not be markdown-escaped");
+
+        const verifyWebhookEmbed = dispatched[2].embeds[0];
+        assert.match(verifyWebhookEmbed.title, /VERIFICATION · ข้อผิดพลาด \(Verification Webhook\)/);
     } finally {
         console.error = origConsoleError;
         console.warn = origConsoleWarn;
