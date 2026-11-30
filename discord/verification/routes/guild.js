@@ -776,7 +776,7 @@ async function ensureGuildConfig(guildId, guildName = "") {
         createdAt: now()
       }
     },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
+    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
   );
 }
 
