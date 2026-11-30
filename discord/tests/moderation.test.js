@@ -341,18 +341,34 @@ test("moderation buildClearResultEmbed includes timeout field even when deleted 
 });
 
 test("moderation deleteMessagesIndividually stops on deadline across chunks and records failures", async () => {
-    const now = Date.now();
-    const res = await moderation._test.deleteMessagesIndividually(
-        [
-            { id: "m1", delete: async () => {} },
-            { id: "m2", delete: async () => { throw new Error("fail delete"); } },
-            { id: "m3", delete: async () => {} }
-        ],
-        { batchSize: 2, delayMs: 25, deadlineMs: now + 10 }
-    );
-    assert.equal(res.deleted, 1);
-    assert.equal(res.failed, 1);
-    assert.equal(res.timedOut, true);
+    const origNow = Date.now;
+    let fakeNow = 1_700_000_000_000;
+    const deletedIds = [];
+    Date.now = () => fakeNow;
+
+    try {
+        const res = await moderation._test.deleteMessagesIndividually(
+            [
+                { id: "m1", delete: async () => { deletedIds.push("m1"); } },
+                {
+                    id: "m2",
+                    delete: async () => {
+                        deletedIds.push("m2");
+                        fakeNow += 15;
+                        throw new Error("fail delete");
+                    }
+                },
+                { id: "m3", delete: async () => { deletedIds.push("m3"); } }
+            ],
+            { batchSize: 2, delayMs: 25, deadlineMs: fakeNow + 10 }
+        );
+        assert.equal(res.deleted, 1);
+        assert.equal(res.failed, 1);
+        assert.equal(res.timedOut, true);
+        assert.deepEqual(deletedIds, ["m1", "m2"]);
+    } finally {
+        Date.now = origNow;
+    }
 });
 
 test("moderation handleClear reports failed count in success webhook when partial deletion occurs", async () => {
