@@ -1087,6 +1087,40 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             const selectComp = restoredPayload?.components?.[0]?.components?.[0];
             const selectOptions = selectComp?.toJSON?.()?.options || selectComp?.data?.options || [];
             assert.equal(selectOptions.find(opt => opt.default)?.value, "ALL_TO_TARGET", "Launcher must be restored to saved mode");
+
+            // 1c. If a newer selection already saved a different mode before savePanel failed, stale restore is skipped
+            let supersededRestorePayload = null;
+            repo.savePanel = () => {
+                throw new Error("SQLite write locked");
+            };
+            const selectSuperseded = createMockInteraction({
+                customId: PANEL_IDS.SELECT_MODE,
+                channelId: chModeFail,
+                values: ["GUILD_TO_GUILD"],
+                message: { id: "msg_mode_fail", attachments: [] },
+                isStringSelectMenu: () => true,
+                update: async () => {
+                    // Simulate newer selection committing while interaction.update was in flight
+                    origSavePanel.call(repo, {
+                        messageId: "msg_mode_fail",
+                        channelId: chModeFail,
+                        guildId: "guild_jc_1",
+                        mode: "GUILD_TO_GUILD"
+                    });
+                },
+                editReply: async (payload) => { supersededRestorePayload = payload; }
+            });
+            await assert.rejects(() => handleJoinCampaignInteraction(selectSuperseded, {}), /SQLite write locked/);
+            assert.equal(supersededRestorePayload, null, "Superseded failed save must not restore stale mode over newer selection");
+            assert.equal(repo.findPanelByChannelId(chModeFail)?.mode, "GUILD_TO_GUILD");
+
+            // Restore chModeFail back to ALL_TO_TARGET for the mismatch check below
+            origSavePanel.call(repo, {
+                messageId: "msg_mode_fail",
+                channelId: chModeFail,
+                guildId: "guild_jc_1",
+                mode: "ALL_TO_TARGET"
+            });
         } finally {
             repo.savePanel = origSavePanel;
         }

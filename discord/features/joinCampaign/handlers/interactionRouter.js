@@ -75,7 +75,19 @@ function _isPanelPastLauncherPhase(panel) {
     );
 }
 
-async function _restoreLauncherAfterSaveFailure(interaction, existingPanel) {
+async function _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId) {
+    let latestPanel = existingPanel;
+    if (typeof repository?.findPanelByChannelId === "function") {
+        try {
+            latestPanel = repository.findPanelByChannelId(interaction.channelId);
+        } catch {
+            return;
+        }
+    }
+    if (latestPanel?.messageId && messageId && latestPanel.messageId !== messageId) return;
+    if (_isPanelPastLauncherPhase(latestPanel)) return;
+    if ((latestPanel?.mode ?? null) !== (existingPanel?.mode ?? null)) return;
+
     const fallbackMode = getMode(existingPanel?.mode);
     const restorePayload = buildLauncherPanelPayload({
         mode: fallbackMode,
@@ -141,7 +153,7 @@ async function _handleModeSelect(interaction, repository) {
                 lastStatusSummary: null
             });
         } catch (saveErr) {
-            await _restoreLauncherAfterSaveFailure(interaction, existingPanel);
+            await _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId);
             throw saveErr;
         }
     }
