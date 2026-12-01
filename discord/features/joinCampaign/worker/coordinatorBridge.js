@@ -60,11 +60,67 @@ function isCoordinatorBotQuarantined(tokenCoordinator, botToken) {
     }
 }
 
+function quarantineBotToken(tokenCoordinator, botToken, reason = "Bot authentication failed (401/50014)") {
+    if (!botToken || !tokenCoordinator?.quarantineToken) return;
+    try {
+        tokenCoordinator.setTokenType?.(botToken, "bot");
+        tokenCoordinator.quarantineToken(botToken, reason);
+    } catch {
+        // Best-effort coordinator quarantine on invalid bot token
+    }
+}
+
+async function awaitSharedBotBackoff({
+    ctx,
+    tokenCoordinator,
+    botToken,
+    sleepFn,
+    isStoppingFn,
+    abortSignal,
+    maxSliceMs = 15000
+}) {
+    while (true) {
+        const stopping = typeof isStoppingFn === "function" ? isStoppingFn() : Boolean(isStoppingFn);
+        if (stopping || abortSignal?.aborted || ctx?.isBotQuarantined || ctx?.isGuildFull) {
+            return true;
+        }
+        const effectiveBackoffUntil = Math.max(
+            ctx?.backoffUntil || 0,
+            getCoordinatorBackoffUntil(tokenCoordinator, botToken)
+        );
+        const remainingMs = effectiveBackoffUntil - Date.now();
+        if (remainingMs <= 0) {
+            return false;
+        }
+        await sleepFn(Math.min(remainingMs, maxSliceMs));
+    }
+}
+
+function isBotAuthFailureResponse(res) {
+    if (!res || res.ok) return false;
+    const numericCode = Number(res?.error?.code ?? res?.code);
+    if (numericCode === 50025) return false;
+    return res?.status === 401 || numericCode === 50014;
+}
+
+function handleBotAuthFailure(ctx, tokenCoordinator, botToken, res) {
+    const codeOrStatus = res?.error?.code ?? res?.code ?? res?.status;
+    ctx.consecutiveSuccesses = 0;
+    ctx.isBotQuarantined = true;
+    ctx.finalStatus = "FAILED";
+    ctx.statusReason = "โทเคนบอทไม่ถูกต้องหรือถูกเพิกถอน (401/50014) กรุณาตรวจสอบ BOT_TOKEN";
+    quarantineBotToken(tokenCoordinator, botToken, `joinCampaign bot auth failed (${codeOrStatus})`);
+}
+
 module.exports = {
     resolveBotToken,
     acquireCoordinatorActivity,
     releaseCoordinatorActivity,
     reportRateLimitToCoordinator,
     getCoordinatorBackoffUntil,
-    isCoordinatorBotQuarantined
+    isCoordinatorBotQuarantined,
+    quarantineBotToken,
+    isBotAuthFailureResponse,
+    handleBotAuthFailure,
+    awaitSharedBotBackoff
 };

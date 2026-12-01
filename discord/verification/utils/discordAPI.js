@@ -336,16 +336,17 @@ async function _awaitCoordinatorBotBackoff(headers, signal) {
     const botToken = _extractBotTokenFromHeaders(headers);
     if (!botToken) return;
     const coordinator = _getTokenCoordinatorSafe();
-    const backoffState = coordinator?.getTokenBackoffState?.(botToken);
-    const waitMs = Math.min(Number(backoffState?.remainingMs || 0), 15000);
-    if (waitMs > 0) {
-        await sleep(waitMs, signal);
+    while (!signal?.aborted) {
+        const remainingMs = Number(coordinator?.getTokenBackoffState?.(botToken)?.remainingMs || 0);
+        if (remainingMs <= 0) return;
+        await sleep(Math.min(remainingMs, 15000), signal);
     }
+    await sleep(0, signal);
 }
 
 function _reportBotRateLimitBackoff(headers, res, waitMs, subsystem = "discordAPI") {
     const botToken = _extractBotTokenFromHeaders(headers);
-    if (!botToken || !(waitMs > 0)) return;
+    if (!botToken || !Number.isFinite(waitMs) || waitMs <= 0) return;
     const coordinator = _getTokenCoordinatorSafe();
     if (!coordinator?.applyTokenBackoff) return;
     try {
@@ -356,6 +357,14 @@ function _reportBotRateLimitBackoff(headers, res, waitMs, subsystem = "discordAP
     } catch {
         // Best-effort rate-limit coordination with TokenCoordinator
     }
+}
+
+function _resolveHttpRetryDelay(res, attempt, attempts, headers, subsystem) {
+    const shouldRetry = shouldRetryResponse(res.status, attempt, attempts);
+    if (res.status !== 429 && !shouldRetry) return null;
+    const delayMs = calculateRetryDelay(res, attempt);
+    if (res.status === 429) _reportBotRateLimitBackoff(headers, res, delayMs, subsystem || "discordAPI");
+    return shouldRetry ? delayMs : null;
 }
 
 async function fetchWithRetry(pathAndSearch, options = {}) {
@@ -391,12 +400,9 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
                 signal: controller.signal
             });
 
-            if (shouldRetryResponse(res.status, attempt, attempts)) {
-                const delayMs = calculateRetryDelay(res, attempt);
-                if (res.status === 429) {
-                    _reportBotRateLimitBackoff(fetchOptions.headers, res, delayMs, subsystem || "discordAPI");
-                }
-                await sleep(delayMs, fetchOptions.signal);
+            const retryDelay = _resolveHttpRetryDelay(res, attempt, attempts, fetchOptions.headers, subsystem);
+            if (retryDelay !== null) {
+                await sleep(retryDelay, fetchOptions.signal);
                 return attemptRequest(attempt + 1);
             }
 
@@ -1067,86 +1073,48 @@ function validateBotCanUseChannel({ botMember, roles, channel }) {
    Guild Join / Role
 ============================================================================= */
 
-async function addMemberToGuild(guildId, userId, accessToken, options = {}) {
-    if (!guildId || !userId || !accessToken) {
-        return {
-            ok: false,
-            status: 400,
-            error: "Missing guildId/userId/accessToken"
-        };
-    }
-
-    if (!hasBotToken()) {
-        return {
-            ok: false,
-            status: 500,
-            error: "Missing bot token"
-        };
-    }
-
+function _buildGuildJoinRequest(guildId, userId, accessToken, options = {}) {
     const callerManaged = Boolean(options?.callerManagedRetry);
-    const retries = callerManaged ? 1 : (Number(options?.retries) || 3);
-
-    const headers = {
-        Authorization: `Bot ${getBotToken()}`,
-        "Content-Type": "application/json",
-        "X-Audit-Log-Reason": encodeURIComponent(options?.auditReason || "OAuth2 Verification guilds.join")
-    };
-
-    const bodyObj = {
-        access_token: accessToken
-    };
-    let roleList = [];
-    if (Array.isArray(options)) {
-        roleList = options;
-    } else if (Array.isArray(options?.roles)) {
-        roleList = options.roles;
-    }
-    if (roleList.length > 0) {
-        bodyObj.roles = roleList;
-    }
-
-    let res;
-    try {
-        res = await fetchWithRetry(`/guilds/${guildId}/members/${userId}`, {
+    const roleList = Array.isArray(options) ? options : (Array.isArray(options?.roles) ? options.roles : []);
+    const bodyObj = roleList.length > 0 ? { access_token: accessToken, roles: roleList } : { access_token: accessToken };
+    return {
+        callerManaged,
+        path: `/guilds/${guildId}/members/${userId}`,
+        fetchOpts: {
             method: "PUT",
-            headers,
+            headers: botHeaders({ "Content-Type": "application/json", "X-Audit-Log-Reason": encodeURIComponent(options?.auditReason || "OAuth2 Verification guilds.join") }),
             body: JSON.stringify(bodyObj),
-            retries,
+            retries: callerManaged ? 1 : (Number(options?.retries) || 3),
             callerManagedRetry: callerManaged,
             subsystem: options?.subsystem || "joinCampaign",
             timeoutMs: options?.timeoutMs || 10000,
             signal: options?.signal
-        });
-    } catch (err) {
-        if (callerManaged) {
-            return {
-                ok: false,
-                status: Number(err?.status) || 0,
-                error: err,
-                retryable: err?.retryable !== false
-            };
         }
-        throw err;
+    };
+}
+
+async function addMemberToGuild(guildId, userId, accessToken, options = {}) {
+    if (!guildId || !userId || !accessToken) {
+        return { ok: false, status: 400, error: "Missing guildId/userId/accessToken" };
+    }
+    if (!hasBotToken()) {
+        return { ok: false, status: 500, error: "Missing bot token" };
+    }
+
+    const { callerManaged, path, fetchOpts } = _buildGuildJoinRequest(guildId, userId, accessToken, options);
+    let res;
+    try {
+        res = await fetchWithRetry(path, fetchOpts);
+    } catch (err) {
+        if (!callerManaged) throw err;
+        return { ok: false, status: Number(err?.status) || 0, error: err, retryable: err?.retryable !== false };
     }
 
     if (res.status === 201 || res.status === 204) {
-        return {
-            ok: true,
-            status: res.status
-        };
+        return { ok: true, status: res.status };
     }
-
     const error = await readError(res);
-    const retryAfter = parseRetryAfterMs(res, error);
-
-    return {
-        ok: false,
-        status: res.status,
-        retryAfter,
-        headers: res.headers,
-        error
-    };
+    return { ok: false, status: res.status, retryAfter: parseRetryAfterMs(res, error), headers: res.headers, error };
 }
 
 async function addRoleToMember(guildId, userId, roleId) {

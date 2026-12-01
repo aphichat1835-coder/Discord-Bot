@@ -466,4 +466,99 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         assert.equal(metrics.totalJoined, 100);
         assert.equal(metrics.successRatePercent, 83.3);
     });
+
+    await t.test("11. CodeRabbit #1 & #2: retryable confirm preserves button and modal submit never saves deleted panel row", async () => {
+        const repo = database.repositories.joinCampaign;
+        const channelId = `chan_stale_${Date.now()}`;
+        repo.savePanel({
+            messageId: "msg_M2_current",
+            channelId,
+            guildId: "guild_jc_1",
+            mode: "ALL_TO_TARGET"
+        });
+
+        let syncedMessageId = null;
+        const mockTargetGuild = {
+            id: "999888777666555444",
+            name: "Target Server",
+            memberCount: 5,
+            members: {
+                me: { permissions: { has: () => true } },
+                fetch: async () => new Map()
+            }
+        };
+        const mockClient = {
+            channels: {
+                fetch: async () => ({
+                    messages: {
+                        fetch: async (msgId) => {
+                            syncedMessageId = msgId;
+                            return { edit: async () => {} };
+                        }
+                    }
+                })
+            },
+            guilds: {
+                cache: new Map([["999888777666555444", mockTargetGuild]]),
+                fetch: async () => mockTargetGuild
+            }
+        };
+
+        // Modal originated from older deleted M1 must update M2 and never create a row for M1
+        const modalFromDeletedM1 = createMockInteraction({
+            customId: `${CUSTOM_IDS.MODAL_SETUP_PREFIX}ALL_TO_TARGET`,
+            channelId,
+            message: { id: "msg_M1_deleted" },
+            isModalSubmit: () => true,
+            fields: {
+                getTextInputValue: (field) => field === CUSTOM_IDS.FIELD_TARGET ? "999888777666555444" : ""
+            }
+        });
+        await handleModalSubmit(modalFromDeletedM1, mockClient);
+        assert.equal(syncedMessageId, "msg_M2_current");
+        assert.equal(repo.findPanelByMessageId("msg_M1_deleted"), null);
+        assert.equal(repo.findPanelByChannelId(channelId)?.messageId, "msg_M2_current");
+
+        // CodeRabbit #1: Transient refresh failure on confirm preserves confirm button for retry
+        let failFetch = false;
+        mockTargetGuild.members.fetch = async () => {
+            if (failFetch) throw new Error("temporary fetch timeout");
+            return new Map();
+        };
+        const { getMode } = require("../features/joinCampaign/modes/modeRegistry");
+        const stageRes = await joinCampaignService.stageCampaign({
+            client: mockClient,
+            repository: repo,
+            mode: getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId: "999888777666555444" },
+            requestedAmount: 1,
+            startedByUserId: ownerId,
+            channelId
+        });
+        assert.equal(stageRes.ok, true);
+
+        failFetch = true;
+        const confirmFailRetryable = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageRes.stageId}`,
+            channelId,
+            isButton: () => true
+        });
+        await handleJoinCampaignInteraction(confirmFailRetryable, mockClient);
+        assert.equal(confirmFailRetryable.editReplyPayload.components.length, 1, "Retryable failure must preserve confirm button");
+        assert.equal(
+            confirmFailRetryable.editReplyPayload.components[0].components[0].data.custom_id,
+            `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageRes.stageId}`
+        );
+
+        // Retry with same preserved button succeeds once network recovers
+        failFetch = false;
+        const confirmRetrySuccess = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageRes.stageId}`,
+            channelId,
+            isButton: () => true
+        });
+        await handleJoinCampaignInteraction(confirmRetrySuccess, mockClient);
+        assert.match(confirmRetrySuccess.editReplyPayload.content, /เริ่มดึงสมาชิก/);
+        await campaignWorker.waitForCompletion();
+    });
 });

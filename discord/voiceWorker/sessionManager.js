@@ -1723,7 +1723,8 @@ async function setSetting(key, value) {
 }
 
 async function getSetting(key, fallback = null) {
-    if (!dbConnected) return fallback;
+    const cachedOrFallback = () => (shouldCacheSettingKey(key) && settingsCache.has(key) ? settingsCache.get(key) : fallback);
+    if (!dbConnected) return cachedOrFallback();
 
     try {
         const doc = await BotSettingsModel.findOne({ key });
@@ -1733,7 +1734,7 @@ async function getSetting(key, fallback = null) {
     } catch (err) {
         console.error(`[DATABASE] ❌ Failed to get setting ${key}: ${err.message}`);
         systemMetrics.increment("errors");
-        return fallback;
+        return cachedOrFallback();
     }
 }
 
@@ -2119,6 +2120,8 @@ module.exports = {
         isRetiredEnterpriseAuditSetting,
         boundedLimit,
         numberEnv,
+        setSettingCacheForTest: (key, value) => settingsCache.set(key, value),
+        clearSettingCacheForTest: (key) => (key === undefined ? settingsCache.clear() : settingsCache.delete(key)),
         resetDbAlertState: () => { lastConnectionLostAlertAt = 0; }
     }
 };

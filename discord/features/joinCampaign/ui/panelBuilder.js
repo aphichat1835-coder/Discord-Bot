@@ -103,11 +103,12 @@ function _buildLauncherActionRow() {
 
 function buildLauncherPanelPayload({
     mode,
-    includeFiles = false
+    includeFiles = false,
+    allowAttachmentReference = true
 } = {}) {
     const primaryOwnerId = getPrimaryOwnerId(process.env, config) || config.system?.ownerId || "661415152146710558";
     const bannerPath = getJoinPanelBannerPath();
-    const hasAttachment = Boolean(bannerPath);
+    const hasAttachment = Boolean(bannerPath) && Boolean(includeFiles || allowAttachmentReference);
 
     const embed = _buildLauncherEmbed({ primaryOwnerId, hasAttachment });
     const selectRow = _buildModeSelectRow(mode, false);
@@ -218,10 +219,43 @@ function buildPanelPayload({
     return payload;
 }
 
+function findPanelForJob(repository, job) {
+    if (job.startedByChannelId && repository.findPanelByChannelId) {
+        const panel = repository.findPanelByChannelId(job.startedByChannelId);
+        if (panel) return panel;
+    }
+    return repository.findPanelByActiveJobId ? repository.findPanelByActiveJobId(job.id) : null;
+}
+
+async function syncFinishedPanelMessage({ client, panel, job, mode, readyCount, liveJob, summaryText, targetGuildName }) {
+    const channel = await client.channels.fetch(panel.channelId).catch(() => null);
+    if (!channel) return;
+    const message = await channel.messages.fetch(panel.messageId).catch(() => null);
+    if (!message) return;
+
+    const cachedSource = panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null;
+    const payload = buildPanelPayload({
+        mode,
+        panelState: {
+            ...panel,
+            activeJobId: liveJob ? job.id : null,
+            lastReadyCount: readyCount,
+            lastStatusSummary: summaryText
+        },
+        readyCount,
+        liveJob,
+        sourceGuildName: job.sourceGuildName || cachedSource || null,
+        targetGuildName
+    });
+    await message.edit(payload).catch(() => {});
+}
+
 module.exports = {
     IDS,
     JOIN_PANEL_BANNER_ATTACHMENT_NAME,
     getJoinPanelBannerPath,
     buildLauncherPanelPayload,
-    buildPanelPayload
+    buildPanelPayload,
+    findPanelForJob,
+    syncFinishedPanelMessage
 };

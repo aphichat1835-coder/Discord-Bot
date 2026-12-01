@@ -5,12 +5,11 @@ const discordApi = require("../../../verification/utils/discordAPI");
 const oauthTokenManager = require("../../../tokens/oauthTokenManager");
 const defaultTokenCoordinator = require("../../../tokens/tokenCoordinator");
 const { getJoinCampaignConfig } = require("../config");
-const { sendBatchLog, sendFinalSummaryEmbed, sanitizeUserFacingError } = require("./batchLogger");
+const { sendBatchLog, sendFinalSummaryEmbed, sanitizeUserFacingError, dispatchSystemicAlert } = require("./batchLogger");
 const { getMode } = require("../modes/modeRegistry");
 const { streamCandidates } = require("../services/candidateQueryService");
-const { buildPanelPayload } = require("../ui/panelBuilder");
-const { countEligibleCandidates } = require("../services/candidateQueryService");
-const { getLiveTargetMemberIds } = require("../services/preflightService");
+const { buildPanelPayload, findPanelForJob, syncFinishedPanelMessage } = require("../ui/panelBuilder");
+const { getLiveTargetMemberIds, resolveTargetGuildFreshReadyCount } = require("../services/preflightService");
 const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../../../core/webhooks");
 const { buildDiscordGuildUrl, buildDiscordChannelUrl, formatBlueLink } = require("../../../core/webhookFormatters");
 const { determineFinalStatus, formatFinalStatusSummary } = require("./statusHelpers");
@@ -19,62 +18,15 @@ const {
     acquireCoordinatorActivity,
     releaseCoordinatorActivity,
     reportRateLimitToCoordinator,
-    getCoordinatorBackoffUntil,
-    isCoordinatorBotQuarantined
+    isCoordinatorBotQuarantined,
+    isBotAuthFailureResponse,
+    handleBotAuthFailure,
+    awaitSharedBotBackoff
 } = require("./coordinatorBridge");
-
-function dispatchSystemicAlert({ code, title, description, error, details = {} }) {
-    try {
-        const { sendWebhookEvent } = require("../../../core/webhooks");
-        if (typeof sendWebhookEvent === "function") {
-            Promise.resolve(sendWebhookEvent({
-                category: "CAMPAIGN",
-                severity: "CRITICAL",
-                actionRequired: true,
-                code: code || "join_campaign.systemic_error",
-                title: title || "Join Campaign Systemic Error",
-                description: description || error?.message || "Join campaign error",
-                fields: Object.entries(details).map(([name, value]) => ({
-                    name,
-                    value: String(value),
-                    inline: true
-                }))
-            })).catch(() => {});
-        }
-    } catch (err) {
-        // Best-effort alert notification; log warning and swallow errors to prevent cascading failures
-        console.warn(`[JoinCampaign] ⚠️ Failed to dispatch systemic alert (${code}): ${err?.message}`);
-    }
-}
 
 function randomJitter(minMs = 100, maxMs = 500) {
     if (minMs >= maxMs) return minMs;
     return crypto.randomInt(minMs, maxMs + 1);
-}
-
-async function resolveTargetGuildFreshReadyCount({ client, job, mode, tokenManager, fallbackCount }) {
-    try {
-        let targetGuild = client.guilds.cache.get(String(job.targetGuildId));
-        if (!targetGuild && client.guilds?.fetch) {
-            targetGuild = await client.guilds.fetch(String(job.targetGuildId)).catch(() => null);
-        }
-        if (!targetGuild) return fallbackCount;
-
-        const liveMemberIds = await getLiveTargetMemberIds(targetGuild);
-        return await countEligibleCandidates({
-            mode,
-            baseConfig: {
-                sourceGuildId: job.sourceGuildId,
-                targetGuildId: job.targetGuildId
-            },
-            tokenManager,
-            targetMemberIds: liveMemberIds
-        });
-    } catch (err) {
-        // Ignored: If member check failed, retain previous count to avoid presenting inflated numbers
-        console.warn(`[JoinCampaign] ⚠️ Failed to resolve fresh ready count for guild ${job.targetGuildId}: ${err?.message}`);
-        return fallbackCount;
-    }
 }
 
 function _startLeaseHeartbeat(repository, jobId, userId, currentlyProcessingUsers) {
@@ -372,6 +324,25 @@ class CampaignWorker {
         }
     }
 
+    _waitForBotBackoff(ctx, tokenCoordinator, botToken) {
+        return awaitSharedBotBackoff({
+            ctx,
+            tokenCoordinator,
+            botToken,
+            sleepFn: (ms) => this._interruptibleSleep(ms),
+            isStoppingFn: () => this._isStopping,
+            abortSignal: this._abortController?.signal
+        });
+    }
+
+    async _requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome) {
+        if (processedUserIds) {
+            processedUserIds.delete(userId);
+            ctx.processedCount = processedUserIds.size;
+        }
+        await recordItemOutcome({ userId, status: "requeue_pending" });
+    }
+
     async _handleMemberAddResponse({
         res,
         userId,
@@ -379,6 +350,7 @@ class CampaignWorker {
         config,
         minConcurrency,
         maxConcurrency,
+        processedUserIds,
         rateLimitRetries,
         networkRetries,
         recordItemOutcome,
@@ -387,6 +359,11 @@ class CampaignWorker {
     }) {
         const status = res?.status;
         const discordCode = res?.error?.code ?? res?.code;
+        if (isBotAuthFailureResponse(res)) {
+            handleBotAuthFailure(ctx, tokenCoordinator, botToken, res);
+            await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
+            return;
+        }
 
         if (status === 204) {
             await recordItemOutcome({ userId, status: "already_member" });
@@ -435,6 +412,43 @@ class CampaignWorker {
         }
     }
 
+    _isAbortResponse(res) {
+        return Boolean(this._isStopping && (res?.error?.name === "AbortError" || this._abortController?.signal?.aborted));
+    }
+
+    async _retryAfterOAuthRefresh({
+        userId,
+        itemTokenField,
+        res,
+        tokenManager,
+        discord,
+        tokenCoordinator,
+        botToken,
+        config,
+        targetGuildId,
+        requestedQuota,
+        ctx,
+        processedUserIds,
+        recordItemOutcome
+    }) {
+        const refreshed = await _resolveCandidateAccessToken(tokenManager, userId, itemTokenField, config, this._abortController?.signal, () => this._isStopping, true);
+        if (refreshed.aborted) return { done: true };
+        if (!refreshed.ok) return { done: false, res };
+
+        if (await this._waitForBotBackoff(ctx, tokenCoordinator, botToken)) {
+            if (!this._isStopping && !this._abortController?.signal?.aborted) {
+                await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
+            }
+            return { done: true };
+        }
+        if (ctx.joinedCount >= requestedQuota) {
+            await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
+            return { done: true };
+        }
+        const retryRes = await this._performGuildAdd(discord, targetGuildId, userId, refreshed.accessToken);
+        return { done: this._isAbortResponse(retryRes), res: retryRes };
+    }
+
     async _executeCandidateJoinWorkflow({
         item,
         tokenManager,
@@ -469,27 +483,20 @@ class CampaignWorker {
         }
 
         if (ctx.joinedCount >= requestedQuota) {
-            processedUserIds.delete(userId);
-            ctx.processedCount = processedUserIds.size;
-            await recordItemOutcome({ userId, status: "requeue_pending" });
+            await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
             return;
         }
 
         let res = await this._performGuildAdd(discord, targetGuildId, userId, tokenRes.accessToken);
-        if (this._isStopping && (res?.error?.name === "AbortError" || this._abortController?.signal?.aborted)) {
-            return;
-        }
+        if (this._isAbortResponse(res)) return;
 
-        const resCode = res?.error?.code ?? res?.code;
-        if (!res?.ok && (res?.status === 401 || resCode === 50025)) {
-            const refreshed = await _resolveCandidateAccessToken(tokenManager, userId, itemTokenField, config, this._abortController?.signal, () => this._isStopping, true);
-            if (refreshed.aborted) return;
-            if (refreshed.ok) {
-                res = await this._performGuildAdd(discord, targetGuildId, userId, refreshed.accessToken);
-                if (this._isStopping && (res?.error?.name === "AbortError" || this._abortController?.signal?.aborted)) {
-                    return;
-                }
-            }
+        if (!res?.ok && Number(res?.error?.code ?? res?.code) === 50025) {
+            const retry = await this._retryAfterOAuthRefresh({
+                userId, itemTokenField, res, tokenManager, discord, tokenCoordinator,
+                botToken, config, targetGuildId, requestedQuota, ctx, processedUserIds, recordItemOutcome
+            });
+            if (retry.done) return;
+            res = retry.res;
         }
 
         await this._handleMemberAddResponse({
@@ -499,6 +506,7 @@ class CampaignWorker {
             config,
             minConcurrency,
             maxConcurrency,
+            processedUserIds,
             rateLimitRetries,
             networkRetries,
             recordItemOutcome,
@@ -724,126 +732,84 @@ class CampaignWorker {
         }
     }
 
-    async _runWorkerLoop(params) {
+    _shouldStopWorkerLoop(ctx, requestedQuota, tokenCoordinator, botToken) {
+        if (this._isStopping || ctx.joinedCount >= requestedQuota) return true;
+        if (ctx.isGuildFull) {
+            ctx.finalStatus = "SERVER_FULL";
+            ctx.statusReason = "เซิร์ฟเวอร์ปลายทางมีสมาชิกเต็มแล้ว";
+            return true;
+        }
+        if (ctx.isBotQuarantined || isCoordinatorBotQuarantined(tokenCoordinator, botToken)) {
+            ctx.isBotQuarantined = true;
+            ctx.finalStatus = "FAILED";
+            ctx.statusReason = ctx.statusReason || "โทเคนบอทถูกกักกันชั่วคราว (Quarantined) เนื่องจากสิทธิ์ไม่ถูกต้องหรือหมดอายุ";
+            return true;
+        }
+        return false;
+    }
+
+    _waitForTaskSlot(activeTasks) {
+        if (activeTasks.size > 0) return Promise.race(activeTasks);
+        return this._interruptibleSleep(25);
+    }
+
+    async _handleNoClaimedItem({ activeTasks, ctx, repository, jobId }) {
+        if (activeTasks.size > 0) {
+            await Promise.race(activeTasks);
+            return false;
+        }
+        const hasPendingItems = repository.countPendingItems ? repository.countPendingItems(jobId, "all") > 0 : false;
+        if (!ctx.streamExhausted || hasPendingItems) {
+            await this._interruptibleSleep(200);
+            return false;
+        }
+        ctx.finalStatus = ctx.joinedCount > 0 ? "PARTIAL" : "FAILED";
+        if (ctx.joinedCount === 0 && !ctx.statusReason) {
+            ctx.statusReason = "ไม่สามารถดึงสมาชิกเข้าเซิร์ฟเวอร์ได้ตามเป้าหมาย (ไม่มีสมาชิกที่พร้อมดึงหรือเกิดข้อผิดพลาด)";
+        }
+        return true;
+    }
+
+    async _runWorkerStep(params) {
         const {
-            candidateStream,
-            repository,
-            job,
-            seenUsers,
-            ctx,
-            activeTasks,
-            currentlyProcessingUsers,
-            requestedQuota,
-            tokenManager,
-            discord,
-            tokenCoordinator,
-            botToken,
-            config,
-            targetGuildId,
-            minConcurrency,
-            maxConcurrency,
-            targetMemberIds,
-            processedUserIds,
-            rateLimitRetries,
-            networkRetries,
-            recordItemOutcome,
-            checkpointJobCounters
+            candidateStream, repository, job, seenUsers, ctx, activeTasks, currentlyProcessingUsers,
+            requestedQuota, tokenCoordinator, botToken
         } = params;
 
-        const shouldStopWorker = () => {
-            if (this._isStopping || ctx.joinedCount >= requestedQuota) {
-                return true;
-            }
-            if (ctx.isGuildFull) {
-                ctx.finalStatus = "SERVER_FULL";
-                ctx.statusReason = "เซิร์ฟเวอร์ปลายทางมีสมาชิกเต็มแล้ว";
-                return true;
-            }
-            if (isCoordinatorBotQuarantined(tokenCoordinator, botToken)) {
-                ctx.isBotQuarantined = true;
-                ctx.finalStatus = "FAILED";
-                ctx.statusReason = "โทเคนบอทถูกกักกันชั่วคราว (Quarantined) เนื่องจากสิทธิ์ไม่ถูกต้องหรือหมดอายุ";
-                return true;
-            }
-            return false;
-        };
+        if (await this._waitForBotBackoff(ctx, tokenCoordinator, botToken)) return false;
+        if (this._shouldStopWorkerLoop(ctx, requestedQuota, tokenCoordinator, botToken)) return false;
 
-        while (!shouldStopWorker()) {
-            const effectiveBackoffUntil = Math.max(
-                ctx.backoffUntil || 0,
-                getCoordinatorBackoffUntil(tokenCoordinator, botToken)
-            );
-            const now = Date.now();
-            if (now < effectiveBackoffUntil) {
-                await this._interruptibleSleep(effectiveBackoffUntil - now);
-                continue;
-            }
+        await this._refillCandidateQueue({ candidateStream, repository, jobId: job.id, seenUsers, ctx });
+        if (this._shouldStopWorkerLoop(ctx, requestedQuota, tokenCoordinator, botToken)) return false;
 
-            await this._refillCandidateQueue({
-                candidateStream,
-                repository,
-                jobId: job.id,
-                seenUsers,
-                ctx
-            });
+        const remainingSlots = requestedQuota - (ctx.joinedCount + ctx.inFlightJoins);
+        if (remainingSlots <= 0 || activeTasks.size >= ctx.currentConcurrency) {
+            await this._waitForTaskSlot(activeTasks);
+            return true;
+        }
 
-            const remainingSlots = requestedQuota - (ctx.joinedCount + ctx.inFlightJoins);
-            if (remainingSlots <= 0 || activeTasks.size >= ctx.currentConcurrency) {
-                await Promise.race(activeTasks);
-                continue;
-            }
+        const item = repository.claimNextPendingItem(job.id, 120000);
+        if (!item) {
+            return !(await this._handleNoClaimedItem({ activeTasks, ctx, repository, jobId: job.id }));
+        }
 
-            const item = repository.claimNextPendingItem(job.id, 120000);
-            if (!item) {
-                if (activeTasks.size > 0) {
-                    await Promise.race(activeTasks);
-                    continue;
-                }
-                const hasPendingItems = repository.countPendingItems ? repository.countPendingItems(job.id, "all") > 0 : false;
-                if (ctx.streamExhausted && !hasPendingItems) {
-                    ctx.finalStatus = ctx.joinedCount > 0 ? "PARTIAL" : "FAILED";
-                    if (ctx.joinedCount === 0 && !ctx.statusReason) {
-                        ctx.statusReason = "ไม่สามารถดึงสมาชิกเข้าเซิร์ฟเวอร์ได้ตามเป้าหมาย (ไม่มีสมาชิกที่พร้อมดึงหรือเกิดข้อผิดพลาด)";
-                    }
-                    return;
-                }
-                await this._interruptibleSleep(200);
-                continue;
-            }
+        if (currentlyProcessingUsers.has(item.userId)) {
+            repository.renewItemLease?.(job.id, item.userId, 60000);
+            await this._interruptibleSleep(50);
+            return true;
+        }
 
-            if (currentlyProcessingUsers.has(item.userId)) {
-                if (typeof repository.renewItemLease === "function") {
-                    repository.renewItemLease(job.id, item.userId, 60000);
-                }
-                await this._interruptibleSleep(50);
-                continue;
-            }
+        this._spawnCandidateTask({ ...params, item });
+        await new Promise(resolve => setImmediate(resolve));
+        return true;
+    }
 
-            this._spawnCandidateTask({
-                item,
-                job,
-                repository,
-                tokenManager,
-                discord,
-                tokenCoordinator,
-                botToken,
-                config,
-                targetGuildId,
-                requestedQuota,
-                minConcurrency,
-                maxConcurrency,
-                ctx,
-                targetMemberIds,
-                processedUserIds,
-                currentlyProcessingUsers,
-                rateLimitRetries,
-                networkRetries,
-                recordItemOutcome,
-                checkpointJobCounters,
-                activeTasks
-            });
-
-            await new Promise(resolve => setImmediate(resolve));
+    async _runWorkerLoop(params) {
+        const { ctx, requestedQuota, tokenCoordinator, botToken } = params;
+        while (!this._shouldStopWorkerLoop(ctx, requestedQuota, tokenCoordinator, botToken)) {
+            // Sequential worker control loop intentionally awaits one poll/dispatch step per iteration
+            const shouldContinue = await this._runWorkerStep(params); // NOSONAR
+            if (!shouldContinue) break;
         }
     }
 
@@ -1152,22 +1118,13 @@ class CampaignWorker {
         try {
             const summaryText = formatFinalStatusSummary({ finalStatus, joinedCount, alreadyCount, failedCount });
             const isInterrupted = finalStatus === "INTERRUPTED";
-            const targetChannelId = job.startedByChannelId || "";
-            let panel = (targetChannelId && repository.findPanelByChannelId) ? repository.findPanelByChannelId(targetChannelId) : null;
-            if (!panel && repository.findPanelByActiveJobId) {
-                panel = repository.findPanelByActiveJobId(job.id);
-            }
+            const panel = findPanelForJob(repository, job);
             if (!panel) return;
 
+            const fallbackCount = panel.lastReadyCount ?? null;
             const freshReadyCount = isInterrupted
-                ? (panel?.lastReadyCount ?? null)
-                : await resolveTargetGuildFreshReadyCount({
-                    client,
-                    job,
-                    mode,
-                    tokenManager,
-                    fallbackCount: panel?.lastReadyCount ?? null
-                });
+                ? fallbackCount
+                : await resolveTargetGuildFreshReadyCount({ client, job, mode, tokenManager, fallbackCount });
 
             const nextActiveJobId = isInterrupted ? job.id : null;
             const nextLiveJob = isInterrupted ? {
@@ -1184,29 +1141,16 @@ class CampaignWorker {
                 lastStatusSummary: summaryText
             });
 
-            const channel = await client.channels.fetch(panel.channelId).catch(() => null);
-            if (channel) {
-                const message = await channel.messages.fetch(panel.messageId).catch(() => null);
-                if (message) {
-                    const sourceGuildName = job.sourceGuildName ||
-                        (panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null) ||
-                        null;
-                    const payload = buildPanelPayload({
-                        mode,
-                        panelState: {
-                            ...panel,
-                            activeJobId: nextActiveJobId,
-                            lastReadyCount: freshReadyCount,
-                            lastStatusSummary: summaryText
-                        },
-                        readyCount: freshReadyCount,
-                        liveJob: nextLiveJob,
-                        sourceGuildName,
-                        targetGuildName
-                    });
-                    await message.edit(payload).catch(() => {});
-                }
-            }
+            await syncFinishedPanelMessage({
+                client,
+                panel,
+                job,
+                mode,
+                readyCount: freshReadyCount,
+                liveJob: nextLiveJob,
+                summaryText,
+                targetGuildName
+            });
         } catch (err) {
             // Ignore failure during finish panel update
         }

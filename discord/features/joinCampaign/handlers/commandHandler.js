@@ -82,7 +82,8 @@ async function _sendLauncherReply(interaction, mode) {
         if (payloadWithFiles.files && isMissingPerm) {
             const fallbackPayload = buildLauncherPanelPayload({
                 mode,
-                includeFiles: false
+                includeFiles: false,
+                allowAttachmentReference: false
             });
             return _dispatchLauncherPayload(interaction, fallbackPayload);
         }

@@ -222,10 +222,16 @@ class JoinCampaignService {
     async _refreshCampaignStartSnapshot({ client, preflight, mode, tokenManager }) {
         try {
             const refreshRes = await refreshLiveTargetAndCount({ client, preflight, mode, tokenManager });
-            if (!refreshRes.ok) return refreshRes;
+            if (!refreshRes.ok) {
+                return {
+                    ...refreshRes,
+                    retryable: refreshRes.retryable ?? true
+                };
+            }
             if (refreshRes.readyCount === 0) {
                 return {
                     ok: false,
+                    retryable: false,
                     error: "ไม่พบสมาชิกที่พร้อมดึงเข้าเซิร์ฟเวอร์ในขณะนี้ (หรือทุกคนอยู่ในเซิร์ฟเวอร์เรียบร้อยแล้ว)"
                 };
             }
@@ -234,6 +240,7 @@ class JoinCampaignService {
             const sanitizedMsg = sanitizeUserFacingError(err?.message || "เกิดข้อผิดพลาดในการเชื่อมต่อ");
             return {
                 ok: false,
+                retryable: true,
                 error: `ไม่สามารถตรวจสอบรายชื่อสมาชิกปัจจุบันของเซิร์ฟเวอร์ปลายทางได้: ${sanitizedMsg}`
             };
         }
@@ -325,6 +332,7 @@ class JoinCampaignService {
         if (confirmingStageIds.has(stageId)) {
             return {
                 ok: false,
+                retryable: true,
                 error: "กำลังตรวจสอบและเริ่มงานชุดนี้ กรุณารอสักครู่ครับ"
             };
         }
@@ -333,6 +341,7 @@ class JoinCampaignService {
         if (!session) {
             return {
                 ok: false,
+                retryable: false,
                 error: "ข้อมูลการเตรียมงานหมดอายุแล้ว กรุณากดเริ่มงานใหม่อีกครั้งนะครับ"
             };
         }
@@ -342,6 +351,7 @@ class JoinCampaignService {
             if (this.isRunning || _hasActiveSqlJob(repository)) {
                 return {
                     ok: false,
+                    retryable: true,
                     error: "ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จก่อนนะครับ"
                 };
             }

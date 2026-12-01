@@ -483,44 +483,49 @@ async function forceReconnectSession(sessionId, deps = {}) {
     }
 }
 
+async function _resolveIdleMaxTimeoutMs(deps = {}) {
+    const getCachedSetting = deps.getCachedSetting
+        || (!deps.getSetting && typeof sessionManager.getCachedSetting === "function"
+            ? sessionManager.getCachedSetting.bind(sessionManager)
+            : null);
+    const cachedHrs = getCachedSetting ? getCachedSetting("idleTimeoutHrs", undefined) : undefined;
+    const getSetting = deps.getSetting || sessionManager.getSetting.bind(sessionManager);
+    const savedHrs = cachedHrs !== undefined
+        ? cachedHrs
+        : await getSetting("idleTimeoutHrs", null).catch(() => null);
+    const parsedHrs = Number.parseInt(savedHrs, 10);
+    return (savedHrs && parsedHrs > 0) ? parsedHrs * 3600000 : config.limits.idleTimeoutMs;
+}
+
+async function _stopIdleSessionEntry(stop, id, lastSeen, now) {
+    console.log(`[CLEANUP] 🧹 Session ${id} idle for ${Math.round((now - lastSeen) / 3600000)}h — shutting down.`);
+    try {
+        const stopped = await stop(id, { notifyReason: "idle" });
+        if (!stopped) {
+            console.warn(`[CLEANUP] ⚠️ Idle cleanup could not stop ${id}; session remains visible for review.`);
+        }
+    } catch (err) {
+        console.warn(`[CLEANUP] ⚠️ Error stopping idle session ${id}: ${err.message}`);
+    }
+}
+
 async function cleanupIdleSessions(deps = {}) {
     const shuttingDown = deps.isShuttingDown ? deps.isShuttingDown() : st.isShuttingDown;
     if (shuttingDown) return;
 
     const now = Date.now();
-    const getSetting = deps.getSetting || sessionManager.getSetting.bind(sessionManager);
-    const savedHrs = await getSetting("idleTimeoutHrs", null).catch(() => null);
-    const parsedHrs = Number.parseInt(savedHrs, 10);
-    const maxIdle = (savedHrs && parsedHrs > 0)
-        ? parsedHrs * 3600000
-        : config.limits.idleTimeoutMs;
+    const maxIdle = await _resolveIdleMaxTimeoutMs(deps);
     const getAllSessions = deps.getAllSessions || sessionManager.getAllSessions.bind(sessionManager);
-    const sessions = getAllSessions();
-
     const stop = deps.stopSession;
 
     const idleEntries = [];
-    for (const [id, session] of sessions) {
+    for (const [id, session] of getAllSessions()) {
         const lastSeen = session.lastActivity ?? session.startedAt;
-        if (now - lastSeen > maxIdle) {
-            idleEntries.push({ id, lastSeen });
-        }
+        if (now - lastSeen > maxIdle) idleEntries.push({ id, lastSeen });
     }
 
     if (stop && idleEntries.length > 0) {
-        await Promise.allSettled(
-            idleEntries.map(async ({ id, lastSeen }) => {
-                console.log(`[CLEANUP] 🧹 Session ${id} idle for ${Math.round((now - lastSeen) / 3600000)}h — shutting down.`);
-                try {
-                    const stopped = await stop(id, { notifyReason: "idle" });
-                    if (!stopped) {
-                        console.warn(`[CLEANUP] ⚠️ Idle cleanup could not stop ${id}; session remains visible for review.`);
-                    }
-                } catch (err) {
-                    console.warn(`[CLEANUP] ⚠️ Error stopping idle session ${id}: ${err.message}`);
-                }
-            })
-        );
+        await Promise.allSettled(idleEntries.map(({ id, lastSeen }) => _stopIdleSessionEntry(stop, id, lastSeen, now)));
     }
 }
 

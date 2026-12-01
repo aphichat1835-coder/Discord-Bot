@@ -71,9 +71,9 @@ async function _handleSetupModalSubmit(interaction, client, repository) {
         });
     }
 
-    // Find existing panel for this channel in SQLite
+    // Prefer the channel's current active panel in SQLite so a stale originating modal cannot re-save a deleted message
     const existingPanel = repository.findPanelByChannelId(interaction.channelId);
-    const messageId = interaction.message?.id || existingPanel?.messageId;
+    const messageId = existingPanel?.messageId || interaction.message?.id;
 
     const updatedPanelState = {
         messageId,

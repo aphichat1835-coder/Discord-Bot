@@ -470,3 +470,72 @@ test('Rate Limiter: getTokenBackoffState reports active deadline and clears afte
     assert.deepEqual(tokenCoordinator.getTokenBackoffState(token), { backoffUntil: 0, remainingMs: 0 });
 });
 
+test('DiscordAPI REST Coordination: loops until extended backoff expires and records 429 on final attempt', async () => {
+    const https = require('node:https');
+    const { EventEmitter } = require('node:events');
+    const discordAPI = require('../verification/utils/discordAPI');
+    const origHttpsRequest = https.request;
+    const origBotToken = process.env.BOT_TOKEN;
+    const origTokenManager = process.env.TOKEN_MANAGER;
+
+    const testBotToken = 'bot-rest-coord-test-token';
+    process.env.BOT_TOKEN = testBotToken;
+    delete process.env.TOKEN_MANAGER;
+
+    let reqSentAt = 0;
+    const mockResponses = [];
+    https.request = (_opts, cb) => {
+        const req = new EventEmitter();
+        req.write = () => {};
+        req.destroy = () => {};
+        req.end = () => {
+            reqSentAt = Date.now();
+            const next = mockResponses.shift() || { statusCode: 204, headers: {}, body: '' };
+            const res = new EventEmitter();
+            res.statusCode = next.statusCode;
+            res.headers = next.headers || {};
+            process.nextTick(() => {
+                cb(res);
+                if (next.body) res.emit('data', Buffer.from(next.body));
+                res.emit('end');
+            });
+        };
+        return req;
+    };
+
+    try {
+        // 1. Codex P2 + CodeRabbit #6: Extending backoff during wait forces _awaitCoordinatorBotBackoff to re-check & wait until deadline passes
+        tokenCoordinator.applyTokenBackoff(testBotToken, 60, { subsystem: 'test', reason: 'initial_429' });
+        setTimeout(() => {
+            tokenCoordinator.applyTokenBackoff(testBotToken, 120, { subsystem: 'test', reason: 'extended_429' });
+        }, 25);
+
+        mockResponses.push({ statusCode: 204, headers: {}, body: '' });
+        const startAt = Date.now();
+        const roleRes = await discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
+        assert.equal(roleRes.ok, true);
+        assert.ok(reqSentAt - startAt >= 120, `Request sent at +${reqSentAt - startAt}ms before extended backoff expired`);
+
+        tokenCoordinator.reset();
+
+        // 2. CodeRabbit #7: Final-attempt 429 (callerManagedRetry => retries=1) still records backoff into TokenCoordinator
+        mockResponses.push({
+            statusCode: 429,
+            headers: { 'retry-after': '0.5', 'x-ratelimit-scope': 'global' },
+            body: JSON.stringify({ message: 'Too Many Requests', retry_after: 0.5, global: true })
+        });
+        const final429Res = await discordAPI.addMemberToGuild('123456789012345678', '234567890123456789', 'user_oauth', {
+            callerManagedRetry: true
+        });
+        assert.equal(final429Res.status, 429);
+        const stateAfterFinal429 = tokenCoordinator.getTokenBackoffState(testBotToken);
+        assert.ok(stateAfterFinal429.remainingMs >= 300, `Expected final-attempt 429 backoff recorded, got ${stateAfterFinal429.remainingMs}ms`);
+    } finally {
+        https.request = origHttpsRequest;
+        tokenCoordinator.reset();
+        if (origBotToken === undefined) delete process.env.BOT_TOKEN;
+        else process.env.BOT_TOKEN = origBotToken;
+        if (origTokenManager !== undefined) process.env.TOKEN_MANAGER = origTokenManager;
+    }
+});
+

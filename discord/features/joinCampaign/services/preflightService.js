@@ -222,9 +222,35 @@ async function runPreflight({ client, mode, baseConfig = {}, webhookUrl = null, 
     };
 }
 
+async function resolveTargetGuildFreshReadyCount({ client, job, mode, tokenManager, fallbackCount }) {
+    try {
+        let targetGuild = client.guilds.cache.get(String(job.targetGuildId));
+        if (!targetGuild && client.guilds?.fetch) {
+            targetGuild = await client.guilds.fetch(String(job.targetGuildId)).catch(() => null);
+        }
+        if (!targetGuild) return fallbackCount;
+
+        const liveMemberIds = await getLiveTargetMemberIds(targetGuild);
+        return await countEligibleCandidates({
+            mode,
+            baseConfig: {
+                sourceGuildId: job.sourceGuildId,
+                targetGuildId: job.targetGuildId
+            },
+            tokenManager,
+            targetMemberIds: liveMemberIds
+        });
+    } catch (err) {
+        // Ignored: If member check failed, retain previous count to avoid presenting inflated numbers
+        console.warn(`[JoinCampaign] ⚠️ Failed to resolve fresh ready count for guild ${job.targetGuildId}: ${err?.message}`);
+        return fallbackCount;
+    }
+}
+
 module.exports = {
     isValidSnowflake,
     getLiveTargetMemberIds,
     validateGuildTargets,
-    runPreflight
+    runPreflight,
+    resolveTargetGuildFreshReadyCount
 };

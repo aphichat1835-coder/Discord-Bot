@@ -31,7 +31,19 @@ const { recoverPendingPrivacyDeletions } = require("./services/privacyDeletion")
 const RETENTION_CONFIG_SCAN_MAX = readFiniteInteger(process.env.RETENTION_CONFIG_SCAN_MAX, { fallback: 1000, min: 50, max: 10000 });
 const RETENTION_ERROR_MAX = readFiniteInteger(process.env.RETENTION_ERROR_MAX, { fallback: 50, min: 5, max: 1000 });
 const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
+const TRANSIENT_MAINTENANCE_ALERT_DEDUPE_MS = 6 * 60 * 60 * 1000;
+const TRANSIENT_MONGO_ERROR_PATTERN = /MongoServerSelectionError|MongoNetworkError|MongoPoolClearedError|socket disconnected|secure TLS|buffering timed out|Topology is closed|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND/i;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+function isTransientMongoMaintenanceError(err) {
+    const haystack = [
+        err?.name,
+        err?.code,
+        err?.message,
+        typeof err === "string" ? err : ""
+    ].filter(Boolean).join(" ");
+    return TRANSIENT_MONGO_ERROR_PATTERN.test(haystack);
+}
 
 let maintenanceTimer = null;
 let maintenanceClearInterval = clearInterval;
@@ -418,8 +430,12 @@ async function startVerificationRuntime(options = {}) {
                 } catch (err) {
                     lastError = safeError(err);
                     console.error("[VERIFICATION] maintenance failed:", lastError);
+                    const emitWebhookEvent = typeof options.sendWebhookEventFn === "function"
+                        ? options.sendWebhookEventFn
+                        : sendWebhookEvent;
+                    const transientMongo = isTransientMongoMaintenanceError(err);
                     try {
-                        await sendWebhookEvent({
+                        await emitWebhookEvent({
                             target: "ALERT",
                             severity: "ERROR",
                             category: "VERIFICATION",
@@ -427,12 +443,18 @@ async function startVerificationRuntime(options = {}) {
                             state: "OPEN",
                             title: "บำรุงรักษาระบบ Verify ไม่สำเร็จ",
                             description: `\`\`\`\n${lastError}\n\`\`\``,
-                            action: "ตรวจฐานข้อมูลและการเชื่อมต่อ Discord API",
+                            action: transientMongo
+                                ? "การเชื่อมต่อ MongoDB ขัดข้องชั่วคราว (จะแจ้งซ้ำเมื่อเกิน 6 ชม. หากยังไม่ฟื้น)"
+                                : "ตรวจฐานข้อมูลและการเชื่อมต่อ Discord API",
                             context: {
                                 "รหัส": String(err?.code || err?.name || "maintenance_error")
                             },
-                            dedupeKey: "verification-maintenance-failed",
-                            dedupeMs: 30 * 60 * 1000
+                            dedupeKey: transientMongo
+                                ? "verification-maintenance-failed-transient"
+                                : "verification-maintenance-failed",
+                            dedupeMs: transientMongo
+                                ? TRANSIENT_MAINTENANCE_ALERT_DEDUPE_MS
+                                : 30 * 60 * 1000
                         });
                     } catch {
                         // ignore webhook delivery failure in background maintenance
@@ -523,5 +545,6 @@ module.exports = {
     getVerificationDiagnostics,
     waitForMaintenanceIdle,
     retentionDays,
-    retentionFilters
+    retentionFilters,
+    isTransientMongoMaintenanceError
 };

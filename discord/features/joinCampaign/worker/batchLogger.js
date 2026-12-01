@@ -183,6 +183,52 @@ function sanitizeUserFacingError(reason) {
     return reason;
 }
 
+function _formatSummaryGuildLabel(guildName, guildId) {
+    return guildName ? `${guildName} (\`${guildId}\`)` : `\`${guildId}\``;
+}
+
+function _resolveSummaryStatusDisplay(finalStatus, targetLabel, statusReason) {
+    if (finalStatus === "INTERRUPTED") {
+        const statusEmoji = emoji.refresh || emoji.loading || "🔄";
+        return {
+            color: 0x5865F2,
+            title: `${statusEmoji} รายงานสถานะการดึงสมาชิก (หยุดชั่วคราวเพื่อรีสตาร์ต)`,
+            description: "ระบบหยุดทำงานชั่วคราวเนื่องจากบอทปิดระบบ (Graceful Shutdown) และจะกลับมาทำงานต่ออัตโนมัติเมื่อระบบเริ่มใหม่",
+            statusLabel: "หยุดชั่วคราว (รอทำต่ออัตโนมัติ)"
+        };
+    }
+    if (finalStatus === "PARTIAL") {
+        return {
+            color: 0xFEE75C,
+            title: `${emoji.boost} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เสร็จสิ้นบางส่วน)`,
+            description: `ดำเนินการดึงสมาชิกเข้าสู่ **${targetLabel}** เรียบร้อยแล้ว (สมาชิกที่พร้อมดึงในระบบหมดแล้ว)`,
+            statusLabel: "เสร็จสิ้นบางส่วน"
+        };
+    }
+    if (finalStatus === "SERVER_FULL") {
+        return {
+            color: 0xFEE75C,
+            title: `${emoji.alert} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เซิร์ฟเวอร์เต็ม)`,
+            description: "เซิร์ฟเวอร์ปลายทางมีสมาชิกถึงจำนวนสูงสุดแล้ว ระบบจึงหยุดทำงาน",
+            statusLabel: "หยุดทำงาน (เซิร์ฟเวอร์เต็ม)"
+        };
+    }
+    if (finalStatus === "FAILED") {
+        return {
+            color: 0xED4245,
+            title: `${emoji.error} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เกิดข้อผิดพลาด)`,
+            description: `การดึงสมาชิกหยุดชะงักเนื่องจาก: ${sanitizeUserFacingError(statusReason)}`,
+            statusLabel: "เกิดข้อผิดพลาด"
+        };
+    }
+    return {
+        color: 0x57F287,
+        title: `${emoji.boost} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เสร็จสิ้นสมบูรณ์)`,
+        description: `ดำเนินการดึงสมาชิกเข้าสู่ **${targetLabel}** ครบตามเป้าหมายเรียบร้อยแล้วครับ`,
+        statusLabel: "สำเร็จครบตามเป้าหมาย"
+    };
+}
+
 async function sendFinalSummaryEmbed({
     webhookUrl,
     mode,
@@ -203,34 +249,11 @@ async function sendFinalSummaryEmbed({
 }) {
     if (!webhookUrl || !isValidDiscordWebhookUrl(webhookUrl)) return;
 
-    let color = 0x57F287; // Green
-    let title = `${emoji.boost} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เสร็จสิ้นสมบูรณ์)`;
-    let description = `ดำเนินการดึงสมาชิกเข้าสู่ **${targetGuildName || targetGuildId}** ครบตามเป้าหมายเรียบร้อยแล้วครับ`;
-    let statusLabel = "สำเร็จครบตามเป้าหมาย";
-
-    if (finalStatus === "INTERRUPTED") {
-        color = 0x5865F2; // Blurple
-        const statusEmoji = emoji.refresh || emoji.loading || "🔄";
-        title = `${statusEmoji} รายงานสถานะการดึงสมาชิก (หยุดชั่วคราวเพื่อรีสตาร์ต)`;
-        description = `ระบบหยุดทำงานชั่วคราวเนื่องจากบอทปิดระบบ (Graceful Shutdown) และจะกลับมาทำงานต่ออัตโนมัติเมื่อระบบเริ่มใหม่`;
-        statusLabel = "หยุดชั่วคราว (รอทำต่ออัตโนมัติ)";
-    } else if (finalStatus === "PARTIAL") {
-        color = 0xFEE75C; // Yellow
-        title = `${emoji.boost} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เสร็จสิ้นบางส่วน)`;
-        description = `ดำเนินการดึงสมาชิกเข้าสู่ **${targetGuildName || targetGuildId}** เรียบร้อยแล้ว (สมาชิกที่พร้อมดึงในระบบหมดแล้ว)`;
-        statusLabel = "เสร็จสิ้นบางส่วน";
-    } else if (finalStatus === "SERVER_FULL") {
-        color = 0xFEE75C; // Yellow
-        title = `${emoji.alert} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เซิร์ฟเวอร์เต็ม)`;
-        description = `เซิร์ฟเวอร์ปลายทางมีสมาชิกถึงจำนวนสูงสุดแล้ว ระบบจึงหยุดทำงาน`;
-        statusLabel = "หยุดทำงาน (เซิร์ฟเวอร์เต็ม)";
-    } else if (finalStatus === "FAILED") {
-        color = 0xED4245; // Red
-        title = `${emoji.error} สรุปผลการดึงสมาชิกเข้าเซิร์ฟเวอร์ (เกิดข้อผิดพลาด)`;
-        const friendlyReason = sanitizeUserFacingError(statusReason);
-        description = `การดึงสมาชิกหยุดชะงักเนื่องจาก: ${friendlyReason}`;
-        statusLabel = "เกิดข้อผิดพลาด";
-    }
+    const { color, title, description, statusLabel } = _resolveSummaryStatusDisplay(
+        finalStatus,
+        targetGuildName || targetGuildId,
+        statusReason
+    );
 
     const fields = [
         {
@@ -240,7 +263,7 @@ async function sendFinalSummaryEmbed({
         },
         {
             name: `${emoji.server} เซิร์ฟเวอร์ปลายทาง`,
-            value: targetGuildName ? `${targetGuildName} (\`${targetGuildId}\`)` : `\`${targetGuildId}\``,
+            value: _formatSummaryGuildLabel(targetGuildName, targetGuildId),
             inline: true
         }
     ];
@@ -248,7 +271,7 @@ async function sendFinalSummaryEmbed({
     if (mode?.requiresSource && sourceGuildId) {
         fields.push({
             name: `${emoji.server} เซิร์ฟเวอร์ต้นทาง`,
-            value: sourceGuildName ? `${sourceGuildName} (\`${sourceGuildId}\`)` : `\`${sourceGuildId}\``,
+            value: _formatSummaryGuildLabel(sourceGuildName, sourceGuildId),
             inline: true
         });
     }
@@ -309,11 +332,35 @@ async function sendFinalSummaryEmbed({
     }, { timeoutMs });
 }
 
+function dispatchSystemicAlert({ code, title, description, error, details = {} }) {
+    try {
+        const { sendWebhookEvent } = require("../../../core/webhooks");
+        if (typeof sendWebhookEvent === "function") {
+            Promise.resolve(sendWebhookEvent({
+                category: "CAMPAIGN",
+                severity: "CRITICAL",
+                actionRequired: true,
+                code: code || "join_campaign.systemic_error",
+                title: title || "Join Campaign Systemic Error",
+                description: description || error?.message || "Join campaign error",
+                fields: Object.entries(details).map(([name, value]) => ({
+                    name,
+                    value: String(value),
+                    inline: true
+                }))
+            })).catch(() => {});
+        }
+    } catch (err) {
+        console.warn(`[JoinCampaign] ⚠️ Failed to dispatch systemic alert (${code}): ${err?.message}`);
+    }
+}
+
 module.exports = {
     isValidDiscordWebhookUrl,
     formatDurationThai,
     sendRawWebhook,
     sendBatchLog,
     sendFinalSummaryEmbed,
-    sanitizeUserFacingError
+    sanitizeUserFacingError,
+    dispatchSystemicAlert
 };

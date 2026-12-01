@@ -3934,6 +3934,368 @@ test("Join Campaign: Worker coordinates Bot REST 429 backoff and quarantine with
     }
 });
 
+test("Join Campaign: Codex P1 / CodeRabbit #3/#4/#5 — bot 401/50014 isolation, backoff wait before retry, refill race guard, and banner fallback", async () => {
+    const repo = database.repositories.joinCampaign;
+    const coordinator = require("../tokens/tokenCoordinator");
+    const oauthTokenManager = require("../tokens/oauthTokenManager");
+    const origListCandidates = oauthTokenManager.listAccessTokenCandidates;
+    const origGetAccessToken = oauthTokenManager.getAccessToken;
+    const origInterval = global.setInterval;
+    coordinator.reset();
+
+    try {
+        // 1. CodeRabbit #3: Launcher fallback with allowAttachmentReference: false omits attachment:// image, while edit preserves it
+        const modeAll = modeRegistry.getMode("ALL_TO_TARGET");
+        const fallbackLauncher = buildLauncherPanelPayload({
+            mode: modeAll,
+            includeFiles: false,
+            allowAttachmentReference: false
+        });
+        assert.equal(fallbackLauncher.files, undefined);
+        assert.notEqual(fallbackLauncher.embeds[0].data.image?.url, "attachment://join-panel-banner.gif");
+
+        const editPanel = buildPanelPayload({
+            mode: modeAll,
+            panelState: { mode: "ALL_TO_TARGET", targetGuildId: "123456789012345678" },
+            includeFiles: false
+        });
+        assert.equal(editPanel.embeds[0].data.image?.url, "attachment://join-panel-banner.gif");
+
+        // 2. Codex P1: Bot-auth 401 (code 0/50014) must NOT force-refresh candidate OAuth token and halts worker as FAILED
+        const botToken = "bot-auth-fail-tok-1";
+        let forceRefreshCalled = 0;
+        oauthTokenManager.listAccessTokenCandidates = async () => ({
+            candidates: [
+                { userId: "u_bot_401_1", tokenField: "oauth" },
+                { userId: "u_bot_401_2", tokenField: "oauth" }
+            ],
+            hasMore: false
+        });
+        oauthTokenManager.getAccessToken = async ({ forceRefresh }) => {
+            if (forceRefresh) forceRefreshCalled += 1;
+            return { accessToken: "valid_user_oauth_tok" };
+        };
+
+        const jobBotAuth = repo.createJob({
+            id: `job_bot_auth_${Date.now()}`,
+            mode: "ALL_TO_TARGET",
+            targetGuildId: "123456789012345678",
+            targetGuildName: "Target Guild",
+            status: "RUNNING",
+            requestedAmount: 2,
+            selectedAmount: 2
+        });
+
+        await campaignWorker.startWorker({
+            job: jobBotAuth,
+            client: { guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target Guild" }]]) } },
+            repository: repo,
+            discord: {
+                getBotToken: () => botToken,
+                addMemberToGuild: async () => ({ ok: false, status: 401, error: { code: 50014, message: "Invalid authentication token" } })
+            },
+            tokenCoordinator: coordinator,
+            targetMemberIds: new Set(),
+            config: { maxConcurrency: 1 }
+        });
+        await campaignWorker.waitForCompletion();
+
+        const finishedBotAuth = repo.findJobById(jobBotAuth.id);
+        assert.equal(forceRefreshCalled, 0, "Bot auth failure must never force-refresh candidate OAuth tokens");
+        assert.equal(finishedBotAuth.status, "FAILED");
+        assert.equal(coordinator.isQuarantined(botToken), true, "Invalid bot token must be quarantined in coordinator");
+        coordinator.reset();
+
+        // 3. CodeRabbit #4: Forced-refresh retry after 50025 awaits backoff set while token refresh was pending
+        const backoffToken = "bot-refresh-backoff-tok";
+        let retrySentAt = 0;
+        let backoffSetAt = 0;
+        oauthTokenManager.listAccessTokenCandidates = async () => ({
+            candidates: [{ userId: "u_refresh_wait", tokenField: "oauth" }],
+            hasMore: false
+        });
+        oauthTokenManager.getAccessToken = async ({ forceRefresh }) => {
+            if (forceRefresh) {
+                backoffSetAt = Date.now();
+                coordinator.applyTokenBackoff(backoffToken, 160, { subsystem: "test", reason: "429_rate_limit" });
+                return { accessToken: "fresh_after_backoff" };
+            }
+            return { accessToken: "stale_before_refresh" };
+        };
+
+        const jobRetryBackoff = repo.createJob({
+            id: `job_retry_bo_${Date.now()}`,
+            mode: "ALL_TO_TARGET",
+            targetGuildId: "123456789012345678",
+            targetGuildName: "Target Guild",
+            status: "RUNNING",
+            requestedAmount: 1,
+            selectedAmount: 1
+        });
+        await campaignWorker.startWorker({
+            job: jobRetryBackoff,
+            client: { guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target Guild" }]]) } },
+            repository: repo,
+            discord: {
+                getBotToken: () => backoffToken,
+                addMemberToGuild: async (_g, _u, tok) => {
+                    if (tok === "stale_before_refresh") {
+                        return { ok: false, status: 401, error: { code: 50025, message: "Invalid OAuth2 access token" } };
+                    }
+                    retrySentAt = Date.now();
+                    return { ok: true, status: 201 };
+                }
+            },
+            tokenCoordinator: coordinator,
+            targetMemberIds: new Set(),
+            config: { maxConcurrency: 1 }
+        });
+        await campaignWorker.waitForCompletion();
+        assert.ok(retrySentAt - backoffSetAt >= 120, `Forced-refresh retry waited only ${retrySentAt - backoffSetAt}ms`);
+        coordinator.reset();
+
+        // 4. CodeRabbit #5: Completing quota while _refillCandidateQueue awaits stream does not deadlock on Promise.race([])
+        let refillGateResolve;
+        let refillCalls = 0;
+        const jobRaceGuard = repo.createJob({
+            id: `job_race_guard_${Date.now()}`,
+            mode: "ALL_TO_TARGET",
+            targetGuildId: "123456789012345678",
+            targetGuildName: "Target Guild",
+            status: "RUNNING",
+            requestedAmount: 1,
+            selectedAmount: 1
+        });
+        oauthTokenManager.listAccessTokenCandidates = async ({ afterId } = {}) => {
+            refillCalls += 1;
+            if (!afterId && refillCalls === 1) {
+                return {
+                    candidates: [{ _id: "c1", recordId: "c1", userId: "u_quota_1", tokenField: "oauth" }],
+                    hasMore: true,
+                    nextCursor: "c1"
+                };
+            }
+            // Wait long enough for active task (u_quota_1) to complete quota and leave activeTasks before refill resolves
+            await new Promise(resolve => { refillGateResolve = resolve; setTimeout(resolve, 40); });
+            return { candidates: [], hasMore: false };
+        };
+        oauthTokenManager.getAccessToken = async () => ({ accessToken: "ok_tok" });
+
+        const { workerPromise } = await campaignWorker.startWorker({
+            job: jobRaceGuard,
+            client: { guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target Guild" }]]) } },
+            repository: repo,
+            discord: { addMemberToGuild: async () => ({ ok: true, status: 201 }) },
+            tokenCoordinator: coordinator,
+            targetMemberIds: new Set(),
+            config: { maxConcurrency: 1 }
+        });
+        await Promise.race([
+            workerPromise,
+            new Promise((_, rej) => setTimeout(() => rej(new Error("Worker hung on Promise.race([])")), 1500))
+        ]);
+        refillGateResolve?.();
+        assert.equal(repo.findJobById(jobRaceGuard.id)?.status, "COMPLETED");
+    } finally {
+        global.setInterval = origInterval;
+        coordinator.reset();
+        oauthTokenManager.listAccessTokenCandidates = origListCandidates;
+        oauthTokenManager.getAccessToken = origGetAccessToken;
+    }
+});
+
+test("Join Campaign: Coverage & Sonar edge paths across batchLogger, modes, cleanupGuild, commandHandler, and service", async () => {
+    const https = require("node:https");
+    const { EventEmitter } = require("node:events");
+    const batchLogger = require("../features/joinCampaign/worker/batchLogger");
+    const commands = require("../commands");
+    const { handleJoinPanelCommand } = require("../features/joinCampaign/handlers/commandHandler");
+    const sessionManager = require("../voiceWorker/sessionManager");
+    const voiceAdmin = require("../features/voiceAdmin");
+    const webhooks = require("../core/webhooks");
+    const oauthTokenManager = require("../tokens/oauthTokenManager");
+    const repo = database.repositories.joinCampaign;
+
+    const origHttpsRequest = https.request;
+    const origSendWebhookEvent = webhooks.sendWebhookEvent;
+    const origDeletePanels = repo.deletePanelsByGuildId;
+    const origDeleteOne = sessionManager.PanelStateModel.deleteOne;
+    const origClearVoice = voiceAdmin.clearGuildData;
+    const origListCandidates = oauthTokenManager.listAccessTokenCandidates;
+    const origGetAccessToken = oauthTokenManager.getAccessToken;
+    const prevOwner = process.env.OWNER_ID;
+
+    let sentWebhookBody = null;
+    const webhookAlerts = [];
+    https.request = (_url, _opts, cb) => {
+        const req = new EventEmitter();
+        req.write = (chunk) => { sentWebhookBody = String(chunk); };
+        req.destroy = () => {};
+        req.end = () => {
+            const res = new EventEmitter();
+            res.statusCode = 204;
+            res.resume = () => {};
+            process.nextTick(() => cb(res));
+        };
+        return req;
+    };
+    webhooks.sendWebhookEvent = async (evt) => {
+        webhookAlerts.push(evt);
+        return true;
+    };
+
+    try {
+        // 1. batchLogger.sendBatchLog bounds mentions to <=1500 chars & dispatchSystemicAlert sends CRITICAL event
+        const manyItems = Array.from({ length: 120 }, (_, i) => ({ userId: `100000000000000${String(i).padStart(3, "0")}` }));
+        await batchLogger.sendBatchLog({
+            webhookUrl: "https://discord.com/api/webhooks/123456789012345678/valid_token_abc",
+            mode: modeRegistry.getMode("ALL_TO_TARGET"),
+            batchNumber: 1,
+            items: manyItems,
+            joinedCount: 120,
+            alreadyCount: 0,
+            failedCount: 0,
+            targetGuildName: "Target"
+        });
+        assert.ok(sentWebhookBody && sentWebhookBody.length < 2000);
+        await batchLogger.sendBatchLog({ webhookUrl: "invalid-url", batchNumber: 2, items: manyItems, joinedCount: 0, alreadyCount: 0, failedCount: 0 });
+        batchLogger.dispatchSystemicAlert({ code: "join_campaign.test_alert", title: "Test Alert", description: "desc", details: { id: "j1" } });
+        assert.equal(webhookAlerts.length, 1);
+
+        // 2. guildToGuildMode.formatPanelFields handles pending target count (readyCount=null with targetGuildId)
+        const g2gFields = modeRegistry.getMode("GUILD_TO_GUILD").formatPanelFields({
+            panelState: { sourceGuildId: "111222333444555666", targetGuildId: "999888777666555444" },
+            readyCount: null
+        });
+        assert.equal(g2gFields.find(f => f.name.includes("พร้อมดึง"))?.value, "กำลังตรวจสอบ...");
+
+        // 3. commands.cleanupGuild handles empty guildId and DB delete failure gracefully
+        sessionManager.PanelStateModel.deleteOne = async () => ({ deletedCount: 0 });
+        voiceAdmin.clearGuildData = async () => {};
+        await commands.cleanupGuild("");
+        repo.deletePanelsByGuildId = () => { throw new Error("unexpected sqlite failure"); };
+        await commands.cleanupGuild("guild_cleanup_err");
+        repo.deletePanelsByGuildId = origDeletePanels;
+
+        // 4. commandHandler validation (no guild, non-owner, fetchReply path, non-50013 rethrow)
+        const appConfig = require("../config.json");
+        const ownerId = appConfig.system?.ownerId || "661415152146710558";
+        process.env.OWNER_ID = ownerId;
+        let replyErr = null;
+        await handleJoinPanelCommand({
+            guild: null,
+            user: { id: ownerId },
+            reply: async (p) => { replyErr = p; }
+        });
+        assert.match(replyErr.content, /ช่องแชทของเซิร์ฟเวอร์/);
+
+        await handleJoinPanelCommand({
+            guild: { id: "g1" },
+            user: { id: "not_owner_xyz" },
+            reply: async (p) => { replyErr = p; }
+        });
+        assert.match(replyErr.content, /เจ้าของบอท/);
+
+        const nonPermChannelId = `chan_cmd_${Date.now()}`;
+        let fetchedReply = false;
+        await handleJoinPanelCommand({
+            guild: { id: "123456789012345678" },
+            channelId: nonPermChannelId,
+            channel: { messages: { delete: async () => {} } },
+            user: { id: ownerId },
+            deferred: false,
+            replied: false,
+            deferReply: async () => {},
+            reply: async () => {},
+            fetchReply: async () => { fetchedReply = true; return { id: `msg_fetch_${Date.now()}` }; }
+        });
+        assert.equal(fetchedReply, true);
+        repo.deletePanelByChannelId(nonPermChannelId);
+
+        await assert.rejects(
+            () => handleJoinPanelCommand({
+                guild: { id: "123456789012345678" },
+                channelId: "chan_err_rethrow",
+                channel: { messages: { delete: async () => {} } },
+                user: { id: ownerId },
+                deferred: true,
+                deferReply: async () => {},
+                editReply: async () => { throw Object.assign(new Error("Unknown Channel"), { code: 10003 }); }
+            }),
+            /Unknown Channel/
+        );
+
+        // 5. confirmAndStartCampaign readyCount=0 returns retryable=false, and candidate missing-token finishes cleanly via _handleNoClaimedItem
+        const mockGuild = {
+            id: "123456789012345678",
+            name: "Target",
+            memberCount: 1,
+            members: { me: { permissions: { has: () => true } }, fetch: async () => new Map() }
+        };
+        const mockClient = { guilds: { cache: new Map([[mockGuild.id, mockGuild]]), fetch: async () => mockGuild } };
+        let emptyStageCandidates = false;
+        oauthTokenManager.listAccessTokenCandidates = async () => ({
+            candidates: emptyStageCandidates ? [] : [{ userId: "u_zero_later", tokenField: "oauth" }],
+            hasMore: false
+        });
+        const stageZero = await joinCampaignService.stageCampaign({
+            client: mockClient,
+            repository: repo,
+            mode: modeRegistry.getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId: mockGuild.id },
+            requestedAmount: 1,
+            tokenManager: oauthTokenManager
+        });
+        assert.equal(stageZero.ok, true);
+        emptyStageCandidates = true;
+        const zeroRes = await joinCampaignService.confirmAndStartCampaign({
+            stageId: stageZero.stageId,
+            client: mockClient,
+            repository: repo,
+            tokenManager: oauthTokenManager
+        });
+        assert.equal(zeroRes.ok, false);
+        assert.equal(zeroRes.retryable, false);
+
+        // Candidate unavailable token hits _executeCandidateJoinWorkflow !tokenRes.ok & _handleNoClaimedItem exhausted path
+        oauthTokenManager.listAccessTokenCandidates = async () => ({
+            candidates: [{ userId: "u_missing_tok", tokenField: "oauth" }],
+            hasMore: false
+        });
+        oauthTokenManager.getAccessToken = async () => ({ ok: false, error: "token_revoked" });
+        const jobUnavailable = repo.createJob({
+            id: `job_unavail_${Date.now()}`,
+            mode: "ALL_TO_TARGET",
+            targetGuildId: mockGuild.id,
+            targetGuildName: "Target",
+            status: "RUNNING",
+            requestedAmount: 1,
+            selectedAmount: 1
+        });
+        await campaignWorker.startWorker({
+            job: jobUnavailable,
+            client: mockClient,
+            repository: repo,
+            tokenManager: oauthTokenManager,
+            discord: { addMemberToGuild: async () => ({ ok: true, status: 201 }) },
+            targetMemberIds: new Set(),
+            config: { maxConcurrency: 1 }
+        });
+        await campaignWorker.waitForCompletion();
+        assert.equal(repo.findJobById(jobUnavailable.id)?.status, "FAILED");
+    } finally {
+        https.request = origHttpsRequest;
+        webhooks.sendWebhookEvent = origSendWebhookEvent;
+        repo.deletePanelsByGuildId = origDeletePanels;
+        sessionManager.PanelStateModel.deleteOne = origDeleteOne;
+        voiceAdmin.clearGuildData = origClearVoice;
+        oauthTokenManager.listAccessTokenCandidates = origListCandidates;
+        oauthTokenManager.getAccessToken = origGetAccessToken;
+        if (prevOwner !== undefined) process.env.OWNER_ID = prevOwner;
+        else delete process.env.OWNER_ID;
+    }
+});
+
 
 
 
