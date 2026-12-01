@@ -26,8 +26,15 @@ async function _fetchChunkedMembers(guild) {
 
 async function _fetchGuildMemberIds(guild) {
     if (guild.memberCount && guild.memberCount <= 1000) {
-        const members = await guild.members.fetch();
-        return new Set(members.keys());
+        try {
+            const members = await guild.members.fetch();
+            return new Set(members.keys());
+        } catch (fetchErr) {
+            if (typeof guild.members?.list === "function") {
+                return _fetchChunkedMembers(guild);
+            }
+            throw fetchErr;
+        }
     }
     return _fetchChunkedMembers(guild);
 }
@@ -184,7 +191,7 @@ async function runPreflight({ client, mode, baseConfig = {}, webhookUrl = null, 
     // If blank or not provided, default to readyCount.
     let requestedQuota = readyCount;
     if (requestedAmount !== null && requestedAmount !== undefined && String(requestedAmount).trim() !== "") {
-        const rawStr = String(requestedAmount).trim();
+        const rawStr = String(requestedAmount).trim().replace(/[,\s]+/g, "");
         if (!/^\d+$/.test(rawStr)) {
             return {
                 ok: false,
@@ -215,9 +222,35 @@ async function runPreflight({ client, mode, baseConfig = {}, webhookUrl = null, 
     };
 }
 
+async function resolveTargetGuildFreshReadyCount({ client, job, mode, tokenManager, fallbackCount }) {
+    try {
+        let targetGuild = client.guilds.cache.get(String(job.targetGuildId));
+        if (!targetGuild && client.guilds?.fetch) {
+            targetGuild = await client.guilds.fetch(String(job.targetGuildId)).catch(() => null);
+        }
+        if (!targetGuild) return fallbackCount;
+
+        const liveMemberIds = await getLiveTargetMemberIds(targetGuild);
+        return await countEligibleCandidates({
+            mode,
+            baseConfig: {
+                sourceGuildId: job.sourceGuildId,
+                targetGuildId: job.targetGuildId
+            },
+            tokenManager,
+            targetMemberIds: liveMemberIds
+        });
+    } catch (err) {
+        // Ignored: If member check failed, retain previous count to avoid presenting inflated numbers
+        console.warn(`[JoinCampaign] ⚠️ Failed to resolve fresh ready count for guild ${job.targetGuildId}: ${err?.message}`);
+        return fallbackCount;
+    }
+}
+
 module.exports = {
     isValidSnowflake,
     getLiveTargetMemberIds,
     validateGuildTargets,
-    runPreflight
+    runPreflight,
+    resolveTargetGuildFreshReadyCount
 };

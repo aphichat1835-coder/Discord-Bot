@@ -85,7 +85,7 @@ const MUTED_TAG_PHRASE_RULES = Object.freeze([
 
 function isMutedSettingError(line) {
     const isSettingFailure = line.includes("Failed to get setting") || line.includes("Failed to set setting");
-    return isSettingFailure && /timed out|Topology is closed|not connected|ECONNRESET/i.test(line);
+    return isSettingFailure && /timed out|Topology is closed|not connected|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EPIPE|EAI_AGAIN|socket disconnected|secure TLS|MongoNetworkError|MongoServerSelectionError|MongoPoolClearedError|buffering timed out/i.test(line);
 }
 
 function isMutedGatewayOrCrashLine(line) {
@@ -202,7 +202,7 @@ function initLogCapture(maxLogs = MAX_LOGS_DEFAULT) {
     }
 
     const alertDedupe = new Map();
-    const DEDUPE_WINDOW_MS = 2 * 60 * 1000;
+    const DEDUPE_WINDOW_MS = 5 * 60 * 1000;
     const MAX_DEDUPE_ENTRIES = 500;
     let isForwardingAlert = false;
 

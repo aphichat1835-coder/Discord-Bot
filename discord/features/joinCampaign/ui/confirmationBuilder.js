@@ -67,12 +67,7 @@ function buildPreflightConfirmationPayload({
         }
     ]);
 
-    const confirmBtn = new ButtonBuilder()
-        .setCustomId(`${IDS.BTN_CONFIRM_PREFIX}${stageId}`)
-        .setLabel("ยืนยันเริ่มดึงสมาชิก")
-        .setStyle(ButtonStyle.Success);
-
-    const actionRow = new ActionRowBuilder().addComponents(confirmBtn);
+    const actionRow = buildConfirmActionRow(stageId);
 
     return {
         embeds: [embed],
@@ -80,7 +75,17 @@ function buildPreflightConfirmationPayload({
     };
 }
 
+function buildConfirmActionRow(stageId) {
+    const confirmBtn = new ButtonBuilder()
+        .setCustomId(`${IDS.BTN_CONFIRM_PREFIX}${stageId}`)
+        .setLabel("ยืนยันเริ่มดึงสมาชิก")
+        .setStyle(ButtonStyle.Success);
+
+    return new ActionRowBuilder().addComponents(confirmBtn);
+}
+
 module.exports = {
     IDS,
+    buildConfirmActionRow,
     buildPreflightConfirmationPayload
 };

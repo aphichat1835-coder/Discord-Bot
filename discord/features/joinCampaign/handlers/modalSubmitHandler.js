@@ -3,7 +3,7 @@
 const { MessageFlags } = require("discord.js");
 const emoji = require("../ui/emojis");
 const { getMode } = require("../modes/modeRegistry");
-const { buildPanelPayload } = require("../ui/panelBuilder");
+const { buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
 const { CUSTOM_IDS } = require("../ui/modals");
 const { validateGuildTargets, getLiveTargetMemberIds } = require("../services/preflightService");
 const { countEligibleCandidates } = require("../services/candidateQueryService");
@@ -23,7 +23,8 @@ async function _syncPanelMessage(client, channelId, messageId, mode, panelState,
             readyCount,
             liveJob: null,
             sourceGuildName: validation.sourceGuildName,
-            targetGuildName: validation.targetGuildName
+            targetGuildName: validation.targetGuildName,
+            allowAttachmentReference: hasMessageBannerAttachment(message)
         });
         await message.edit(panelPayload).catch(() => {});
     } catch (editErr) {
@@ -71,7 +72,7 @@ async function _handleSetupModalSubmit(interaction, client, repository) {
         });
     }
 
-    // Find existing panel for this channel in SQLite
+    // Prefer the channel's current active panel in SQLite so a stale originating modal cannot re-save a deleted message
     const existingPanel = repository.findPanelByChannelId(interaction.channelId);
     const messageId = existingPanel?.messageId || interaction.message?.id;
 

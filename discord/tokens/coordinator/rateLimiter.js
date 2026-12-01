@@ -287,8 +287,24 @@ function _is429Error(err) {
     return status === 429 || msg.includes('429') || (msg.toLowerCase().includes('rate limit') && !msg.startsWith('RATE_LIMIT_'));
 }
 
+/**
+ * Get active rate-limit backoff deadline and remaining duration for a token
+ * @param {object} coordinator
+ * @param {string} token
+ * @returns {{ backoffUntil: number, remainingMs: number }}
+ */
+function getTokenBackoffState(coordinator, token) {
+    const hash = coordinator?.hashToken?.(token);
+    if (!hash) return { backoffUntil: 0, remainingMs: 0 };
+    const state = coordinator.tokenStates?.get?.(hash);
+    const backoffUntil = Number(state?.backoffUntil || 0);
+    const remainingMs = Math.max(0, backoffUntil - Date.now());
+    return { backoffUntil: remainingMs > 0 ? backoffUntil : 0, remainingMs };
+}
+
 module.exports = {
     applyTokenBackoff,
+    getTokenBackoffState,
     _refillTokens,
     _processQueueHead,
     _pumpRateLimitQueue,

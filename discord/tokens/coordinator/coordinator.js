@@ -302,6 +302,15 @@ class TokenCoordinator extends EventEmitter {
         return rateLimiter.applyTokenBackoff(this, token, durationMs, options);
     }
 
+    /**
+     * Inspect active backoff state for a token
+     * @param {string} token
+     * @returns {{ backoffUntil: number, remainingMs: number }}
+     */
+    getTokenBackoffState(token) {
+        return rateLimiter.getTokenBackoffState(this, token);
+    }
+
     _refillTokens(limiter) {
         return rateLimiter._refillTokens(this, limiter);
     }

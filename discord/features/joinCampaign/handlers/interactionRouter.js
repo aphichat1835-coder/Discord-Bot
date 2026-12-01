@@ -5,15 +5,31 @@ const emoji = require("../ui/emojis");
 const { isOwner } = require("./commandHandler");
 const { getMode } = require("../modes/modeRegistry");
 const { buildBaseSetupModal, buildStartOptionsModal, CUSTOM_IDS } = require("../ui/modals");
-const { IDS: PANEL_IDS, buildPanelPayload } = require("../ui/panelBuilder");
-const { IDS: CONFIRM_IDS } = require("../ui/confirmationBuilder");
+const { IDS: PANEL_IDS, buildLauncherPanelPayload, buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
+const { IDS: CONFIRM_IDS, buildConfirmActionRow } = require("../ui/confirmationBuilder");
 const { handleModalSubmit } = require("./modalSubmitHandler");
 const joinCampaignService = require("../services/joinCampaignService");
 const database = require("../../../../database/index");
 
+const stageConfirmEditQueues = new Map();
+
+function _enqueueStageConfirmEdit(stageId, task) {
+    if (!stageId) return task();
+    const prev = stageConfirmEditQueues.get(stageId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    const tracked = next.finally(() => {
+        if (stageConfirmEditQueues.get(stageId) === tracked) {
+            stageConfirmEditQueues.delete(stageId);
+        }
+    });
+    stageConfirmEditQueues.set(stageId, tracked);
+    return tracked;
+}
+
 function isJoinCampaignInteraction(interaction) {
     const id = interaction.customId || "";
     return id === PANEL_IDS.SELECT_MODE ||
+        id === PANEL_IDS.BTN_SETUP ||
         id === PANEL_IDS.BTN_START ||
         id === PANEL_IDS.BTN_RUNNING ||
         id.startsWith(CONFIRM_IDS.BTN_CONFIRM_PREFIX) ||
@@ -21,16 +37,160 @@ function isJoinCampaignInteraction(interaction) {
         id === CUSTOM_IDS.MODAL_START;
 }
 
+function _inferModeIdFromMessage(message) {
+    const rows = message?.components;
+    if (!Array.isArray(rows)) return null;
+    for (const row of rows) {
+        const components = row?.components || row?.data?.components || [];
+        for (const comp of components) {
+            const customId = comp?.customId || comp?.data?.custom_id;
+            if (customId !== PANEL_IDS.SELECT_MODE) continue;
+            const options = comp?.options || comp?.data?.options || [];
+            const selected = options.find(opt => opt?.default || opt?.data?.default);
+            if (selected) {
+                return selected.value || selected.data?.value || null;
+            }
+        }
+    }
+    return null;
+}
+
+async function _replyEphemeralNotice(interaction, content) {
+    const payload = { content, flags: MessageFlags.Ephemeral };
+    if (interaction.replied || interaction.deferred) {
+        if (typeof interaction.followUp === "function") await interaction.followUp(payload);
+    } else if (typeof interaction.reply === "function") {
+        await interaction.reply(payload);
+    }
+}
+
+function _isPanelPastLauncherPhase(panel) {
+    if (!panel) return false;
+    return Boolean(
+        panel.targetGuildId ||
+        panel.sourceGuildId ||
+        panel.activeJobId ||
+        panel.lastReadyCount !== null && panel.lastReadyCount !== undefined ||
+        panel.lastStatusSummary
+    );
+}
+
+async function _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId) {
+    let latestPanel = existingPanel;
+    if (typeof repository?.findPanelByChannelId === "function") {
+        try {
+            latestPanel = repository.findPanelByChannelId(interaction.channelId);
+        } catch {
+            return;
+        }
+    }
+    if (latestPanel?.messageId && messageId && latestPanel.messageId !== messageId) return;
+    if (_isPanelPastLauncherPhase(latestPanel)) return;
+    if ((latestPanel?.mode ?? null) !== (existingPanel?.mode ?? null)) return;
+
+    const fallbackMode = getMode(existingPanel?.mode);
+    const restorePayload = buildLauncherPanelPayload({
+        mode: fallbackMode,
+        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+    });
+    if (typeof interaction.editReply === "function") {
+        await interaction.editReply(restorePayload).catch(() => {});
+        return;
+    }
+    if (typeof interaction.message?.edit === "function") {
+        await interaction.message.edit(restorePayload).catch(() => {});
+    }
+}
+
 async function _handleModeSelect(interaction, repository) {
-    const selectedModeId = interaction.values[0];
+    if (_hasBlockingActiveJob(repository)) {
+        await _replyEphemeralNotice(
+            interaction,
+            `> ${emoji.loading} ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จสิ้นก่อนนะครับ`
+        );
+        return;
+    }
+
+    const selectedModeId = interaction.values?.[0];
     const mode = getMode(selectedModeId);
+    const existingPanel = repository.findPanelByChannelId(interaction.channelId);
+    if (existingPanel?.messageId && interaction.message?.id && existingPanel.messageId !== interaction.message.id) {
+        await _replyEphemeralNotice(
+            interaction,
+            `> ${emoji.alert} แผงควบคุมนี้ไม่ใช่แผงล่าสุดของห้องนี้แล้ว กรุณาใช้แผงล่าสุด หรือสั่ง \`/join-panel\` ใหม่นะครับ`
+        );
+        return;
+    }
+    if (_isPanelPastLauncherPhase(existingPanel)) {
+        await _replyEphemeralNotice(
+            interaction,
+            `> ${emoji.alert} แผงควบคุมนี้ตั้งค่าเสร็จสิ้นแล้ว ไม่สามารถเปลี่ยนรูปแบบจากแผงเริ่มต้นเดิมได้ครับ หากต้องการเปลี่ยนรูปแบบกรุณาสั่ง \`/join-panel\` ใหม่นะครับ`
+        );
+        return;
+    }
+    const messageId = interaction.message?.id || existingPanel?.messageId;
+
+    const payload = buildLauncherPanelPayload({
+        mode,
+        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+    });
+    if (typeof interaction.update === "function") {
+        await interaction.update(payload);
+    } else if (typeof interaction.deferUpdate === "function") {
+        await interaction.deferUpdate();
+    }
+
+    if (messageId) {
+        try {
+            repository.savePanel({
+                messageId,
+                channelId: interaction.channelId,
+                guildId: existingPanel?.guildId || interaction.guildId || "",
+                mode: mode.id,
+                sourceGuildId: null,
+                targetGuildId: null,
+                lastReadyCount: null,
+                lastStatusSummary: null
+            });
+        } catch (saveErr) {
+            await _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId);
+            throw saveErr;
+        }
+    }
+}
+
+async function _handleSetupButton(interaction, repository) {
+    if (_hasBlockingActiveJob(repository)) {
+        await interaction.reply({
+            content: `> ${emoji.loading} ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จสิ้นก่อนนะครับ`,
+            flags: MessageFlags.Ephemeral
+        });
+        return;
+    }
+
     const panel = repository.findPanelByChannelId(interaction.channelId) || {};
+    const displayedModeId = _inferModeIdFromMessage(interaction.message);
+    if (displayedModeId && panel.mode && displayedModeId !== panel.mode) {
+        await _replyEphemeralNotice(
+            interaction,
+            `> ${emoji.alert} รูปแบบที่แสดงบนแผงไม่ตรงกับข้อมูลที่บันทึกไว้ กรุณาเลือกรูปแบบใหม่อีกครั้งหรือสั่ง \`/join-panel\` ใหม่นะครับ`
+        );
+        return;
+    }
+    const inferredModeId = panel.mode || displayedModeId;
+    const mode = getMode(inferredModeId);
     const modal = buildBaseSetupModal({ mode, currentState: panel });
     await interaction.showModal(modal);
 }
 
+function _hasBlockingActiveJob(repository) {
+    if (joinCampaignService.isRunning) return true;
+    const activeJob = repository?.findActiveRunningJob?.();
+    return Boolean(activeJob && ["RUNNING", "STAGE", "INTERRUPTED"].includes(activeJob.status));
+}
+
 async function _handleStartButton(interaction, repository) {
-    if (joinCampaignService.isRunning) {
+    if (_hasBlockingActiveJob(repository)) {
         await interaction.reply({
             content: `> ${emoji.loading} ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จสิ้นก่อนนะครับ`,
             flags: MessageFlags.Ephemeral
@@ -51,38 +211,76 @@ async function _handleStartButton(interaction, repository) {
     await interaction.showModal(startModal);
 }
 
-async function _updateMainPanelRunningState(client, repository, channelId, requestedAmount) {
+function _isStoredJobStillRunning(repository, jobId) {
+    if (!jobId) return false;
+    if (typeof repository?.findJobById === "function") {
+        const storedJob = repository.findJobById(jobId);
+        return storedJob?.status === "RUNNING";
+    }
+    return true;
+}
+
+function _resolveActiveRunningPanel(repository, channelId, jobId, expectedMessageId = null) {
+    const panel = repository.findPanelByChannelId(channelId);
+    if (!panel?.messageId) return null;
+    if (expectedMessageId && panel.messageId !== expectedMessageId) return null;
+    const targetJobId = jobId || panel.activeJobId;
+    if (panel.activeJobId && targetJobId && panel.activeJobId !== targetJobId) return null;
+    return _isStoredJobStillRunning(repository, targetJobId) ? { panel, targetJobId } : null;
+}
+
+function _buildRunningPanelEditPayload(client, panel, message, requestedAmount) {
+    const mode = getMode(panel.mode);
+    const targetGuild = client.guilds.cache.get(panel.targetGuildId);
+    const sourceGuild = panel.sourceGuildId ? client.guilds.cache.get(panel.sourceGuildId) : null;
+    const targetQuota = requestedAmount || panel.requestedAmount || panel.lastReadyCount;
+    return buildPanelPayload({
+        mode,
+        panelState: panel,
+        readyCount: panel.lastReadyCount,
+        liveJob: {
+            status: "RUNNING",
+            joinedCount: 0,
+            requestedAmount: targetQuota
+        },
+        sourceGuildName: sourceGuild?.name || null,
+        targetGuildName: targetGuild?.name || panel.targetGuildId,
+        allowAttachmentReference: hasMessageBannerAttachment(message)
+    });
+}
+
+async function _updateMainPanelRunningState(client, repository, channelId, requestedAmount, jobId = null) {
     try {
-        const panel = repository.findPanelByChannelId(channelId);
-        if (!panel?.messageId) return;
+        const initial = _resolveActiveRunningPanel(repository, channelId, jobId);
+        if (!initial) return;
 
-        const channel = await client.channels.fetch(panel.channelId).catch(() => null);
-        if (!channel) return;
-
-        const message = await channel.messages.fetch(panel.messageId).catch(() => null);
+        const channel = await client.channels.fetch(initial.panel.channelId).catch(() => null);
+        const message = channel ? await channel.messages.fetch(initial.panel.messageId).catch(() => null) : null;
         if (!message) return;
 
-        const mode = getMode(panel.mode);
-        const targetGuild = client.guilds.cache.get(panel.targetGuildId);
-        const targetQuota = requestedAmount || panel.requestedAmount || panel.lastReadyCount;
-        const payload = buildPanelPayload({
-            mode,
-            panelState: panel,
-            readyCount: panel.lastReadyCount,
-            liveJob: {
-                status: "RUNNING",
-                joinedCount: 0,
-                requestedAmount: targetQuota
-            },
-            targetGuildName: targetGuild?.name || panel.targetGuildId
-        });
+        const latest = _resolveActiveRunningPanel(repository, channelId, initial.targetJobId, initial.panel.messageId);
+        if (!latest) return;
+
+        const payload = _buildRunningPanelEditPayload(client, latest.panel, message, requestedAmount);
         await message.edit(payload).catch(() => {});
     } catch (_) {
         // Non-critical background message edit failure; panel refreshes on next worker update
     }
 }
 
+async function _respondConfirmInteraction(interaction, payload) {
+    if ((interaction.deferred || interaction.replied) && typeof interaction.editReply === "function") {
+        await interaction.editReply(payload);
+        return;
+    }
+    await interaction.update(payload);
+}
+
 async function _handleConfirmButton(interaction, client, repository) {
+    if (typeof interaction.deferUpdate === "function") {
+        await interaction.deferUpdate();
+    }
+
     const stageId = interaction.customId.slice(CONFIRM_IDS.BTN_CONFIRM_PREFIX.length);
     const result = await joinCampaignService.confirmAndStartCampaign({
         stageId,
@@ -91,61 +289,96 @@ async function _handleConfirmButton(interaction, client, repository) {
     });
 
     if (!result.ok) {
-        await interaction.update({
-            content: `> ${emoji.error} **ไม่สามารถเริ่มงานได้:** ${result.error}`,
-            components: []
+        if (result.retryable) {
+            const preservedComponents = interaction.message?.components?.length
+                ? interaction.message.components
+                : [buildConfirmActionRow(stageId)];
+            await _enqueueStageConfirmEdit(stageId, async () => {
+                if (joinCampaignService.isStageStarted?.(stageId)) {
+                    return;
+                }
+                await _respondConfirmInteraction(interaction, {
+                    content: `> ${emoji.error} **ไม่สามารถเริ่มงานได้:** ${result.error}\n> *(สามารถกดปุ่มยืนยันด้านล่างเพื่อลองใหม่อีกครั้งได้ครับ)*`,
+                    embeds: interaction.message?.embeds ?? [],
+                    components: preservedComponents
+                });
+            });
+            return;
+        }
+        await _enqueueStageConfirmEdit(stageId, async () => {
+            if (joinCampaignService.isStageStarted?.(stageId)) {
+                return;
+            }
+            await _respondConfirmInteraction(interaction, {
+                content: `> ${emoji.error} **ไม่สามารถเริ่มงานได้:** ${result.error}`,
+                embeds: [],
+                components: []
+            });
         });
         return;
     }
 
-    await interaction.update({
+    await _enqueueStageConfirmEdit(stageId, () => _respondConfirmInteraction(interaction, {
         content: `> ${emoji.boost} ${result.message}`,
         embeds: [],
         components: []
-    });
+    }));
 
-    await _updateMainPanelRunningState(client, repository, interaction.channelId, result.requestedAmount);
+    await _updateMainPanelRunningState(client, repository, interaction.channelId, result.requestedAmount, result.jobId);
+}
+
+async function _replyOwnerOnly(interaction) {
+    const reply = {
+        content: `> ${emoji.no_entry} ปุ่มควบคุมนี้ใช้ได้เฉพาะ **เจ้าของบอท** เท่านั้นครับ`,
+        flags: MessageFlags.Ephemeral
+    };
+    if (interaction.replied || interaction.deferred) await interaction.followUp(reply);
+    else await interaction.reply(reply);
+}
+
+async function _dispatchButtonInteraction(interaction, client, repository) {
+    switch (interaction.customId) {
+        case PANEL_IDS.BTN_SETUP:
+            await _handleSetupButton(interaction, repository);
+            return true;
+        case PANEL_IDS.BTN_START:
+            await _handleStartButton(interaction, repository);
+            return true;
+        case PANEL_IDS.BTN_RUNNING:
+            await interaction.reply({
+                content: `> ${emoji.loading} ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จสิ้นก่อนนะครับ`,
+                flags: MessageFlags.Ephemeral
+            });
+            return true;
+        default:
+            if (interaction.customId.startsWith(CONFIRM_IDS.BTN_CONFIRM_PREFIX)) {
+                await _handleConfirmButton(interaction, client, repository);
+                return true;
+            }
+            return false;
+    }
 }
 
 async function handleJoinCampaignInteraction(interaction, client) {
-    if (!isJoinCampaignInteraction(interaction)) {
-        return false;
-    }
+    if (!isJoinCampaignInteraction(interaction)) return false;
 
-    // Owner check for all control plane interactions
     if (!isOwner(interaction)) {
-        const reply = {
-            content: `> ${emoji.no_entry} ปุ่มควบคุมนี้ใช้ได้เฉพาะ **เจ้าของบอท** เท่านั้นครับ`,
-            flags: MessageFlags.Ephemeral
-        };
-        if (interaction.replied || interaction.deferred) await interaction.followUp(reply);
-        else await interaction.reply(reply);
+        await _replyOwnerOnly(interaction);
         return true;
     }
 
     const repository = database.repositories.joinCampaign;
-    const { customId } = interaction;
-
-    if (interaction.isStringSelectMenu() && customId === PANEL_IDS.SELECT_MODE) {
+    if (interaction.isStringSelectMenu() && interaction.customId === PANEL_IDS.SELECT_MODE) {
         await _handleModeSelect(interaction, repository);
         return true;
     }
-
-    if (interaction.isButton() && customId === PANEL_IDS.BTN_START) {
-        await _handleStartButton(interaction, repository);
-        return true;
+    if (interaction.isButton()) {
+        return _dispatchButtonInteraction(interaction, client, repository);
     }
-
-    if (interaction.isButton() && customId.startsWith(CONFIRM_IDS.BTN_CONFIRM_PREFIX)) {
-        await _handleConfirmButton(interaction, client, repository);
-        return true;
-    }
-
     if (interaction.isModalSubmit()) {
         await handleModalSubmit(interaction, client);
         return true;
     }
-
     return false;
 }
 

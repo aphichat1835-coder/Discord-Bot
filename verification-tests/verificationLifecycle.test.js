@@ -54,4 +54,44 @@ describe("verification runtime lifecycle", () => {
         await lifecycle.stopVerificationRuntime();
         expect(clearIntervalFn).toHaveBeenCalledWith(timer);
     });
+
+    test("throttles transient MongoDB TLS/selection errors in hourly maintenance alerts to 6h", async () => {
+        let intervalCallback = null;
+        const timer = { unref: jest.fn() };
+        const setIntervalFn = jest.fn((cb) => {
+            intervalCallback = cb;
+            return timer;
+        });
+        const clearIntervalFn = jest.fn();
+        const mongoErr = new Error("Client network socket disconnected before secure TLS connection was established");
+        mongoErr.name = "MongoServerSelectionError";
+        const maintenanceRunner = jest.fn()
+            .mockResolvedValueOnce({ ok: true })
+            .mockRejectedValueOnce(mongoErr)
+            .mockRejectedValueOnce(new Error("Unexpected invalid guild config state"));
+        const sendWebhookEventFn = jest.fn().mockResolvedValue(true);
+
+        await lifecycle.startVerificationRuntime({
+            maintenanceRunner,
+            setIntervalFn,
+            clearIntervalFn,
+            sendWebhookEventFn
+        });
+
+        await intervalCallback();
+        expect(sendWebhookEventFn).toHaveBeenCalledTimes(1);
+        expect(sendWebhookEventFn.mock.calls[0][0]).toMatchObject({
+            code: "verification.maintenance_failed",
+            dedupeKey: "verification-maintenance-failed-transient",
+            dedupeMs: 6 * 60 * 60 * 1000
+        });
+
+        await intervalCallback();
+        expect(sendWebhookEventFn).toHaveBeenCalledTimes(2);
+        expect(sendWebhookEventFn.mock.calls[1][0]).toMatchObject({
+            code: "verification.maintenance_failed",
+            dedupeKey: "verification-maintenance-failed",
+            dedupeMs: 30 * 60 * 1000
+        });
+    });
 });

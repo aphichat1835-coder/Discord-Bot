@@ -10,7 +10,7 @@ function dispatchRecoveryAlert({ code, title, description, details = {} }) {
     try {
         const { sendWebhookEvent } = require("../../../core/webhooks");
         if (typeof sendWebhookEvent === "function") {
-            sendWebhookEvent({
+            Promise.resolve(sendWebhookEvent({
                 category: "CAMPAIGN",
                 severity: "CRITICAL",
                 actionRequired: true,
@@ -22,14 +22,14 @@ function dispatchRecoveryAlert({ code, title, description, details = {} }) {
                     value: String(value),
                     inline: true
                 }))
-            });
+            })).catch(() => {});
         }
     } catch (err) {
         // Silently ignore telemetry failure during recovery alert dispatch
     }
 }
 
-async function editRecoveryFailureMessage({ client, panel, updatedPanel, targetGuildName }) {
+async function editRecoveryFailureMessage({ client, panel, updatedPanel, targetGuildName, sourceGuildName = null }) {
     if (!client || !panel.channelId || !panel.messageId) return;
     try {
         const channel = await client.channels?.fetch?.(panel.channelId).catch(() => null);
@@ -38,14 +38,19 @@ async function editRecoveryFailureMessage({ client, panel, updatedPanel, targetG
         if (!message) return;
 
         const { getMode } = require("../modes/modeRegistry");
-        const { buildPanelPayload } = require("../ui/panelBuilder");
+        const { buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
         const mode = getMode(panel.mode || "ALL_TO_TARGET");
+        const resolvedSourceGuildName = sourceGuildName ||
+            (panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null) ||
+            null;
         const payload = buildPanelPayload({
             mode,
             panelState: updatedPanel,
             readyCount: updatedPanel.lastReadyCount,
             liveJob: null,
-            targetGuildName: targetGuildName || panel.targetGuildId || "เซิร์ฟเวอร์เป้าหมาย"
+            sourceGuildName: resolvedSourceGuildName,
+            targetGuildName: targetGuildName || panel.targetGuildId || "เซิร์ฟเวอร์เป้าหมาย",
+            allowAttachmentReference: hasMessageBannerAttachment(message)
         });
         await message.edit(payload).catch(() => {});
     } catch (err) {
@@ -53,7 +58,7 @@ async function editRecoveryFailureMessage({ client, panel, updatedPanel, targetG
     }
 }
 
-async function updatePanelRecoveryFailure({ client, repository, jobId, channelId, errorMsg, targetGuildName }) {
+async function updatePanelRecoveryFailure({ client, repository, jobId, channelId, errorMsg, targetGuildName, sourceGuildName = null }) {
     try {
         if (!repository) return;
         let panel = null;
@@ -79,7 +84,7 @@ async function updatePanelRecoveryFailure({ client, repository, jobId, channelId
             repository.savePanel(updatedPanel);
         }
 
-        await editRecoveryFailureMessage({ client, panel, updatedPanel, targetGuildName });
+        await editRecoveryFailureMessage({ client, panel, updatedPanel, targetGuildName, sourceGuildName });
     } catch (err) {
         // Ignore failure when updating panel state for recovery failure
     }
@@ -264,6 +269,36 @@ async function resumeInterruptedWorker({ client, repository, interruptedJob, tar
         if (!workerPromise) {
             throw new Error("Worker promise was null or undefined");
         }
+        workerPromise.catch(async (loopErr) => {
+            const failMsg = `งานที่กู้คืนล้มเหลวระหว่างดำเนินการ: ${sanitizeUserFacingError(loopErr?.message || "Worker terminated unexpectedly")}`;
+            try {
+                repository.updateJob(interruptedJob.id, {
+                    status: "FAILED",
+                    lastError: failMsg,
+                    completedAt: Date.now()
+                });
+                await updatePanelRecoveryFailure({
+                    client,
+                    repository,
+                    jobId: interruptedJob.id,
+                    channelId: interruptedJob.startedByChannelId,
+                    errorMsg: failMsg,
+                    targetGuildName: interruptedJob.targetGuildName,
+                    sourceGuildName: interruptedJob.sourceGuildName
+                });
+            } catch {
+                // Best-effort failure cleanup on recovered worker error
+            }
+            dispatchRecoveryAlert({
+                code: "join_campaign.recovered_worker_failed",
+                title: "Join Campaign: งานที่กู้คืนล้มเหลวระหว่างดำเนินการ",
+                description: loopErr?.message || failMsg,
+                details: {
+                    campaignId: interruptedJob.id,
+                    targetGuildId: interruptedJob.targetGuildId
+                }
+            });
+        });
         return { recovered: true, jobId: interruptedJob.id, workerPromise };
     } catch (err) {
         console.error(`[JoinCampaign] ❌ ไม่สามารถกู้คืนงานเดิมได้:`, err.message);

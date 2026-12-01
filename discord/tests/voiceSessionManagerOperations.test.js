@@ -432,6 +432,19 @@ test("Voice SessionManager Operations Suite", async (t) => { // NOSONAR -- node:
 
         sm.getAllSessions().delete(sessionId);
     });
+
+    await t.test("20. getSetting returns cached value when offline and fallback when uncached", async () => {
+        sm._test.setSettingCacheForTest("idleTimeoutHrs", "4");
+        try {
+            const cached = await sm.getSetting("idleTimeoutHrs", null);
+            assert.equal(cached, "4");
+        } finally {
+            sm._test.clearSettingCacheForTest("idleTimeoutHrs");
+        }
+
+        const uncached = await sm.getSetting("idleTimeoutHrs", "default_val");
+        assert.equal(uncached, "default_val");
+    });
 });
 
 

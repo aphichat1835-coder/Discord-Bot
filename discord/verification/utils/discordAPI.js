@@ -22,6 +22,12 @@ const { PermissionFlagsBits } = require("discord.js");
 const { MessageActionRow, MessageButton, MessageEmbed } = require("../../core/discordBuilders");
 
 const { sanitizeLogText } = require("./safeLogger");
+const {
+    sleep,
+    parseRetryAfterMs,
+    awaitCoordinatorBotBackoff: _awaitCoordinatorBotBackoff,
+    resolveHttpRetryDelay: _resolveHttpRetryDelay
+} = require("./discordRateLimitHelper");
 const dmService = require("../../dm");
 const config = require("../../config.json");
 const { readFiniteInteger } = require("../../core/numbers");
@@ -136,42 +142,6 @@ class DiscordApiError extends Error {
 function isOAuthInvalidGrantError(err) {
     return err?.providerCode === "invalid_grant" ||
         (Number(err?.status) === 400 && String(err?.message || "").includes("invalid_grant"));
-}
-
-function sleep(ms, signal) {
-    if (signal?.aborted) {
-        const err = new Error("This operation was aborted");
-        err.name = "AbortError";
-        return Promise.reject(err);
-    }
-    // Retry backoff is awaited control flow; an unref'd timer can let Node exit
-    // while the returned promise is still pending.
-    return new Promise((resolve, reject) => {
-        let timer;
-        let onAbort;
-        if (signal) {
-            onAbort = () => {
-                clearTimeout(timer);
-                const err = new Error("This operation was aborted");
-                err.name = "AbortError";
-                reject(err);
-            };
-            signal.addEventListener("abort", onAbort, { once: true });
-        }
-        timer = setTimeout(() => {
-            if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-            resolve();
-        }, ms);
-    });
-}
-
-function parseRetryAfterMs(res) {
-    const header = res.headers?.get?.("retry-after");
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds > 0) {
-        return Math.min(Math.round(seconds * 1000), 5 * 60 * 1000);
-    }
-    return null;
 }
 
 function normalizeDiscordApiPath(input) {
@@ -303,17 +273,8 @@ function requestDiscordApi(endpointPath, options = {}) {
     });
 }
 
-function shouldRetryResponse(status, attempt, attempts) {
-    return (status === 429 || status >= 500) && attempt < attempts;
-}
-
-function calculateRetryDelay(res, attempt) {
-    const retryAfter = parseRetryAfterMs(res);
-    return retryAfter ?? Math.min(250 * attempt, 1500);
-}
-
 async function fetchWithRetry(pathAndSearch, options = {}) {
-    const { retries, timeoutMs: rawTimeoutMs, label, ...fetchOptions } = options;
+    const { retries, timeoutMs: rawTimeoutMs, label, callerManagedRetry, subsystem, ...fetchOptions } = options;
     const endpointPath = normalizeDiscordApiPath(pathAndSearch);
     const attempts = Math.max(1, Number(retries || 3) || 3);
     const timeoutMs = Math.max(1000, Number(rawTimeoutMs || 10000) || 10000);
@@ -323,6 +284,10 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
             const abortErr = new Error("This operation was aborted");
             abortErr.name = "AbortError";
             throw abortErr;
+        }
+
+        if (!callerManagedRetry) {
+            await _awaitCoordinatorBotBackoff(fetchOptions.headers, fetchOptions.signal);
         }
 
         const controller = new AbortController();
@@ -341,8 +306,9 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
                 signal: controller.signal
             });
 
-            if (shouldRetryResponse(res.status, attempt, attempts)) {
-                await sleep(calculateRetryDelay(res, attempt), fetchOptions.signal);
+            const retryDelay = await _resolveHttpRetryDelay(res, attempt, attempts, fetchOptions.headers, subsystem);
+            if (retryDelay !== null) {
+                await sleep(retryDelay, fetchOptions.signal);
                 return attemptRequest(attempt + 1);
             }
 
@@ -1013,84 +979,53 @@ function validateBotCanUseChannel({ botMember, roles, channel }) {
    Guild Join / Role
 ============================================================================= */
 
-async function addMemberToGuild(guildId, userId, accessToken, options = {}) {
-    if (!guildId || !userId || !accessToken) {
-        return {
-            ok: false,
-            status: 400,
-            error: "Missing guildId/userId/accessToken"
-        };
-    }
-
-    if (!hasBotToken()) {
-        return {
-            ok: false,
-            status: 500,
-            error: "Missing bot token"
-        };
-    }
-
+function _buildGuildJoinRequest(guildId, userId, accessToken, options = {}) {
     const callerManaged = Boolean(options?.callerManagedRetry);
-    const retries = callerManaged ? 1 : (Number(options?.retries) || 3);
-
-    const headers = {
-        Authorization: `Bot ${getBotToken()}`,
-        "Content-Type": "application/json",
-        "X-Audit-Log-Reason": encodeURIComponent(options?.auditReason || "OAuth2 Verification guilds.join")
-    };
-
-    const bodyObj = {
-        access_token: accessToken
-    };
     let roleList = [];
     if (Array.isArray(options)) {
         roleList = options;
     } else if (Array.isArray(options?.roles)) {
         roleList = options.roles;
     }
-    if (roleList.length > 0) {
-        bodyObj.roles = roleList;
-    }
-
-    let res;
-    try {
-        res = await fetchWithRetry(`/guilds/${guildId}/members/${userId}`, {
+    const bodyObj = roleList.length > 0 ? { access_token: accessToken, roles: roleList } : { access_token: accessToken };
+    return {
+        callerManaged,
+        path: `/guilds/${guildId}/members/${userId}`,
+        fetchOpts: {
             method: "PUT",
-            headers,
+            headers: botHeaders({ "Content-Type": "application/json", "X-Audit-Log-Reason": encodeURIComponent(options?.auditReason || "OAuth2 Verification guilds.join") }),
             body: JSON.stringify(bodyObj),
-            retries,
+            retries: callerManaged ? 1 : (Number(options?.retries) || 3),
+            callerManagedRetry: callerManaged,
+            subsystem: options?.subsystem || "joinCampaign",
             timeoutMs: options?.timeoutMs || 10000,
             signal: options?.signal
-        });
-    } catch (err) {
-        if (callerManaged) {
-            return {
-                ok: false,
-                status: Number(err?.status) || 0,
-                error: err,
-                retryable: err?.retryable !== false
-            };
         }
-        throw err;
+    };
+}
+
+async function addMemberToGuild(guildId, userId, accessToken, options = {}) {
+    if (!guildId || !userId || !accessToken) {
+        return { ok: false, status: 400, error: "Missing guildId/userId/accessToken" };
+    }
+    if (!hasBotToken()) {
+        return { ok: false, status: 500, error: "Missing bot token" };
+    }
+
+    const { callerManaged, path, fetchOpts } = _buildGuildJoinRequest(guildId, userId, accessToken, options);
+    let res;
+    try {
+        res = await fetchWithRetry(path, fetchOpts);
+    } catch (err) {
+        if (!callerManaged) throw err;
+        return { ok: false, status: Number(err?.status) || 0, error: err, retryable: err?.retryable !== false };
     }
 
     if (res.status === 201 || res.status === 204) {
-        return {
-            ok: true,
-            status: res.status
-        };
+        return { ok: true, status: res.status };
     }
-
     const error = await readError(res);
-    const retryAfter = parseRetryAfterMs(res);
-
-    return {
-        ok: false,
-        status: res.status,
-        retryAfter,
-        headers: res.headers,
-        error
-    };
+    return { ok: false, status: res.status, retryAfter: parseRetryAfterMs(res, error), headers: res.headers, error };
 }
 
 async function addRoleToMember(guildId, userId, roleId) {
@@ -1586,6 +1521,7 @@ module.exports = {
         prepareDiscordRequestHeaders,
         DISCORD_API_BODY_MAX_BYTES,
         prepareMessagePayload,
-        buildMultipartFormData
+        buildMultipartFormData,
+        parseRetryAfterMs
     }
 };

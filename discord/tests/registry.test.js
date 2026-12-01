@@ -17,6 +17,8 @@ test("slash command names are unique and include supported command groups", () =
     assert.equal(unique.size, names.length);
     assert.equal(names.length, 19);
     assert.equal(names.at(-1), "join-panel");
+    const joinPanelCmd = slashCommandsData.find(command => command.name === "join-panel");
+    assert.equal(joinPanelCmd?.options, undefined);
 
     for (const expected of [
         "voice-online",

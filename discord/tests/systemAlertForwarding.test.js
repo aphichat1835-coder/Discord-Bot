@@ -222,3 +222,47 @@ test("systemAlertForwarding: initLogCapture mutes normalized duplicate-alert lin
     }
 });
 
+test("systemAlertForwarding: mutes MongoDB TLS/network setting errors and dedupes 3-minute recurring errors", () => {
+    const system = require("../index/system");
+    const dispatched = [];
+    const origSendAlert = webhooks.sendAlertWebhook;
+    webhooks.sendAlertWebhook = async (payload) => {
+        dispatched.push(payload);
+        return true;
+    };
+
+    const origConsoleError = console.error;
+    const origConsoleWarn = console.warn;
+    const origConsoleLog = console.log;
+    const origDateNow = Date.now;
+    let fakeNow = Date.UTC(2023, 10, 14, 22, 13, 20);
+
+    try {
+        Date.now = () => fakeNow;
+        system.initLogCapture(100);
+
+        // MongoDB TLS & transient network setting errors must be muted completely
+        console.error("[DATABASE] ❌ Failed to get setting idleTimeoutHrs: Client network socket disconnected before secure TLS connection was established");
+        console.error("[DATABASE] ❌ Failed to get setting maintenanceMode: MongoServerSelectionError: connection refused");
+        console.error("[DATABASE] ❌ Failed to set setting idleTimeoutHrs: read ECONNREFUSED 127.0.0.1:27017");
+        assert.equal(dispatched.length, 0, "Transient MongoDB TLS/network setting errors must be muted");
+
+        // Recurring non-muted error every 3 minutes must be deduped within the 5-minute window
+        console.error("[DATABASE] ❌ Unexpected schema corruption in session index");
+        fakeNow += 3 * 60 * 1000;
+        console.error("[DATABASE] ❌ Unexpected schema corruption in session index");
+        assert.equal(dispatched.length, 1, "Repeated error at +3m must be deduped within 5m window");
+
+        // After >5 minutes window expires, it may alert again
+        fakeNow += 5 * 60 * 1000 + 1;
+        console.error("[DATABASE] ❌ Unexpected schema corruption in session index");
+        assert.equal(dispatched.length, 2, "Repeated error after 5m window should alert again");
+    } finally {
+        Date.now = origDateNow;
+        console.error = origConsoleError;
+        console.warn = origConsoleWarn;
+        console.log = origConsoleLog;
+        webhooks.sendAlertWebhook = origSendAlert;
+    }
+});
+

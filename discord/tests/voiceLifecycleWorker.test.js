@@ -308,4 +308,58 @@ test("Voice Lifecycle: lifecycleRecovery helper contracts", async (t) => { // NO
         assert.equal(stoppedSessions.length, 1);
         assert.equal(stoppedSessions[0], "idle_sess");
     });
+
+    await t.test("cleanupIdleSessions uses cached idleTimeoutHrs before querying getSetting", async () => {
+        const stoppedSessions = [];
+        let getSettingCalls = 0;
+        const now = Date.now();
+        const mockSessions = new Map([
+            ["idle_cached_sess", { lastActivity: now - (4 * 3600 * 1000) }]
+        ]);
+
+        await cleanupIdleSessions({
+            getAllSessions: () => mockSessions,
+            getCachedSetting: () => "2",
+            getSetting: async () => {
+                getSettingCalls += 1;
+                return "24";
+            },
+            stopSession: async (id) => {
+                stoppedSessions.push(id);
+                return true;
+            }
+        });
+
+        assert.equal(getSettingCalls, 0);
+        assert.deepEqual(stoppedSessions, ["idle_cached_sess"]);
+    });
+
+    await t.test("cleanupIdleSessions falls through to getSetting when real getCachedSetting has empty cache", async () => {
+        const sessionManager = require("../voiceWorker/sessionManager");
+        sessionManager._test.clearSettingCacheForTest("idleTimeoutHrs");
+
+        const stoppedSessions = [];
+        let getSettingCalls = 0;
+        const now = Date.now();
+        const mockSessions = new Map([
+            ["idle_uncached_sess", { lastActivity: now - (4 * 3600 * 1000) }],
+            ["fresh_uncached_sess", { lastActivity: now - (30 * 60 * 1000) }]
+        ]);
+
+        await cleanupIdleSessions({
+            getAllSessions: () => mockSessions,
+            getCachedSetting: sessionManager.getCachedSetting,
+            getSetting: async () => {
+                getSettingCalls += 1;
+                return "2";
+            },
+            stopSession: async (id) => {
+                stoppedSessions.push(id);
+                return true;
+            }
+        });
+
+        assert.equal(getSettingCalls, 1);
+        assert.deepEqual(stoppedSessions, ["idle_uncached_sess"]);
+    });
 });

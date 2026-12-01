@@ -448,6 +448,26 @@ class JoinCampaignRepository {
     // --- Panel State Operations ---
     savePanel(data) {
         const now = Date.now();
+        const existing = data?.messageId ? this.findPanelByMessageId(data.messageId) : null;
+        const resolveStringField = (prop) => {
+            if (Object.hasOwn(data, prop) && data[prop] !== undefined) {
+                return data[prop] ? String(data[prop]) : null;
+            }
+            return existing ? (existing[prop] ?? null) : null;
+        };
+        const resolveNumberField = (prop, fallbackProp = null) => {
+            if (Object.hasOwn(data, prop) && data[prop] !== undefined) {
+                return data[prop] !== null ? Number(data[prop]) : null;
+            }
+            if (fallbackProp && Object.hasOwn(data, fallbackProp) && data[fallbackProp] !== undefined) {
+                return data[fallbackProp] !== null ? Number(data[fallbackProp]) : null;
+            }
+            return existing ? (existing[prop] ?? null) : null;
+        };
+        const resolvedMode = (Object.hasOwn(data, "mode") && data.mode !== undefined)
+            ? String(data.mode || "ALL_TO_TARGET")
+            : String(existing?.mode || "ALL_TO_TARGET");
+
         const stmt = this.db.prepare(`
             INSERT INTO join_campaign_panels (
                 message_id, channel_id, guild_id, mode, source_guild_id, target_guild_id,
@@ -466,24 +486,17 @@ class JoinCampaignRepository {
                 updated_at = excluded.updated_at
         `);
 
-        let readyCountValue = null;
-        if (data.lastReadyCount !== undefined && data.lastReadyCount !== null) {
-            readyCountValue = Number(data.lastReadyCount);
-        } else if (data.readyCount !== undefined && data.readyCount !== null) {
-            readyCountValue = Number(data.readyCount);
-        }
-
         stmt.run(
             String(data.messageId),
             String(data.channelId),
             String(data.guildId),
-            String(data.mode || "ALL_TO_TARGET"),
-            data.sourceGuildId ? String(data.sourceGuildId) : null,
-            data.targetGuildId ? String(data.targetGuildId) : null,
-            data.activeJobId ? String(data.activeJobId) : null,
-            data.requestedAmount !== undefined && data.requestedAmount !== null ? Number(data.requestedAmount) : null,
-            readyCountValue,
-            data.lastStatusSummary ? String(data.lastStatusSummary) : null,
+            resolvedMode,
+            resolveStringField("sourceGuildId"),
+            resolveStringField("targetGuildId"),
+            resolveStringField("activeJobId"),
+            resolveNumberField("requestedAmount"),
+            resolveNumberField("lastReadyCount", "readyCount"),
+            resolveStringField("lastStatusSummary"),
             now
         );
 
@@ -513,6 +526,12 @@ class JoinCampaignRepository {
 
     deletePanelByMessageId(messageId) {
         const info = this.db.prepare("DELETE FROM join_campaign_panels WHERE message_id = ?").run(String(messageId));
+        return info.changes;
+    }
+
+    deletePanelsByGuildId(guildId) {
+        if (!guildId) return 0;
+        const info = this.db.prepare("DELETE FROM join_campaign_panels WHERE guild_id = ?").run(String(guildId));
         return info.changes;
     }
 
