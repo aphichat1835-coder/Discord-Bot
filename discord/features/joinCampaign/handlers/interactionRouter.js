@@ -5,11 +5,26 @@ const emoji = require("../ui/emojis");
 const { isOwner } = require("./commandHandler");
 const { getMode } = require("../modes/modeRegistry");
 const { buildBaseSetupModal, buildStartOptionsModal, CUSTOM_IDS } = require("../ui/modals");
-const { IDS: PANEL_IDS, buildLauncherPanelPayload, buildPanelPayload } = require("../ui/panelBuilder");
+const { IDS: PANEL_IDS, buildLauncherPanelPayload, buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
 const { IDS: CONFIRM_IDS, buildConfirmActionRow } = require("../ui/confirmationBuilder");
 const { handleModalSubmit } = require("./modalSubmitHandler");
 const joinCampaignService = require("../services/joinCampaignService");
 const database = require("../../../../database/index");
+
+const stageConfirmEditQueues = new Map();
+
+function _enqueueStageConfirmEdit(stageId, task) {
+    if (!stageId) return task();
+    const prev = stageConfirmEditQueues.get(stageId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    const tracked = next.finally(() => {
+        if (stageConfirmEditQueues.get(stageId) === tracked) {
+            stageConfirmEditQueues.delete(stageId);
+        }
+    });
+    stageConfirmEditQueues.set(stageId, tracked);
+    return next;
+}
 
 function isJoinCampaignInteraction(interaction) {
     const id = interaction.customId || "";
@@ -40,11 +55,27 @@ function _inferModeIdFromMessage(message) {
     return null;
 }
 
+async function _replyStalePanel(interaction) {
+    const payload = {
+        content: `> ${emoji.alert} แผงควบคุมนี้ไม่ใช่แผงล่าสุดของห้องนี้แล้ว กรุณาใช้แผงล่าสุด หรือสั่ง \`/join-panel\` ใหม่นะครับ`,
+        flags: MessageFlags.Ephemeral
+    };
+    if (interaction.replied || interaction.deferred) {
+        if (typeof interaction.followUp === "function") await interaction.followUp(payload);
+    } else if (typeof interaction.reply === "function") {
+        await interaction.reply(payload);
+    }
+}
+
 async function _handleModeSelect(interaction, repository) {
     const selectedModeId = interaction.values?.[0];
     const mode = getMode(selectedModeId);
     const existingPanel = repository.findPanelByChannelId(interaction.channelId);
-    const messageId = existingPanel?.messageId || interaction.message?.id;
+    if (existingPanel?.messageId && interaction.message?.id && existingPanel.messageId !== interaction.message.id) {
+        await _replyStalePanel(interaction);
+        return;
+    }
+    const messageId = interaction.message?.id || existingPanel?.messageId;
 
     if (messageId) {
         repository.savePanel({
@@ -59,7 +90,10 @@ async function _handleModeSelect(interaction, repository) {
         });
     }
 
-    const payload = buildLauncherPanelPayload({ mode });
+    const payload = buildLauncherPanelPayload({
+        mode,
+        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+    });
     if (typeof interaction.update === "function") {
         await interaction.update(payload);
     } else if (typeof interaction.deferUpdate === "function") {
@@ -136,7 +170,8 @@ async function _updateMainPanelRunningState(client, repository, channelId, reque
                 requestedAmount: targetQuota
             },
             sourceGuildName: sourceGuild?.name || null,
-            targetGuildName: targetGuild?.name || panel.targetGuildId
+            targetGuildName: targetGuild?.name || panel.targetGuildId,
+            allowAttachmentReference: hasMessageBannerAttachment(message)
         });
         await message.edit(payload).catch(() => {});
     } catch (_) {
@@ -169,26 +204,31 @@ async function _handleConfirmButton(interaction, client, repository) {
             const preservedComponents = interaction.message?.components?.length
                 ? interaction.message.components
                 : [buildConfirmActionRow(stageId)];
-            await _respondConfirmInteraction(interaction, {
-                content: `> ${emoji.error} **ไม่สามารถเริ่มงานได้:** ${result.error}\n> *(สามารถกดปุ่มยืนยันด้านล่างเพื่อลองใหม่อีกครั้งได้ครับ)*`,
-                embeds: interaction.message?.embeds ?? [],
-                components: preservedComponents
+            await _enqueueStageConfirmEdit(stageId, async () => {
+                if (joinCampaignService.isStageStarted?.(stageId)) {
+                    return;
+                }
+                await _respondConfirmInteraction(interaction, {
+                    content: `> ${emoji.error} **ไม่สามารถเริ่มงานได้:** ${result.error}\n> *(สามารถกดปุ่มยืนยันด้านล่างเพื่อลองใหม่อีกครั้งได้ครับ)*`,
+                    embeds: interaction.message?.embeds ?? [],
+                    components: preservedComponents
+                });
             });
             return;
         }
-        await _respondConfirmInteraction(interaction, {
+        await _enqueueStageConfirmEdit(stageId, () => _respondConfirmInteraction(interaction, {
             content: `> ${emoji.error} **ไม่สามารถเริ่มงานได้:** ${result.error}`,
             embeds: [],
             components: []
-        });
+        }));
         return;
     }
 
-    await _respondConfirmInteraction(interaction, {
+    await _enqueueStageConfirmEdit(stageId, () => _respondConfirmInteraction(interaction, {
         content: `> ${emoji.boost} ${result.message}`,
         embeds: [],
         components: []
-    });
+    }));
 
     await _updateMainPanelRunningState(client, repository, interaction.channelId, result.requestedAmount);
 }
@@ -202,26 +242,27 @@ async function _replyOwnerOnly(interaction) {
     else await interaction.reply(reply);
 }
 
-const BUTTON_HANDLERS = Object.freeze({
-    [PANEL_IDS.BTN_SETUP]: (interaction, _client, repository) => _handleSetupButton(interaction, repository),
-    [PANEL_IDS.BTN_START]: (interaction, _client, repository) => _handleStartButton(interaction, repository),
-    [PANEL_IDS.BTN_RUNNING]: (interaction) => interaction.reply({
-        content: `> ${emoji.loading} ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จสิ้นก่อนนะครับ`,
-        flags: MessageFlags.Ephemeral
-    })
-});
-
 async function _dispatchButtonInteraction(interaction, client, repository) {
-    const handler = BUTTON_HANDLERS[interaction.customId];
-    if (handler) {
-        await handler(interaction, client, repository);
-        return true;
+    switch (interaction.customId) {
+        case PANEL_IDS.BTN_SETUP:
+            await _handleSetupButton(interaction, repository);
+            return true;
+        case PANEL_IDS.BTN_START:
+            await _handleStartButton(interaction, repository);
+            return true;
+        case PANEL_IDS.BTN_RUNNING:
+            await interaction.reply({
+                content: `> ${emoji.loading} ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จสิ้นก่อนนะครับ`,
+                flags: MessageFlags.Ephemeral
+            });
+            return true;
+        default:
+            if (interaction.customId.startsWith(CONFIRM_IDS.BTN_CONFIRM_PREFIX)) {
+                await _handleConfirmButton(interaction, client, repository);
+                return true;
+            }
+            return false;
     }
-    if (interaction.customId.startsWith(CONFIRM_IDS.BTN_CONFIRM_PREFIX)) {
-        await _handleConfirmButton(interaction, client, repository);
-        return true;
-    }
-    return false;
 }
 
 async function handleJoinCampaignInteraction(interaction, client) {

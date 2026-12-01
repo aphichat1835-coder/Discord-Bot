@@ -483,14 +483,16 @@ async function forceReconnectSession(sessionId, deps = {}) {
     }
 }
 
+const IDLE_SETTING_CACHE_MISS = Symbol("idle_setting_cache_miss");
+
 async function _resolveIdleMaxTimeoutMs(deps = {}) {
     const getCachedSetting = deps.getCachedSetting
         || (!deps.getSetting && typeof sessionManager.getCachedSetting === "function"
             ? sessionManager.getCachedSetting.bind(sessionManager)
             : null);
-    const cachedHrs = getCachedSetting ? getCachedSetting("idleTimeoutHrs", undefined) : undefined;
+    const cachedHrs = getCachedSetting ? getCachedSetting("idleTimeoutHrs", IDLE_SETTING_CACHE_MISS) : IDLE_SETTING_CACHE_MISS;
     const getSetting = deps.getSetting || sessionManager.getSetting.bind(sessionManager);
-    const savedHrs = cachedHrs !== undefined
+    const savedHrs = (cachedHrs !== IDLE_SETTING_CACHE_MISS && cachedHrs !== undefined)
         ? cachedHrs
         : await getSetting("idleTimeoutHrs", null).catch(() => null);
     const parsedHrs = Number.parseInt(savedHrs, 10);

@@ -38,7 +38,7 @@ async function editRecoveryFailureMessage({ client, panel, updatedPanel, targetG
         if (!message) return;
 
         const { getMode } = require("../modes/modeRegistry");
-        const { buildPanelPayload } = require("../ui/panelBuilder");
+        const { buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
         const mode = getMode(panel.mode || "ALL_TO_TARGET");
         const resolvedSourceGuildName = sourceGuildName ||
             (panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null) ||
@@ -49,7 +49,8 @@ async function editRecoveryFailureMessage({ client, panel, updatedPanel, targetG
             readyCount: updatedPanel.lastReadyCount,
             liveJob: null,
             sourceGuildName: resolvedSourceGuildName,
-            targetGuildName: targetGuildName || panel.targetGuildId || "เซิร์ฟเวอร์เป้าหมาย"
+            targetGuildName: targetGuildName || panel.targetGuildId || "เซิร์ฟเวอร์เป้าหมาย",
+            allowAttachmentReference: hasMessageBannerAttachment(message)
         });
         await message.edit(payload).catch(() => {});
     } catch (err) {

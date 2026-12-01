@@ -4009,15 +4009,15 @@ test("Join Campaign: Codex P1 / CodeRabbit #3/#4/#5 — bot 401/50014 isolation,
         // 3. CodeRabbit #4: Forced-refresh retry after 50025 awaits backoff set while token refresh was pending
         const backoffToken = "bot-refresh-backoff-tok";
         let retrySentAt = 0;
-        let backoffSetAt = 0;
+        let backoffUntil = 0;
         oauthTokenManager.listAccessTokenCandidates = async () => ({
             candidates: [{ userId: "u_refresh_wait", tokenField: "oauth" }],
             hasMore: false
         });
         oauthTokenManager.getAccessToken = async ({ forceRefresh }) => {
             if (forceRefresh) {
-                backoffSetAt = Date.now();
                 coordinator.applyTokenBackoff(backoffToken, 160, { subsystem: "test", reason: "429_rate_limit" });
+                backoffUntil = Number(coordinator.getTokenBackoffState(backoffToken)?.backoffUntil || 0);
                 return { accessToken: "fresh_after_backoff" };
             }
             return { accessToken: "stale_before_refresh" };
@@ -4051,32 +4051,49 @@ test("Join Campaign: Codex P1 / CodeRabbit #3/#4/#5 — bot 401/50014 isolation,
             config: { maxConcurrency: 1 }
         });
         await campaignWorker.waitForCompletion();
-        assert.ok(retrySentAt - backoffSetAt >= 120, `Forced-refresh retry waited only ${retrySentAt - backoffSetAt}ms`);
+        assert.ok(backoffUntil > 0, "Expected coordinator backoffUntil deadline to be captured");
+        assert.ok(retrySentAt >= backoffUntil, `Forced-refresh retry sent at ${retrySentAt} before backoffUntil ${backoffUntil}`);
         coordinator.reset();
 
-        // 4. CodeRabbit #5: Completing quota while _refillCandidateQueue awaits stream does not deadlock on Promise.race([])
+        // 4. CodeRabbit #5: Completing quota while _refillCandidateQueue awaits stream overlaps active join and finishes COMPLETED
         let refillGateResolve;
+        const refillGate = new Promise(resolve => { refillGateResolve = resolve; });
+        let refillStartedResolve;
+        const refillStarted = new Promise(resolve => { refillStartedResolve = resolve; });
+        let join61GateResolve;
+        const join61Gate = new Promise(resolve => { join61GateResolve = resolve; });
+        let join61StartedResolve;
+        const join61Started = new Promise(resolve => { join61StartedResolve = resolve; });
+
         let refillCalls = 0;
+        let refill2Resolved = false;
+        const initialPageCandidates = Array.from({ length: 100 }, (_, idx) => ({
+            _id: `c${idx + 1}`,
+            recordId: `c${idx + 1}`,
+            userId: `u_quota_${idx + 1}`,
+            tokenField: "oauth"
+        }));
         const jobRaceGuard = repo.createJob({
             id: `job_race_guard_${Date.now()}`,
             mode: "ALL_TO_TARGET",
             targetGuildId: "123456789012345678",
             targetGuildName: "Target Guild",
             status: "RUNNING",
-            requestedAmount: 1,
-            selectedAmount: 1
+            requestedAmount: 61,
+            selectedAmount: 100
         });
         oauthTokenManager.listAccessTokenCandidates = async ({ afterId } = {}) => {
             refillCalls += 1;
             if (!afterId && refillCalls === 1) {
                 return {
-                    candidates: [{ _id: "c1", recordId: "c1", userId: "u_quota_1", tokenField: "oauth" }],
+                    candidates: initialPageCandidates,
                     hasMore: true,
-                    nextCursor: "c1"
+                    nextCursor: "c100"
                 };
             }
-            // Wait long enough for active task (u_quota_1) to complete quota and leave activeTasks before refill resolves
-            await new Promise(resolve => { refillGateResolve = resolve; setTimeout(resolve, 40); });
+            refillStartedResolve();
+            await refillGate;
+            refill2Resolved = true;
             return { candidates: [], hasMore: false };
         };
         oauthTokenManager.getAccessToken = async () => ({ accessToken: "ok_tok" });
@@ -4085,16 +4102,39 @@ test("Join Campaign: Codex P1 / CodeRabbit #3/#4/#5 — bot 401/50014 isolation,
             job: jobRaceGuard,
             client: { guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target Guild" }]]) } },
             repository: repo,
-            discord: { addMemberToGuild: async () => ({ ok: true, status: 201 }) },
+            discord: {
+                addMemberToGuild: async (_guildId, userId) => {
+                    if (userId === "u_quota_61") {
+                        join61StartedResolve();
+                        await join61Gate;
+                    }
+                    return { ok: true, status: 201 };
+                }
+            },
             tokenCoordinator: coordinator,
             targetMemberIds: new Set(),
-            config: { maxConcurrency: 1 }
+            config: { maxConcurrency: 1, progressEvery: 1000 }
         });
+
+        await Promise.all([join61Started, refillStarted]);
+        assert.equal(refillCalls, 2, "Second refill must start while active join 61 is in flight");
+        assert.equal(refill2Resolved, false, "Second refill must remain open before join 61 completes");
+
+        join61GateResolve();
+        const deadlineMs = Date.now() + 1000;
+        while ((repo.findJobById(jobRaceGuard.id)?.joinedCount || 0) < 61 && Date.now() < deadlineMs) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.equal(repo.findJobById(jobRaceGuard.id)?.joinedCount, 61, "Active join must reach quota while refill is open");
+        assert.equal(refill2Resolved, false, "Refill must still overlap quota completion before gate release");
+        const overlapVerified = true;
+
+        refillGateResolve();
         await Promise.race([
             workerPromise,
             new Promise((_, rej) => setTimeout(() => rej(new Error("Worker hung on Promise.race([])")), 1500))
         ]);
-        refillGateResolve?.();
+        assert.equal(overlapVerified, true);
         assert.equal(repo.findJobById(jobRaceGuard.id)?.status, "COMPLETED");
     } finally {
         global.setInterval = origInterval;
@@ -4293,6 +4333,103 @@ test("Join Campaign: Coverage & Sonar edge paths across batchLogger, modes, clea
         oauthTokenManager.getAccessToken = origGetAccessToken;
         if (prevOwner !== undefined) process.env.OWNER_ID = prevOwner;
         else delete process.env.OWNER_ID;
+    }
+});
+
+test("Join Campaign: Worker publishes 429 backoff past maxRateLimitRetries, rechecks backoff before first add, and honors live quarantine", async () => {
+    const repo = database.repositories.joinCampaign;
+    const coordinator = require("../tokens/tokenCoordinator");
+    const oauthTokenManager = require("../tokens/oauthTokenManager");
+    const { awaitSharedBotBackoff } = require("../features/joinCampaign/worker/coordinatorBridge");
+    const origListCandidates = oauthTokenManager.listAccessTokenCandidates;
+    const origGetAccessToken = oauthTokenManager.getAccessToken;
+    coordinator.reset();
+
+    try {
+        // 1. 429 beyond maxRateLimitRetries still updates ctx.backoffUntil and publishes to coordinator
+        const terminalRlToken = "bot-terminal-429-tok";
+        const ctx = { consecutiveSuccesses: 2, currentConcurrency: 4, backoffUntil: 0 };
+        const rateLimitRetries = new Map([["u_rl_cap", 1]]);
+        const outcomes = [];
+        await campaignWorker._handleRateLimitResponse({
+            res: { status: 429, retryAfter: 30000, error: { retry_after: 30 } },
+            userId: "u_rl_cap",
+            ctx,
+            config: { maxRateLimitRetries: 1 },
+            minConcurrency: 1,
+            rateLimitRetries,
+            recordItemOutcome: async (entry) => outcomes.push(entry),
+            tokenCoordinator: coordinator,
+            botToken: terminalRlToken
+        });
+        assert.equal(outcomes[0]?.status, "failed");
+        assert.equal(outcomes[0]?.error, "rate_limit_retries_exceeded");
+        assert.ok(ctx.backoffUntil >= Date.now() + 25000, "ctx.backoffUntil must be set even when candidate fails on max retries");
+        const coordState = coordinator.getTokenBackoffState(terminalRlToken);
+        assert.ok(coordState.remainingMs >= 25000, `Coordinator backoff must be published on terminal 429, got ${coordState.remainingMs}ms`);
+        coordinator.reset();
+
+        // 2. First _performGuildAdd rechecks shared backoff set while OAuth token lookup was pending
+        const firstAddToken = "bot-first-add-backoff-tok";
+        let firstAddSentAt = 0;
+        let firstBackoffUntil = 0;
+        oauthTokenManager.listAccessTokenCandidates = async () => ({
+            candidates: [{ userId: "u_first_bo", tokenField: "oauth" }],
+            hasMore: false
+        });
+        oauthTokenManager.getAccessToken = async () => {
+            coordinator.applyTokenBackoff(firstAddToken, 150, { subsystem: "test", reason: "429_rate_limit" });
+            firstBackoffUntil = Number(coordinator.getTokenBackoffState(firstAddToken)?.backoffUntil || 0);
+            return { accessToken: "oauth_first_tok" };
+        };
+        const jobFirstBackoff = repo.createJob({
+            id: `job_first_bo_${Date.now()}`,
+            mode: "ALL_TO_TARGET",
+            targetGuildId: "123456789012345678",
+            targetGuildName: "Target Guild",
+            status: "RUNNING",
+            requestedAmount: 1,
+            selectedAmount: 1
+        });
+        await campaignWorker.startWorker({
+            job: jobFirstBackoff,
+            client: { guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target Guild" }]]) } },
+            repository: repo,
+            discord: {
+                getBotToken: () => firstAddToken,
+                addMemberToGuild: async () => {
+                    firstAddSentAt = Date.now();
+                    return { ok: true, status: 201 };
+                }
+            },
+            tokenCoordinator: coordinator,
+            targetMemberIds: new Set(),
+            config: { maxConcurrency: 1, progressEvery: 1000 }
+        });
+        await campaignWorker.waitForCompletion();
+        assert.ok(firstBackoffUntil > 0);
+        assert.ok(firstAddSentAt >= firstBackoffUntil, `First guild add sent at ${firstAddSentAt} before backoffUntil ${firstBackoffUntil}`);
+        coordinator.reset();
+
+        // 3. awaitSharedBotBackoff stops when coordinator quarantines bot token mid-wait
+        const qToken = "bot-live-quarantine-tok";
+        const qCtx = { isBotQuarantined: false, isGuildFull: false, backoffUntil: Date.now() + 80 };
+        setTimeout(() => {
+            coordinator.quarantineToken(qToken, "quarantined_by_other_subsystem");
+        }, 15);
+        const stoppedByQuarantine = await awaitSharedBotBackoff({
+            ctx: qCtx,
+            tokenCoordinator: coordinator,
+            botToken: qToken,
+            sleepFn: (ms) => new Promise(resolve => setTimeout(resolve, ms)),
+            isStoppingFn: () => false
+        });
+        assert.equal(stoppedByQuarantine, true);
+        assert.equal(qCtx.isBotQuarantined, true);
+    } finally {
+        coordinator.reset();
+        oauthTokenManager.listAccessTokenCandidates = origListCandidates;
+        oauthTokenManager.getAccessToken = origGetAccessToken;
     }
 });
 

@@ -505,16 +505,21 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
 
     try {
         // 1. Codex P2 + CodeRabbit #6: Extending backoff during wait forces _awaitCoordinatorBotBackoff to re-check & wait until deadline passes
+        let extensionRan = false;
+        let extendedBackoffUntil = 0;
         tokenCoordinator.applyTokenBackoff(testBotToken, 60, { subsystem: 'test', reason: 'initial_429' });
         setTimeout(() => {
             tokenCoordinator.applyTokenBackoff(testBotToken, 120, { subsystem: 'test', reason: 'extended_429' });
+            extendedBackoffUntil = Number(tokenCoordinator.getTokenBackoffState(testBotToken)?.backoffUntil || 0);
+            extensionRan = true;
         }, 25);
 
         mockResponses.push({ statusCode: 204, headers: {}, body: '' });
-        const startAt = Date.now();
         const roleRes = await discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
         assert.equal(roleRes.ok, true);
-        assert.ok(reqSentAt - startAt >= 120, `Request sent at +${reqSentAt - startAt}ms before extended backoff expired`);
+        assert.equal(extensionRan, true, 'Expected extended backoff timer to run before request completed');
+        assert.ok(extendedBackoffUntil > 0, 'Expected extended backoffUntil deadline to be captured');
+        assert.ok(reqSentAt >= extendedBackoffUntil, `Request sent at ${reqSentAt} before extended backoffUntil ${extendedBackoffUntil}`);
 
         tokenCoordinator.reset();
 
@@ -530,6 +535,31 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
         assert.equal(final429Res.status, 429);
         const stateAfterFinal429 = tokenCoordinator.getTokenBackoffState(testBotToken);
         assert.ok(stateAfterFinal429.remainingMs >= 300, `Expected final-attempt 429 backoff recorded, got ${stateAfterFinal429.remainingMs}ms`);
+
+        tokenCoordinator.reset();
+
+        // 3. Body-only 429 retry_after (no rate-limit headers) drives both coordinator backoff and HTTP retry delay
+        mockResponses.push({
+            statusCode: 429,
+            headers: {},
+            body: JSON.stringify({ message: 'Too Many Requests', retry_after: 0.45, global: true })
+        });
+        mockResponses.push({ statusCode: 204, headers: {}, body: '' });
+        let bodyRetryBackoffUntil = 0;
+        const onRateLimited = (evt) => {
+            if (evt.reason === '429_global_rate_limit') {
+                bodyRetryBackoffUntil = Number(evt.backoffUntil || 0);
+            }
+        };
+        tokenCoordinator.on('token:rate_limited', onRateLimited);
+        try {
+            const body429Res = await discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
+            assert.equal(body429Res.ok, true);
+            assert.ok(bodyRetryBackoffUntil > 0, 'Expected global body-only 429 backoff to be recorded in coordinator');
+            assert.ok(reqSentAt >= bodyRetryBackoffUntil, `HTTP retry sent at ${reqSentAt} before body-only backoffUntil ${bodyRetryBackoffUntil}`);
+        } finally {
+            tokenCoordinator.off('token:rate_limited', onRateLimited);
+        }
     } finally {
         https.request = origHttpsRequest;
         tokenCoordinator.reset();

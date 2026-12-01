@@ -24,6 +24,36 @@ const IDS = Object.freeze({
 
 const JOIN_PANEL_BANNER_ATTACHMENT_NAME = "join-panel-banner.gif";
 
+function _attachmentsContainBanner(attachments) {
+    if (typeof attachments.some === "function") {
+        return attachments.some(att => att?.name === JOIN_PANEL_BANNER_ATTACHMENT_NAME);
+    }
+    if (Array.isArray(attachments)) {
+        return attachments.some(att => att?.name === JOIN_PANEL_BANNER_ATTACHMENT_NAME);
+    }
+    if (typeof attachments.values === "function") {
+        for (const att of attachments.values()) {
+            if (att?.name === JOIN_PANEL_BANNER_ATTACHMENT_NAME) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+function hasMessageBannerAttachment(message, fallback = true) {
+    if (!message) return Boolean(fallback);
+    if (message.attachments != null) {
+        return _attachmentsContainBanner(message.attachments);
+    }
+    if (Array.isArray(message.embeds) && message.embeds.length > 0) {
+        const imageUrl = message.embeds[0]?.image?.url || message.embeds[0]?.data?.image?.url || null;
+        if (imageUrl) {
+            return imageUrl === `attachment://${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`;
+        }
+    }
+    return Boolean(fallback);
+}
+
 function getJoinPanelBannerPath() {
     try {
         const resolved = path.resolve(__dirname, "../../../assets/join-panel-banner.gif");
@@ -189,11 +219,12 @@ function buildPanelPayload({
     liveJob = null,
     sourceGuildName = null,
     targetGuildName = null,
-    includeFiles = false
+    includeFiles = false,
+    allowAttachmentReference = true
 }) {
     const isRunning = Boolean(liveJob?.status === "RUNNING");
     const bannerPath = getJoinPanelBannerPath();
-    const hasAttachment = Boolean(bannerPath);
+    const hasAttachment = Boolean(bannerPath) && Boolean(includeFiles || allowAttachmentReference);
 
     const embed = _buildPanelEmbed({
         mode,
@@ -245,7 +276,8 @@ async function syncFinishedPanelMessage({ client, panel, job, mode, readyCount, 
         readyCount,
         liveJob,
         sourceGuildName: job.sourceGuildName || cachedSource || null,
-        targetGuildName
+        targetGuildName,
+        allowAttachmentReference: hasMessageBannerAttachment(message)
     });
     await message.edit(payload).catch(() => {});
 }
@@ -254,6 +286,7 @@ module.exports = {
     IDS,
     JOIN_PANEL_BANNER_ATTACHMENT_NAME,
     getJoinPanelBannerPath,
+    hasMessageBannerAttachment,
     buildLauncherPanelPayload,
     buildPanelPayload,
     findPanelForJob,

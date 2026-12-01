@@ -8,7 +8,7 @@ const { getJoinCampaignConfig } = require("../config");
 const { sendBatchLog, sendFinalSummaryEmbed, sanitizeUserFacingError, dispatchSystemicAlert } = require("./batchLogger");
 const { getMode } = require("../modes/modeRegistry");
 const { streamCandidates } = require("../services/candidateQueryService");
-const { buildPanelPayload, findPanelForJob, syncFinishedPanelMessage } = require("../ui/panelBuilder");
+const { buildPanelPayload, findPanelForJob, syncFinishedPanelMessage, hasMessageBannerAttachment } = require("../ui/panelBuilder");
 const { getLiveTargetMemberIds, resolveTargetGuildFreshReadyCount } = require("../services/preflightService");
 const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../../../core/webhooks");
 const { buildDiscordGuildUrl, buildDiscordChannelUrl, formatBlueLink } = require("../../../core/webhookFormatters");
@@ -291,18 +291,19 @@ class CampaignWorker {
         const currentRlRetries = (rateLimitRetries.get(userId) || 0) + 1;
         rateLimitRetries.set(userId, currentRlRetries);
 
+        const explicitRetry = Number(res?.retryAfter);
+        const bodyRetrySeconds = Number(res?.error?.retry_after);
+        let retryAfterMs = 2500;
+        if (Number.isFinite(explicitRetry) && explicitRetry > 0) {
+            retryAfterMs = explicitRetry;
+        } else if (Number.isFinite(bodyRetrySeconds) && bodyRetrySeconds > 0) {
+            retryAfterMs = Math.min(Math.round(bodyRetrySeconds * 1000), 5 * 60 * 1000);
+        }
+        const backoffDelay = retryAfterMs + randomJitter(50, 150);
+        ctx.backoffUntil = Math.max(ctx.backoffUntil || 0, Date.now() + backoffDelay);
+        reportRateLimitToCoordinator(tokenCoordinator, botToken, backoffDelay, res);
+
         if (currentRlRetries <= maxRateLimitRetries) {
-            const explicitRetry = Number(res?.retryAfter);
-            const bodyRetrySeconds = Number(res?.error?.retry_after);
-            let retryAfterMs = 2500;
-            if (Number.isFinite(explicitRetry) && explicitRetry > 0) {
-                retryAfterMs = explicitRetry;
-            } else if (Number.isFinite(bodyRetrySeconds) && bodyRetrySeconds > 0) {
-                retryAfterMs = Math.min(Math.round(bodyRetrySeconds * 1000), 5 * 60 * 1000);
-            }
-            const backoffDelay = retryAfterMs + randomJitter(50, 150);
-            ctx.backoffUntil = Math.max(ctx.backoffUntil || 0, Date.now() + backoffDelay);
-            reportRateLimitToCoordinator(tokenCoordinator, botToken, backoffDelay, res);
             await recordItemOutcome({ userId, status: "retry", error: "rate_limited", retryDelayMs: backoffDelay });
         } else {
             await recordItemOutcome({ userId, status: "failed", error: "rate_limit_retries_exceeded" });
@@ -416,6 +417,27 @@ class CampaignWorker {
         return Boolean(this._isStopping && (res?.error?.name === "AbortError" || this._abortController?.signal?.aborted));
     }
 
+    async _awaitBackoffAndCheckSendGate({ ctx, tokenCoordinator, botToken, requestedQuota, processedUserIds, userId, recordItemOutcome }) {
+        if (ctx.joinedCount >= requestedQuota) {
+            await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
+            return false;
+        }
+        if (await this._waitForBotBackoff(ctx, tokenCoordinator, botToken)) {
+            if (!this._isStopping && !this._abortController?.signal?.aborted) {
+                await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
+            }
+            return false;
+        }
+        if (this._isStopping || this._abortController?.signal?.aborted) {
+            return false;
+        }
+        if (ctx.joinedCount >= requestedQuota) {
+            await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
+            return false;
+        }
+        return true;
+    }
+
     async _retryAfterOAuthRefresh({
         userId,
         itemTokenField,
@@ -435,16 +457,11 @@ class CampaignWorker {
         if (refreshed.aborted) return { done: true };
         if (!refreshed.ok) return { done: false, res };
 
-        if (await this._waitForBotBackoff(ctx, tokenCoordinator, botToken)) {
-            if (!this._isStopping && !this._abortController?.signal?.aborted) {
-                await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
-            }
-            return { done: true };
-        }
-        if (ctx.joinedCount >= requestedQuota) {
-            await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
-            return { done: true };
-        }
+        const canSend = await this._awaitBackoffAndCheckSendGate({
+            ctx, tokenCoordinator, botToken, requestedQuota, processedUserIds, userId, recordItemOutcome
+        });
+        if (!canSend) return { done: true };
+
         const retryRes = await this._performGuildAdd(discord, targetGuildId, userId, refreshed.accessToken);
         return { done: this._isAbortResponse(retryRes), res: retryRes };
     }
@@ -482,10 +499,10 @@ class CampaignWorker {
             return;
         }
 
-        if (ctx.joinedCount >= requestedQuota) {
-            await this._requeueCandidate(processedUserIds, ctx, userId, recordItemOutcome);
-            return;
-        }
+        const canSend = await this._awaitBackoffAndCheckSendGate({
+            ctx, tokenCoordinator, botToken, requestedQuota, processedUserIds, userId, recordItemOutcome
+        });
+        if (!canSend) return;
 
         let res = await this._performGuildAdd(discord, targetGuildId, userId, tokenRes.accessToken);
         if (this._isAbortResponse(res)) return;
@@ -909,7 +926,8 @@ class CampaignWorker {
             readyCount: panel.lastReadyCount,
             liveJob: liveJobPayload,
             sourceGuildName,
-            targetGuildName
+            targetGuildName,
+            allowAttachmentReference: hasMessageBannerAttachment(message)
         });
 
         await message.edit(panelPayload);

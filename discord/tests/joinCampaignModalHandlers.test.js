@@ -561,4 +561,146 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         assert.match(confirmRetrySuccess.editReplyPayload.content, /เริ่มดึงสมาชิก/);
         await campaignWorker.waitForCompletion();
     });
+
+    await t.test("12. CodeRabbit & Codex guards: late retryable confirm never restores button, stale mode select rejected, and banner-free fallback preserved", async () => {
+        const repo = database.repositories.joinCampaign;
+        const channelId = `chan_guard_${Date.now()}`;
+        const { getMode } = require("../features/joinCampaign/modes/modeRegistry");
+
+        // 1. Stale mode select on old M1 while M2 is active in SQLite is rejected cleanly
+        repo.savePanel({
+            messageId: "msg_M2_active",
+            channelId,
+            guildId: "guild_jc_1",
+            mode: "ALL_TO_TARGET"
+        });
+        const staleSelect = createMockInteraction({
+            customId: PANEL_IDS.SELECT_MODE,
+            channelId,
+            values: ["GUILD_TO_GUILD"],
+            message: { id: "msg_M1_stale", attachments: [] },
+            isStringSelectMenu: () => true
+        });
+        await handleJoinCampaignInteraction(staleSelect, {});
+        assert.equal(staleSelect.replied, true);
+        assert.equal(staleSelect.updatePayload, null);
+        assert.equal(repo.findPanelByChannelId(channelId)?.mode, "ALL_TO_TARGET");
+        assert.equal(repo.findPanelByMessageId("msg_M1_stale"), null);
+
+        // 2. Attachment-free fallback preserved on mode select and setup modal sync, while banner attachment is kept when present
+        const noBannerSelect = createMockInteraction({
+            customId: PANEL_IDS.SELECT_MODE,
+            channelId,
+            values: ["GUILD_TO_GUILD"],
+            message: { id: "msg_M2_active", attachments: [] },
+            isStringSelectMenu: () => true
+        });
+        await handleJoinCampaignInteraction(noBannerSelect, {});
+        assert.notEqual(noBannerSelect.updatePayload?.embeds?.[0]?.data?.image?.url, "attachment://join-panel-banner.gif");
+
+        const withBannerSelect = createMockInteraction({
+            customId: PANEL_IDS.SELECT_MODE,
+            channelId,
+            values: ["ALL_TO_TARGET"],
+            message: { id: "msg_M2_active", attachments: [{ name: "join-panel-banner.gif" }] },
+            isStringSelectMenu: () => true
+        });
+        await handleJoinCampaignInteraction(withBannerSelect, {});
+        assert.equal(withBannerSelect.updatePayload?.embeds?.[0]?.data?.image?.url, "attachment://join-panel-banner.gif");
+
+        let syncedNoBannerPayload = null;
+        const mockTargetGuild = {
+            id: "999888777666555444",
+            name: "Target Server",
+            memberCount: 5,
+            members: {
+                me: { permissions: { has: () => true } },
+                fetch: async () => new Map()
+            }
+        };
+        const mockClientNoBanner = {
+            channels: {
+                fetch: async () => ({
+                    messages: {
+                        fetch: async () => ({
+                            attachments: new Map(),
+                            edit: async (payload) => { syncedNoBannerPayload = payload; }
+                        })
+                    }
+                })
+            },
+            guilds: {
+                cache: new Map([["999888777666555444", mockTargetGuild]]),
+                fetch: async () => mockTargetGuild
+            }
+        };
+        const setupModalNoBanner = createMockInteraction({
+            customId: `${CUSTOM_IDS.MODAL_SETUP_PREFIX}ALL_TO_TARGET`,
+            channelId,
+            isModalSubmit: () => true,
+            fields: {
+                getTextInputValue: (field) => field === CUSTOM_IDS.FIELD_TARGET ? "999888777666555444" : ""
+            }
+        });
+        await handleModalSubmit(setupModalNoBanner, mockClientNoBanner);
+        assert.notEqual(syncedNoBannerPayload?.embeds?.[0]?.data?.image?.url, "attachment://join-panel-banner.gif");
+
+        // 3. Late retryable confirm response cannot restore confirm controls after campaign has started
+        let releaseFirstFetch;
+        let firstFetchEnteredResolve;
+        const firstFetchEntered = new Promise(resolve => { firstFetchEnteredResolve = resolve; });
+        let fetchCalls = 0;
+        mockTargetGuild.members.fetch = async () => {
+            fetchCalls += 1;
+            if (fetchCalls === 2) {
+                firstFetchEnteredResolve();
+                await new Promise(resolve => { releaseFirstFetch = resolve; });
+            }
+            return new Map();
+        };
+        const raceStage = await joinCampaignService.stageCampaign({
+            client: mockClientNoBanner,
+            repository: repo,
+            mode: getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId: "999888777666555444" },
+            requestedAmount: 1,
+            startedByUserId: ownerId,
+            channelId
+        });
+        assert.equal(raceStage.ok, true);
+
+        const sharedMessageHistory = [];
+        const click1 = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${raceStage.stageId}`,
+            channelId,
+            isButton: () => true,
+            editReply: async (payload) => {
+                sharedMessageHistory.push({ who: "click1", payload });
+                click1.editReplyPayload = payload;
+            }
+        });
+        const click2 = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${raceStage.stageId}`,
+            channelId,
+            isButton: () => true,
+            editReply: async (payload) => {
+                await new Promise(resolve => setTimeout(resolve, 35));
+                sharedMessageHistory.push({ who: "click2", payload });
+                click2.editReplyPayload = payload;
+            }
+        });
+
+        const p1 = handleJoinCampaignInteraction(click1, mockClientNoBanner);
+        await firstFetchEntered;
+        const p2 = handleJoinCampaignInteraction(click2, mockClientNoBanner);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        releaseFirstFetch();
+        await Promise.all([p1, p2]);
+        await campaignWorker.waitForCompletion();
+
+        const finalEdit = sharedMessageHistory[sharedMessageHistory.length - 1];
+        assert.equal(finalEdit.who, "click1", "Terminal success edit must be the final message state");
+        assert.deepEqual(finalEdit.payload.components, []);
+        assert.match(finalEdit.payload.content, /เริ่มดึงสมาชิก/);
+    });
 });

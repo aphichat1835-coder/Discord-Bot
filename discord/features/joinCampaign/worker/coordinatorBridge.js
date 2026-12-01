@@ -79,7 +79,11 @@ async function awaitSharedBotBackoff({
     abortSignal,
     maxSliceMs = 15000
 }) {
-    while (true) {
+    const waitStep = async () => {
+        if (isCoordinatorBotQuarantined(tokenCoordinator, botToken)) {
+            if (ctx) ctx.isBotQuarantined = true;
+            return true;
+        }
         const stopping = typeof isStoppingFn === "function" ? isStoppingFn() : Boolean(isStoppingFn);
         if (stopping || abortSignal?.aborted || ctx?.isBotQuarantined || ctx?.isGuildFull) {
             return true;
@@ -93,7 +97,9 @@ async function awaitSharedBotBackoff({
             return false;
         }
         await sleepFn(Math.min(remainingMs, maxSliceMs));
-    }
+        return waitStep();
+    };
+    return waitStep();
 }
 
 function isBotAuthFailureResponse(res) {

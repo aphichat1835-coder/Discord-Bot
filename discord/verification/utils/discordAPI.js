@@ -311,8 +311,8 @@ function shouldRetryResponse(status, attempt, attempts) {
     return (status === 429 || status >= 500) && attempt < attempts;
 }
 
-function calculateRetryDelay(res, attempt) {
-    const retryAfter = parseRetryAfterMs(res);
+function calculateRetryDelay(res, attempt, body = null) {
+    const retryAfter = parseRetryAfterMs(res, body);
     return retryAfter ?? Math.min(250 * attempt, 1500);
 }
 
@@ -336,15 +336,20 @@ async function _awaitCoordinatorBotBackoff(headers, signal) {
     const botToken = _extractBotTokenFromHeaders(headers);
     if (!botToken) return;
     const coordinator = _getTokenCoordinatorSafe();
-    while (!signal?.aborted) {
+    const waitStep = async () => {
+        if (signal?.aborted) {
+            await sleep(0, signal);
+            return;
+        }
         const remainingMs = Number(coordinator?.getTokenBackoffState?.(botToken)?.remainingMs || 0);
         if (remainingMs <= 0) return;
         await sleep(Math.min(remainingMs, 15000), signal);
-    }
-    await sleep(0, signal);
+        return waitStep();
+    };
+    return waitStep();
 }
 
-function _reportBotRateLimitBackoff(headers, res, waitMs, subsystem = "discordAPI") {
+function _reportBotRateLimitBackoff(headers, res, waitMs, subsystem = "discordAPI", body = null) {
     const botToken = _extractBotTokenFromHeaders(headers);
     if (!botToken || !Number.isFinite(waitMs) || waitMs <= 0) return;
     const coordinator = _getTokenCoordinatorSafe();
@@ -352,18 +357,39 @@ function _reportBotRateLimitBackoff(headers, res, waitMs, subsystem = "discordAP
     try {
         coordinator.setTokenType?.(botToken, "bot");
         const scope = res?.headers?.get?.("x-ratelimit-scope");
-        const reason = scope === "global" ? "429_global_rate_limit" : "429_rate_limit";
+        const reason = (scope === "global" || body?.global === true) ? "429_global_rate_limit" : "429_rate_limit";
         coordinator.applyTokenBackoff(botToken, waitMs, { subsystem, reason, source: "rest_api" });
     } catch {
         // Best-effort rate-limit coordination with TokenCoordinator
     }
 }
 
-function _resolveHttpRetryDelay(res, attempt, attempts, headers, subsystem) {
+async function _readRateLimitBodySafe(res) {
+    if (res?.status !== 429) return null;
+    if (typeof res?.json === "function") {
+        try {
+            return await res.json();
+        } catch {
+            // Fall through to text/null if body is not valid JSON
+        }
+    }
+    if (typeof res?.text === "function") {
+        try {
+            const raw = await res.text();
+            return raw ? JSON.parse(raw) : null;
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+async function _resolveHttpRetryDelay(res, attempt, attempts, headers, subsystem) {
     const shouldRetry = shouldRetryResponse(res.status, attempt, attempts);
     if (res.status !== 429 && !shouldRetry) return null;
-    const delayMs = calculateRetryDelay(res, attempt);
-    if (res.status === 429) _reportBotRateLimitBackoff(headers, res, delayMs, subsystem || "discordAPI");
+    const rateLimitBody = await _readRateLimitBodySafe(res);
+    const delayMs = calculateRetryDelay(res, attempt, rateLimitBody);
+    if (res.status === 429) _reportBotRateLimitBackoff(headers, res, delayMs, subsystem || "discordAPI", rateLimitBody);
     return shouldRetry ? delayMs : null;
 }
 
@@ -400,7 +426,7 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
                 signal: controller.signal
             });
 
-            const retryDelay = _resolveHttpRetryDelay(res, attempt, attempts, fetchOptions.headers, subsystem);
+            const retryDelay = await _resolveHttpRetryDelay(res, attempt, attempts, fetchOptions.headers, subsystem);
             if (retryDelay !== null) {
                 await sleep(retryDelay, fetchOptions.signal);
                 return attemptRequest(attempt + 1);
@@ -1075,7 +1101,12 @@ function validateBotCanUseChannel({ botMember, roles, channel }) {
 
 function _buildGuildJoinRequest(guildId, userId, accessToken, options = {}) {
     const callerManaged = Boolean(options?.callerManagedRetry);
-    const roleList = Array.isArray(options) ? options : (Array.isArray(options?.roles) ? options.roles : []);
+    let roleList = [];
+    if (Array.isArray(options)) {
+        roleList = options;
+    } else if (Array.isArray(options?.roles)) {
+        roleList = options.roles;
+    }
     const bodyObj = roleList.length > 0 ? { access_token: accessToken, roles: roleList } : { access_token: accessToken };
     return {
         callerManaged,

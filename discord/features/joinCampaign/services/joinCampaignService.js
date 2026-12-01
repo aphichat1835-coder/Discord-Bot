@@ -5,7 +5,7 @@ const { runPreflight, getLiveTargetMemberIds } = require("./preflightService");
 const { countEligibleCandidates } = require("./candidateQueryService");
 const oauthTokenManager = require("../../../tokens/oauthTokenManager");
 const { buildPreflightConfirmationPayload } = require("../ui/confirmationBuilder");
-const { buildPanelPayload } = require("../ui/panelBuilder");
+const { buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
 const campaignWorker = require("../worker/campaignWorker");
 const { getMode } = require("../modes/modeRegistry");
 const { sanitizeUserFacingError } = require("../worker/batchLogger");
@@ -14,6 +14,7 @@ const { buildDiscordGuildUrl, buildDiscordChannelUrl, formatBlueLink } = require
 
 const stagedSessions = new Map();
 const confirmingStageIds = new Set();
+const startedStageIds = new Set();
 
 function _hasActiveSqlJob(repository) {
     const activeJob = repository?.findActiveRunningJob?.();
@@ -78,7 +79,8 @@ async function renderPanelFailureMessage({ client, panel, updatedPanel, mode, ta
         readyCount: updatedPanel.lastReadyCount,
         liveJob: null,
         sourceGuildName: resolvedSourceGuildName,
-        targetGuildName: targetGuildName || "เซิร์ฟเวอร์เป้าหมาย"
+        targetGuildName: targetGuildName || "เซิร์ฟเวอร์เป้าหมาย",
+        allowAttachmentReference: hasMessageBannerAttachment(message)
     });
     await message.edit(payload).catch(() => {});
 }
@@ -110,6 +112,10 @@ async function updatePanelFailureState({ client, repository, channelId, jobId, e
 class JoinCampaignService {
     get isRunning() {
         return campaignWorker.isRunning;
+    }
+
+    isStageStarted(stageId) {
+        return Boolean(stageId && startedStageIds.has(stageId));
     }
 
     async stageCampaign({
@@ -364,6 +370,10 @@ class JoinCampaignService {
             if (!refreshRes.ok) return refreshRes;
 
             stagedSessions.delete(stageId);
+            startedStageIds.add(stageId);
+            setTimeout(() => {
+                startedStageIds.delete(stageId);
+            }, 15 * 60 * 1000).unref();
 
             const { targetMemberIds: freshTargetMemberIds, readyCount: freshReadyCount } = refreshRes;
             const job = this._createCampaignJobRecord(repository, { jobId, mode, preflight, freshReadyCount, session });
