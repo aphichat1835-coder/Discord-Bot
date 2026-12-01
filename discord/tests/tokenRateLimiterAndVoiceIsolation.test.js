@@ -629,18 +629,91 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
         );
 
         // 503 with x-ratelimit-reset-after: 120 and no Retry-After uses short retry fallback instead of waiting 120s
-        let first503DeliveredAt = 0;
-        mockResponses.push({
-            statusCode: 503,
-            headers: { 'x-ratelimit-reset-after': '120' },
-            body: '',
-            onDeliver: (ts) => { first503DeliveredAt = ts; }
-        });
-        mockResponses.push({ statusCode: 204, headers: {}, body: '' });
-        const res503 = await discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
-        assert.equal(res503.ok, true);
-        assert.ok(first503DeliveredAt > 0);
-        assert.ok(reqSentAt - first503DeliveredAt < 1000, `503 retry should use short fallback, waited ${reqSentAt - first503DeliveredAt}ms`);
+        const origSetTimeout = global.setTimeout;
+        const origClearTimeout = global.clearTimeout;
+        const origDateNow = Date.now;
+        let fakeNow = Date.UTC(2026, 0, 1);
+        let nextTimerId = 1;
+        const pendingTimers = new Map();
+        global.setTimeout = (fn, ms = 0, ...args) => {
+            const id = nextTimerId++;
+            pendingTimers.set(id, {
+                id,
+                fn,
+                args,
+                runAt: fakeNow + Math.max(0, Number(ms) || 0)
+            });
+            return { _id: id, unref() {} };
+        };
+        global.clearTimeout = (handle) => {
+            if (handle && typeof handle === 'object' && handle._id != null) {
+                pendingTimers.delete(handle._id);
+                return;
+            }
+            pendingTimers.delete(handle);
+        };
+        Date.now = () => fakeNow;
+
+        const flushAsync = async (ticks = 3) => {
+            if (ticks <= 0) return;
+            await new Promise((resolve) => origSetTimeout(resolve, 0));
+            return flushAsync(ticks - 1);
+        };
+        const advanceClock = async (ms) => {
+            const targetTime = fakeNow + ms;
+            const step = async () => {
+                let earliest = null;
+                for (const entry of pendingTimers.values()) {
+                    if (entry.runAt <= targetTime && (!earliest || entry.runAt < earliest.runAt)) {
+                        earliest = entry;
+                    }
+                }
+                if (!earliest) {
+                    fakeNow = targetTime;
+                    return;
+                }
+                pendingTimers.delete(earliest.id);
+                fakeNow = earliest.runAt;
+                earliest.fn(...earliest.args);
+                await flushAsync(2);
+                return step();
+            };
+            return step();
+        };
+
+        try {
+            totalRequests = 0;
+            let first503DeliveredAt = 0;
+            mockResponses.push({
+                statusCode: 503,
+                headers: { 'x-ratelimit-reset-after': '120' },
+                body: '',
+                onDeliver: (ts) => { first503DeliveredAt = ts; }
+            });
+            mockResponses.push({ statusCode: 204, headers: {}, body: '' });
+
+            const res503Promise = discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
+            await flushAsync(4);
+            assert.equal(totalRequests, 1);
+            assert.ok(first503DeliveredAt > 0);
+
+            await advanceClock(249);
+            assert.equal(totalRequests, 1, '503 retry must wait for the 250ms short fallback');
+
+            await advanceClock(1);
+            assert.equal(totalRequests, 2, '503 retry must dispatch at the 250ms fallback well before 120s reset');
+
+            const res503 = await res503Promise;
+            assert.equal(res503.ok, true);
+            const elapsedMs = reqSentAt - first503DeliveredAt;
+            assert.equal(elapsedMs, 250, `Expected exact 250ms short fallback, got ${elapsedMs}ms`);
+            assert.ok(elapsedMs < 120000, '503 retry must occur well before the 120-second reset deadline');
+        } finally {
+            global.setTimeout = origSetTimeout;
+            global.clearTimeout = origClearTimeout;
+            Date.now = origDateNow;
+            pendingTimers.clear();
+        }
 
         let longDeliveredAt = 0;
         mockResponses.push({

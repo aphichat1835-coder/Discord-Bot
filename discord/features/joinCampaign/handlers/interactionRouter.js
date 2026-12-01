@@ -75,6 +75,21 @@ function _isPanelPastLauncherPhase(panel) {
     );
 }
 
+async function _restoreLauncherAfterSaveFailure(interaction, existingPanel) {
+    const fallbackMode = getMode(existingPanel?.mode);
+    const restorePayload = buildLauncherPanelPayload({
+        mode: fallbackMode,
+        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+    });
+    if (typeof interaction.editReply === "function") {
+        await interaction.editReply(restorePayload).catch(() => {});
+        return;
+    }
+    if (typeof interaction.message?.edit === "function") {
+        await interaction.message.edit(restorePayload).catch(() => {});
+    }
+}
+
 async function _handleModeSelect(interaction, repository) {
     if (_hasBlockingActiveJob(repository)) {
         await _replyEphemeralNotice(
@@ -114,16 +129,21 @@ async function _handleModeSelect(interaction, repository) {
     }
 
     if (messageId) {
-        repository.savePanel({
-            messageId,
-            channelId: interaction.channelId,
-            guildId: existingPanel?.guildId || interaction.guildId || "",
-            mode: mode.id,
-            sourceGuildId: null,
-            targetGuildId: null,
-            lastReadyCount: null,
-            lastStatusSummary: null
-        });
+        try {
+            repository.savePanel({
+                messageId,
+                channelId: interaction.channelId,
+                guildId: existingPanel?.guildId || interaction.guildId || "",
+                mode: mode.id,
+                sourceGuildId: null,
+                targetGuildId: null,
+                lastReadyCount: null,
+                lastStatusSummary: null
+            });
+        } catch (saveErr) {
+            await _restoreLauncherAfterSaveFailure(interaction, existingPanel);
+            throw saveErr;
+        }
     }
 }
 
@@ -137,7 +157,15 @@ async function _handleSetupButton(interaction, repository) {
     }
 
     const panel = repository.findPanelByChannelId(interaction.channelId) || {};
-    const inferredModeId = panel.mode || _inferModeIdFromMessage(interaction.message);
+    const displayedModeId = _inferModeIdFromMessage(interaction.message);
+    if (displayedModeId && panel.mode && displayedModeId !== panel.mode) {
+        await _replyEphemeralNotice(
+            interaction,
+            `> ${emoji.alert} รูปแบบที่แสดงบนแผงไม่ตรงกับข้อมูลที่บันทึกไว้ กรุณาเลือกรูปแบบใหม่อีกครั้งหรือสั่ง \`/join-panel\` ใหม่นะครับ`
+        );
+        return;
+    }
+    const inferredModeId = panel.mode || displayedModeId;
     const mode = getMode(inferredModeId);
     const modal = buildBaseSetupModal({ mode, currentState: panel });
     await interaction.showModal(modal);

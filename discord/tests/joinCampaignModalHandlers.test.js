@@ -1004,34 +1004,43 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             isButton: () => true
         });
 
-        const pA = handleJoinCampaignInteraction(confirmA, mockClient);
-        await enteredA;
-        const pB = handleJoinCampaignInteraction(confirmB, mockClient);
-        await enteredB;
+        let pA = null;
+        let pB = null;
+        try {
+            pA = handleJoinCampaignInteraction(confirmA, mockClient);
+            await waitForEditEntry(pA, enteredA, "confirmA fetch");
+            pB = handleJoinCampaignInteraction(confirmB, mockClient);
+            await waitForEditEntry(pB, enteredB, "confirmB fetch");
 
-        releaseA();
-        await pA;
-        assert.match(confirmA.editReplyPayload.content, /เริ่มดึงสมาชิก/);
+            releaseA();
+            await pA;
+            assert.match(confirmA.editReplyPayload.content, /เริ่มดึงสมาชิก/);
 
-        releaseB();
-        await pB;
-        assert.equal(confirmB.editReplyPayload.components.length, 1, "Conflicted stage must keep confirm button for retry");
-        assert.equal(
-            confirmB.editReplyPayload.components[0].components[0].data.custom_id,
-            `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageB.stageId}`
-        );
-        assert.equal(joinCampaignService.isStageStarted(stageB.stageId), false);
+            releaseB();
+            await pB;
+            assert.equal(confirmB.editReplyPayload.components.length, 1, "Conflicted stage must keep confirm button for retry");
+            assert.equal(
+                confirmB.editReplyPayload.components[0].components[0].data.custom_id,
+                `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageB.stageId}`
+            );
+            assert.equal(joinCampaignService.isStageStarted(stageB.stageId), false);
 
-        await campaignWorker.waitForCompletion();
+            await campaignWorker.waitForCompletion();
 
-        const confirmBRetry = createMockInteraction({
-            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageB.stageId}`,
-            channelId,
-            isButton: () => true
-        });
-        await handleJoinCampaignInteraction(confirmBRetry, mockClient);
-        assert.match(confirmBRetry.editReplyPayload.content, /เริ่มดึงสมาชิก/);
-        await campaignWorker.waitForCompletion();
+            const confirmBRetry = createMockInteraction({
+                customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageB.stageId}`,
+                channelId,
+                isButton: () => true
+            });
+            await handleJoinCampaignInteraction(confirmBRetry, mockClient);
+            assert.match(confirmBRetry.editReplyPayload.content, /เริ่มดึงสมาชิก/);
+            await campaignWorker.waitForCompletion();
+        } finally {
+            releaseA?.();
+            releaseB?.();
+            await Promise.allSettled([pA, pB].filter(Boolean));
+            await campaignWorker.waitForCompletion();
+        }
     });
 
     await t.test("15. CodeRabbit round 3: failed launcher mode edit keeps old saved mode, and startWorker failure shows error without setting startedStageIds", async () => {
@@ -1058,6 +1067,50 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         });
         await assert.rejects(() => handleJoinCampaignInteraction(failingSelect, {}), /Discord message edit failed/);
         assert.equal(repo.findPanelByChannelId(chModeFail)?.mode, "ALL_TO_TARGET", "Saved mode must not diverge when launcher update fails");
+
+        // 1b. If savePanel fails AFTER interaction.update succeeds, launcher UI is restored to saved mode and mismatched Setup is blocked
+        const origSavePanel = repo.savePanel;
+        let restoredPayload = null;
+        repo.savePanel = () => {
+            throw new Error("SQLite write locked");
+        };
+        try {
+            const selectSaveFail = createMockInteraction({
+                customId: PANEL_IDS.SELECT_MODE,
+                channelId: chModeFail,
+                values: ["GUILD_TO_GUILD"],
+                message: { id: "msg_mode_fail", attachments: [] },
+                isStringSelectMenu: () => true,
+                editReply: async (payload) => { restoredPayload = payload; }
+            });
+            await assert.rejects(() => handleJoinCampaignInteraction(selectSaveFail, {}), /SQLite write locked/);
+            const selectComp = restoredPayload?.components?.[0]?.components?.[0];
+            const selectOptions = selectComp?.toJSON?.()?.options || selectComp?.data?.options || [];
+            assert.equal(selectOptions.find(opt => opt.default)?.value, "ALL_TO_TARGET", "Launcher must be restored to saved mode");
+        } finally {
+            repo.savePanel = origSavePanel;
+        }
+
+        const mismatchedSetupClick = createMockInteraction({
+            customId: PANEL_IDS.BTN_SETUP,
+            channelId: chModeFail,
+            isButton: () => true,
+            message: {
+                id: "msg_mode_fail",
+                components: [{
+                    components: [{
+                        customId: PANEL_IDS.SELECT_MODE,
+                        options: [
+                            { value: "ALL_TO_TARGET", default: false },
+                            { value: "GUILD_TO_GUILD", default: true }
+                        ]
+                    }]
+                }]
+            }
+        });
+        await handleJoinCampaignInteraction(mismatchedSetupClick, {});
+        assert.equal(mismatchedSetupClick.modalShown, null, "Setup must not open modal when displayed mode mismatches saved mode");
+        assert.equal(mismatchedSetupClick.replied, true);
 
         // 2. If startWorker throws, router displays failure error and clears confirm controls instead of suppressing via isStageStarted
         const chStartFail = `chan_start_fail_${Date.now()}`;
