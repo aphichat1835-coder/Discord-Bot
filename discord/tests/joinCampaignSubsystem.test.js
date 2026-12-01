@@ -4064,78 +4064,93 @@ test("Join Campaign: Codex P1 / CodeRabbit #3/#4/#5 — bot 401/50014 isolation,
         const join61Gate = new Promise(resolve => { join61GateResolve = resolve; });
         let join61StartedResolve;
         const join61Started = new Promise(resolve => { join61StartedResolve = resolve; });
+        let workerPromise = null;
 
-        let refillCalls = 0;
-        let refill2Resolved = false;
-        const initialPageCandidates = Array.from({ length: 100 }, (_, idx) => ({
-            _id: `c${idx + 1}`,
-            recordId: `c${idx + 1}`,
-            userId: `u_quota_${idx + 1}`,
-            tokenField: "oauth"
-        }));
-        const jobRaceGuard = repo.createJob({
-            id: `job_race_guard_${Date.now()}`,
-            mode: "ALL_TO_TARGET",
-            targetGuildId: "123456789012345678",
-            targetGuildName: "Target Guild",
-            status: "RUNNING",
-            requestedAmount: 61,
-            selectedAmount: 100
-        });
-        oauthTokenManager.listAccessTokenCandidates = async ({ afterId } = {}) => {
-            refillCalls += 1;
-            if (!afterId && refillCalls === 1) {
-                return {
-                    candidates: initialPageCandidates,
-                    hasMore: true,
-                    nextCursor: "c100"
-                };
-            }
-            refillStartedResolve();
-            await refillGate;
-            refill2Resolved = true;
-            return { candidates: [], hasMore: false };
-        };
-        oauthTokenManager.getAccessToken = async () => ({ accessToken: "ok_tok" });
-
-        const { workerPromise } = await campaignWorker.startWorker({
-            job: jobRaceGuard,
-            client: { guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target Guild" }]]) } },
-            repository: repo,
-            discord: {
-                addMemberToGuild: async (_guildId, userId) => {
-                    if (userId === "u_quota_61") {
-                        join61StartedResolve();
-                        await join61Gate;
-                    }
-                    return { ok: true, status: 201 };
+        try {
+            let refillCalls = 0;
+            let refill2Resolved = false;
+            const initialPageCandidates = Array.from({ length: 100 }, (_, idx) => ({
+                _id: `c${idx + 1}`,
+                recordId: `c${idx + 1}`,
+                userId: `u_quota_${idx + 1}`,
+                tokenField: "oauth"
+            }));
+            const jobRaceGuard = repo.createJob({
+                id: `job_race_guard_${Date.now()}`,
+                mode: "ALL_TO_TARGET",
+                targetGuildId: "123456789012345678",
+                targetGuildName: "Target Guild",
+                status: "RUNNING",
+                requestedAmount: 61,
+                selectedAmount: 100
+            });
+            oauthTokenManager.listAccessTokenCandidates = async ({ afterId } = {}) => {
+                refillCalls += 1;
+                if (!afterId && refillCalls === 1) {
+                    return {
+                        candidates: initialPageCandidates,
+                        hasMore: true,
+                        nextCursor: "c100"
+                    };
                 }
-            },
-            tokenCoordinator: coordinator,
-            targetMemberIds: new Set(),
-            config: { maxConcurrency: 1, progressEvery: 1000 }
-        });
+                refillStartedResolve();
+                await refillGate;
+                refill2Resolved = true;
+                return { candidates: [], hasMore: false };
+            };
+            oauthTokenManager.getAccessToken = async () => ({ accessToken: "ok_tok" });
 
-        await Promise.all([join61Started, refillStarted]);
-        assert.equal(refillCalls, 2, "Second refill must start while active join 61 is in flight");
-        assert.equal(refill2Resolved, false, "Second refill must remain open before join 61 completes");
+            ({ workerPromise } = await campaignWorker.startWorker({
+                job: jobRaceGuard,
+                client: { guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target Guild" }]]) } },
+                repository: repo,
+                discord: {
+                    addMemberToGuild: async (_guildId, userId) => {
+                        if (userId === "u_quota_61") {
+                            join61StartedResolve();
+                            await join61Gate;
+                        }
+                        return { ok: true, status: 201 };
+                    }
+                },
+                tokenCoordinator: coordinator,
+                targetMemberIds: new Set(),
+                config: { maxConcurrency: 1, progressEvery: 1000 }
+            }));
 
-        join61GateResolve();
-        const deadlineMs = Date.now() + 1000;
-        while ((repo.findJobById(jobRaceGuard.id)?.joinedCount || 0) < 61 && Date.now() < deadlineMs) {
-            await new Promise(resolve => setTimeout(resolve, 5));
+            await Promise.race([
+                Promise.all([join61Started, refillStarted]),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for join61Started and refillStarted")), 1500))
+            ]);
+            assert.equal(refillCalls, 2, "Second refill must start while active join 61 is in flight");
+            assert.equal(refill2Resolved, false, "Second refill must remain open before join 61 completes");
+
+            join61GateResolve();
+            const deadlineMs = Date.now() + 1000;
+            while ((repo.findJobById(jobRaceGuard.id)?.joinedCount || 0) < 61 && Date.now() < deadlineMs) {
+                await new Promise(resolve => setTimeout(resolve, 5));
+            }
+            assert.equal(repo.findJobById(jobRaceGuard.id)?.joinedCount, 61, "Active join must reach quota while refill is open");
+            assert.equal(refill2Resolved, false, "Refill must still overlap quota completion before gate release");
+            const overlapVerified = true;
+
+            refillGateResolve();
+            await Promise.race([
+                workerPromise,
+                new Promise((_, rej) => setTimeout(() => rej(new Error("Worker hung on Promise.race([])")), 1500))
+            ]);
+            assert.equal(overlapVerified, true);
+            assert.equal(repo.findJobById(jobRaceGuard.id)?.status, "COMPLETED");
+        } finally {
+            join61GateResolve?.();
+            refillGateResolve?.();
+            if (workerPromise) {
+                await Promise.race([
+                    workerPromise.catch(() => {}),
+                    new Promise(resolve => setTimeout(resolve, 1500))
+                ]);
+            }
         }
-        assert.equal(repo.findJobById(jobRaceGuard.id)?.joinedCount, 61, "Active join must reach quota while refill is open");
-        assert.equal(refill2Resolved, false, "Refill must still overlap quota completion before gate release");
-        const overlapVerified = true;
-
-        refillGateResolve();
-        await Promise.race([
-            workerPromise,
-            new Promise((_, rej) => setTimeout(() => rej(new Error("Worker hung on Promise.race([])")), 1500))
-        ]);
-        assert.equal(overlapVerified, true);
-        assert.equal(repo.findJobById(jobRaceGuard.id)?.status, "COMPLETED");
     } finally {
         global.setInterval = origInterval;
         coordinator.reset();

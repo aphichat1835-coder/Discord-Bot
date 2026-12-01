@@ -102,7 +102,7 @@ function _buildStatusField({ isRunning, liveJob, panelState }) {
     }
     return {
         name: `${emoji.online} สถานะความพร้อม`,
-        value: panelState.targetGuildId ? "พร้อมเริ่มดึงสมาชิกแล้ว" : "กรุณาเลือกรูปแบบด้านล่างเพื่อตั้งค่าเซิร์ฟเวอร์",
+        value: panelState.targetGuildId ? "พร้อมเริ่มดึงสมาชิกแล้ว" : "กรุณากดปุ่ม **เริ่มดึงสมาชิก** ด้านล่างเพื่อตั้งค่าเซิร์ฟเวอร์",
         inline: false
     };
 }

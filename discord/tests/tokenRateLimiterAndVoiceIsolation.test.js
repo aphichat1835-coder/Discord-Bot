@@ -483,18 +483,21 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
     delete process.env.TOKEN_MANAGER;
 
     let reqSentAt = 0;
+    let totalRequests = 0;
     const mockResponses = [];
     https.request = (_opts, cb) => {
         const req = new EventEmitter();
         req.write = () => {};
         req.destroy = () => {};
         req.end = () => {
+            totalRequests += 1;
             reqSentAt = Date.now();
             const next = mockResponses.shift() || { statusCode: 204, headers: {}, body: '' };
             const res = new EventEmitter();
             res.statusCode = next.statusCode;
             res.headers = next.headers || {};
             process.nextTick(() => {
+                if (typeof next.onDeliver === 'function') next.onDeliver(Date.now());
                 cb(res);
                 if (next.body) res.emit('data', Buffer.from(next.body));
                 res.emit('end');
@@ -539,10 +542,12 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
         tokenCoordinator.reset();
 
         // 3. Body-only 429 retry_after (no rate-limit headers) drives both coordinator backoff and HTTP retry delay
+        let delivered429At = 0;
         mockResponses.push({
             statusCode: 429,
             headers: {},
-            body: JSON.stringify({ message: 'Too Many Requests', retry_after: 0.45, global: true })
+            body: JSON.stringify({ message: 'Too Many Requests', retry_after: 0.45, global: true }),
+            onDeliver: (ts) => { delivered429At = ts; }
         });
         mockResponses.push({ statusCode: 204, headers: {}, body: '' });
         let bodyRetryBackoffUntil = 0;
@@ -555,11 +560,72 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
         try {
             const body429Res = await discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
             assert.equal(body429Res.ok, true);
+            assert.ok(delivered429At > 0, 'Expected mock 429 delivery timestamp');
             assert.ok(bodyRetryBackoffUntil > 0, 'Expected global body-only 429 backoff to be recorded in coordinator');
+            assert.ok(bodyRetryBackoffUntil - delivered429At >= 450, `Expected >=450ms deadline after delivery, got ${bodyRetryBackoffUntil - delivered429At}ms`);
             assert.ok(reqSentAt >= bodyRetryBackoffUntil, `HTTP retry sent at ${reqSentAt} before body-only backoffUntil ${bodyRetryBackoffUntil}`);
         } finally {
             tokenCoordinator.off('token:rate_limited', onRateLimited);
         }
+
+        tokenCoordinator.reset();
+
+        // 4. addRoleToMember stops and rejects as non-retryable when bot token is quarantined before or during backoff sleep,
+        //    while Bearer requests continue on their existing path
+        totalRequests = 0;
+        tokenCoordinator.applyTokenBackoff(testBotToken, 300, { subsystem: 'test', reason: 'pre_quarantine_429' });
+        setTimeout(() => {
+            tokenCoordinator.quarantineToken(testBotToken, 'revoked_mid_backoff');
+        }, 20);
+        await assert.rejects(
+            () => discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890'),
+            (err) => err?.code === 'bot_token_quarantined' && err?.retryable === false
+        );
+        assert.equal(totalRequests, 0, 'Quarantined bot token must never dispatch REST request');
+
+        mockResponses.push({
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify({ id: '999', username: 'bearer-ok' })
+        });
+        const bearerProfile = await discordAPI.getUserProfile('user_bearer_token');
+        assert.equal(bearerProfile.id, '999');
+        assert.equal(totalRequests, 1, 'Bearer requests must remain unaffected by bot token quarantine');
+
+        tokenCoordinator.reset();
+
+        // 5. parseRetryAfterMs precedence (Retry-After > body.retry_after > X-RateLimit-Reset-After) and uncapped coordinator deadline (>5m)
+        const { parseRetryAfterMs } = discordAPI._test;
+        const makeHdrs = (map) => ({ get: (k) => map[String(k).toLowerCase()] || null });
+        assert.equal(
+            parseRetryAfterMs({ headers: makeHdrs({ 'x-ratelimit-reset-after': '2' }) }, { retry_after: 30 }),
+            30000,
+            'body.retry_after must take precedence over x-ratelimit-reset-after'
+        );
+        assert.equal(
+            parseRetryAfterMs({ headers: makeHdrs({ 'retry-after': '12', 'x-ratelimit-reset-after': '2' }) }, { retry_after: 30 }),
+            12000,
+            'Retry-After header must take precedence over body.retry_after'
+        );
+        assert.equal(
+            parseRetryAfterMs({ headers: makeHdrs({ 'x-ratelimit-reset-after': '4' }) }, {}),
+            4000,
+            'x-ratelimit-reset-after must still act as final fallback'
+        );
+
+        let longDeliveredAt = 0;
+        mockResponses.push({
+            statusCode: 429,
+            headers: { 'retry-after': '1337' },
+            body: JSON.stringify({ message: 'Shared resource limit', retry_after: 1337 }),
+            onDeliver: (ts) => { longDeliveredAt = ts; }
+        });
+        const long429Res = await discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
+        assert.equal(long429Res.ok, false);
+        assert.equal(long429Res.status, 429);
+        const longState = tokenCoordinator.getTokenBackoffState(testBotToken);
+        assert.ok(longDeliveredAt > 0);
+        assert.ok(longState.backoffUntil - longDeliveredAt >= 1337000, `Expected full >=1337000ms coordinator deadline, got ${longState.backoffUntil - longDeliveredAt}ms`);
     } finally {
         https.request = origHttpsRequest;
         tokenCoordinator.reset();

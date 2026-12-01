@@ -596,7 +596,8 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             isStringSelectMenu: () => true
         });
         await handleJoinCampaignInteraction(noBannerSelect, {});
-        assert.notEqual(noBannerSelect.updatePayload?.embeds?.[0]?.data?.image?.url, "attachment://join-panel-banner.gif");
+        assert.ok(noBannerSelect.updatePayload?.embeds?.[0], "Mode select must produce an embed payload");
+        assert.notEqual(noBannerSelect.updatePayload.embeds[0].data?.image?.url, "attachment://join-panel-banner.gif");
 
         const withBannerSelect = createMockInteraction({
             customId: PANEL_IDS.SELECT_MODE,
@@ -643,12 +644,17 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             }
         });
         await handleModalSubmit(setupModalNoBanner, mockClientNoBanner);
-        assert.notEqual(syncedNoBannerPayload?.embeds?.[0]?.data?.image?.url, "attachment://join-panel-banner.gif");
+        assert.ok(syncedNoBannerPayload?.embeds?.[0], "Setup synchronization must edit the panel with an embed");
+        assert.notEqual(syncedNoBannerPayload.embeds[0].data?.image?.url, "attachment://join-panel-banner.gif");
 
         // 3. Late retryable confirm response cannot restore confirm controls after campaign has started
         let releaseFirstFetch;
         let firstFetchEnteredResolve;
         const firstFetchEntered = new Promise(resolve => { firstFetchEnteredResolve = resolve; });
+        let click2EnteredEditResolve;
+        const click2EnteredEdit = new Promise(resolve => { click2EnteredEditResolve = resolve; });
+        let releaseClick2Edit;
+        const click2EditGate = new Promise(resolve => { releaseClick2Edit = resolve; });
         let fetchCalls = 0;
         mockTargetGuild.members.fetch = async () => {
             fetchCalls += 1;
@@ -684,7 +690,8 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             channelId,
             isButton: () => true,
             editReply: async (payload) => {
-                await new Promise(resolve => setTimeout(resolve, 35));
+                click2EnteredEditResolve();
+                await click2EditGate;
                 sharedMessageHistory.push({ who: "click2", payload });
                 click2.editReplyPayload = payload;
             }
@@ -693,8 +700,16 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         const p1 = handleJoinCampaignInteraction(click1, mockClientNoBanner);
         await firstFetchEntered;
         const p2 = handleJoinCampaignInteraction(click2, mockClientNoBanner);
-        await new Promise(resolve => setTimeout(resolve, 5));
+        await click2EnteredEdit;
         releaseFirstFetch();
+
+        const startDeadline = Date.now() + 1000;
+        while (!joinCampaignService.isStageStarted(raceStage.stageId) && Date.now() < startDeadline) {
+            await new Promise(resolve => setTimeout(resolve, 2));
+        }
+        assert.equal(joinCampaignService.isStageStarted(raceStage.stageId), true, "Click 1 must start stage while click 2 edit is in flight");
+        releaseClick2Edit();
+
         await Promise.all([p1, p2]);
         await campaignWorker.waitForCompletion();
 
@@ -702,5 +717,178 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         assert.equal(finalEdit.who, "click1", "Terminal success edit must be the final message state");
         assert.deepEqual(finalEdit.payload.components, []);
         assert.match(finalEdit.payload.content, /เริ่มดึงสมาชิก/);
+    });
+
+    await t.test("13. CodeRabbit follow-up guards: phase/active-job mode guard, savePanel preservation, non-retryable/running-panel guards, queue rejection, and Start prompt", async () => {
+        const repo = database.repositories.joinCampaign;
+        const { buildPanelPayload } = require("../features/joinCampaign/ui/panelBuilder");
+        const { getMode } = require("../features/joinCampaign/modes/modeRegistry");
+
+        // 1. Unconfigured status panel directs user to click Start
+        const unconfiguredPanel = buildPanelPayload({
+            mode: getMode("ALL_TO_TARGET"),
+            panelState: { mode: "ALL_TO_TARGET", targetGuildId: null }
+        });
+        const readinessField = unconfiguredPanel.embeds[0].data.fields.find(f => f.name.includes("สถานะความพร้อม"));
+        assert.match(readinessField.value, /เริ่มดึงสมาชิก/);
+
+        // 2. savePanel preserves omitted fields instead of overwriting with NULL
+        const chPreserved = `chan_preserve_${Date.now()}`;
+        repo.savePanel({
+            messageId: "msg_preserve_1",
+            channelId: chPreserved,
+            guildId: "guild_jc_1",
+            mode: "ALL_TO_TARGET",
+            sourceGuildId: "111222333444555666",
+            targetGuildId: "999888777666555444",
+            activeJobId: "job_keep_1",
+            requestedAmount: 50,
+            lastReadyCount: 42,
+            lastStatusSummary: "สำเร็จแล้ว"
+        });
+        const preserved = repo.savePanel({
+            messageId: "msg_preserve_1",
+            channelId: chPreserved,
+            guildId: "guild_jc_1",
+            mode: "GUILD_TO_GUILD"
+        });
+        assert.equal(preserved.mode, "GUILD_TO_GUILD");
+        assert.equal(preserved.sourceGuildId, "111222333444555666");
+        assert.equal(preserved.targetGuildId, "999888777666555444");
+        assert.equal(preserved.activeJobId, "job_keep_1");
+        assert.equal(preserved.requestedAmount, 50);
+        assert.equal(preserved.lastReadyCount, 42);
+        assert.equal(preserved.lastStatusSummary, "สำเร็จแล้ว");
+
+        // 3. Mode select rejected after setup completed (even with matching messageId) and during active job
+        const configuredSelect = createMockInteraction({
+            customId: PANEL_IDS.SELECT_MODE,
+            channelId: chPreserved,
+            values: ["ALL_TO_TARGET"],
+            message: { id: "msg_preserve_1", attachments: [] },
+            isStringSelectMenu: () => true
+        });
+        await handleJoinCampaignInteraction(configuredSelect, {});
+        assert.equal(configuredSelect.replied, true);
+        assert.equal(configuredSelect.updatePayload, null);
+        assert.equal(repo.findPanelByChannelId(chPreserved)?.targetGuildId, "999888777666555444");
+
+        campaignWorker._activeWorkerPromise = Promise.resolve();
+        try {
+            const activeJobSelect = createMockInteraction({
+                customId: PANEL_IDS.SELECT_MODE,
+                channelId: chPreserved,
+                values: ["ALL_TO_TARGET"],
+                message: { id: "msg_preserve_1" },
+                isStringSelectMenu: () => true
+            });
+            await handleJoinCampaignInteraction(activeJobSelect, {});
+            assert.equal(activeJobSelect.replied, true);
+            assert.match(activeJobSelect.replyPayload.content, /กำลังทำงานอยู่/);
+        } finally {
+            campaignWorker._activeWorkerPromise = null;
+        }
+
+        // 4. Duplicate confirm arriving after stage deletion (non-retryable expired error) does not overwrite terminal success,
+        //    and fast-finishing job does not get overwritten back to RUNNING by _updateMainPanelRunningState
+        const chFast = `chan_fast_${Date.now()}`;
+        const fastPanelEdits = [];
+        repo.savePanel({
+            messageId: "msg_fast_panel",
+            channelId: chFast,
+            guildId: "guild_jc_1",
+            mode: "ALL_TO_TARGET",
+            targetGuildId: "999888777666555444",
+            lastReadyCount: 1
+        });
+        const fastGuild = {
+            id: "999888777666555444",
+            name: "Fast Guild",
+            memberCount: 1,
+            members: { me: { permissions: { has: () => true } }, fetch: async () => new Map() }
+        };
+        const fastClient = {
+            channels: {
+                fetch: async () => ({
+                    messages: {
+                        fetch: async () => ({
+                            attachments: [],
+                            edit: async (payload) => { fastPanelEdits.push(payload); }
+                        })
+                    }
+                })
+            },
+            guilds: {
+                cache: new Map([["999888777666555444", fastGuild]]),
+                fetch: async () => fastGuild
+            }
+        };
+        const fastStage = await joinCampaignService.stageCampaign({
+            client: fastClient,
+            repository: repo,
+            mode: getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId: "999888777666555444" },
+            requestedAmount: 1,
+            startedByUserId: ownerId,
+            channelId: chFast
+        });
+        assert.equal(fastStage.ok, true);
+
+        let click1EnteredEditResolve;
+        const click1EnteredEdit = new Promise(resolve => { click1EnteredEditResolve = resolve; });
+        let click1ConfirmEditResolve;
+        const click1ConfirmEditGate = new Promise(resolve => { click1ConfirmEditResolve = resolve; });
+        const fastClick1 = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${fastStage.stageId}`,
+            channelId: chFast,
+            isButton: () => true,
+            editReply: async (payload) => {
+                click1EnteredEditResolve();
+                await click1ConfirmEditGate;
+                fastClick1.editReplyPayload = payload;
+            }
+        });
+        const fastPromise = handleJoinCampaignInteraction(fastClick1, fastClient);
+        await click1EnteredEdit;
+        await campaignWorker.waitForCompletion();
+        // Worker finished and marked job terminal BEFORE fastClick1's confirm edit & _updateMainPanelRunningState run
+        click1ConfirmEditResolve();
+        await fastPromise;
+        const runningOverwrites = fastPanelEdits.filter(p =>
+            p.components?.[0]?.components?.[0]?.data?.custom_id === PANEL_IDS.BTN_RUNNING
+        );
+        assert.equal(runningOverwrites.length, 0, "Completed job panel must never be overwritten back to RUNNING");
+
+        // Late second click returning non-retryable expired error is suppressed because stage already started
+        const lateExpiredClick = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${fastStage.stageId}`,
+            channelId: chFast,
+            isButton: () => true
+        });
+        await handleJoinCampaignInteraction(lateExpiredClick, fastClient);
+        assert.equal(lateExpiredClick.editReplyPayload, null, "Duplicate confirm for already-started stage must not write expired error");
+
+        // 5. Rejected confirm edit does not leave an unhandled promise rejection from tracked cleanup
+        let unhandledFired = false;
+        const onUnhandled = () => { unhandledFired = true; };
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            const failingConfirm = createMockInteraction({
+                customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}never_started_stage`,
+                channelId: chFast,
+                isButton: () => true,
+                editReply: async () => {
+                    throw new Error("Discord webhook expired");
+                }
+            });
+            await assert.rejects(
+                () => handleJoinCampaignInteraction(failingConfirm, fastClient),
+                /Discord webhook expired/
+            );
+            await new Promise(resolve => setTimeout(resolve, 15));
+            assert.equal(unhandledFired, false, "Queue cleanup must not leave a second unhandled rejection");
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
     });
 });

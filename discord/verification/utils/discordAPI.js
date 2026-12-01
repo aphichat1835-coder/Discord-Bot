@@ -22,6 +22,12 @@ const { PermissionFlagsBits } = require("discord.js");
 const { MessageActionRow, MessageButton, MessageEmbed } = require("../../core/discordBuilders");
 
 const { sanitizeLogText } = require("./safeLogger");
+const {
+    sleep,
+    parseRetryAfterMs,
+    awaitCoordinatorBotBackoff: _awaitCoordinatorBotBackoff,
+    resolveHttpRetryDelay: _resolveHttpRetryDelay
+} = require("./discordRateLimitHelper");
 const dmService = require("../../dm");
 const config = require("../../config.json");
 const { readFiniteInteger } = require("../../core/numbers");
@@ -136,46 +142,6 @@ class DiscordApiError extends Error {
 function isOAuthInvalidGrantError(err) {
     return err?.providerCode === "invalid_grant" ||
         (Number(err?.status) === 400 && String(err?.message || "").includes("invalid_grant"));
-}
-
-function sleep(ms, signal) {
-    if (signal?.aborted) {
-        const err = new Error("This operation was aborted");
-        err.name = "AbortError";
-        return Promise.reject(err);
-    }
-    // Retry backoff is awaited control flow; an unref'd timer can let Node exit
-    // while the returned promise is still pending.
-    return new Promise((resolve, reject) => {
-        let timer;
-        let onAbort;
-        if (signal) {
-            onAbort = () => {
-                clearTimeout(timer);
-                const err = new Error("This operation was aborted");
-                err.name = "AbortError";
-                reject(err);
-            };
-            signal.addEventListener("abort", onAbort, { once: true });
-        }
-        timer = setTimeout(() => {
-            if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-            resolve();
-        }, ms);
-    });
-}
-
-function parseRetryAfterMs(res, body = null) {
-    const header = res.headers?.get?.("retry-after") || res.headers?.get?.("x-ratelimit-reset-after");
-    const headerSeconds = Number(header);
-    if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
-        return Math.min(Math.round(headerSeconds * 1000), 5 * 60 * 1000);
-    }
-    const bodySeconds = Number(body?.retry_after);
-    if (Number.isFinite(bodySeconds) && bodySeconds > 0) {
-        return Math.min(Math.round(bodySeconds * 1000), 5 * 60 * 1000);
-    }
-    return null;
 }
 
 function normalizeDiscordApiPath(input) {
@@ -305,92 +271,6 @@ function requestDiscordApi(endpointPath, options = {}) {
         if (body != null) req.write(body);
         req.end();
     });
-}
-
-function shouldRetryResponse(status, attempt, attempts) {
-    return (status === 429 || status >= 500) && attempt < attempts;
-}
-
-function calculateRetryDelay(res, attempt, body = null) {
-    const retryAfter = parseRetryAfterMs(res, body);
-    return retryAfter ?? Math.min(250 * attempt, 1500);
-}
-
-function _extractBotTokenFromHeaders(headers) {
-    if (!headers || typeof headers !== "object") return "";
-    const auth = headers.Authorization || headers.authorization || "";
-    const text = String(auth).trim();
-    if (!/^Bot\s+/i.test(text)) return "";
-    return text.replace(/^Bot\s+/i, "").trim();
-}
-
-function _getTokenCoordinatorSafe() {
-    try {
-        return require("../../tokens/tokenCoordinator");
-    } catch {
-        return null;
-    }
-}
-
-async function _awaitCoordinatorBotBackoff(headers, signal) {
-    const botToken = _extractBotTokenFromHeaders(headers);
-    if (!botToken) return;
-    const coordinator = _getTokenCoordinatorSafe();
-    const waitStep = async () => {
-        if (signal?.aborted) {
-            await sleep(0, signal);
-            return;
-        }
-        const remainingMs = Number(coordinator?.getTokenBackoffState?.(botToken)?.remainingMs || 0);
-        if (remainingMs <= 0) return;
-        await sleep(Math.min(remainingMs, 15000), signal);
-        return waitStep();
-    };
-    return waitStep();
-}
-
-function _reportBotRateLimitBackoff(headers, res, waitMs, subsystem = "discordAPI", body = null) {
-    const botToken = _extractBotTokenFromHeaders(headers);
-    if (!botToken || !Number.isFinite(waitMs) || waitMs <= 0) return;
-    const coordinator = _getTokenCoordinatorSafe();
-    if (!coordinator?.applyTokenBackoff) return;
-    try {
-        coordinator.setTokenType?.(botToken, "bot");
-        const scope = res?.headers?.get?.("x-ratelimit-scope");
-        const reason = (scope === "global" || body?.global === true) ? "429_global_rate_limit" : "429_rate_limit";
-        coordinator.applyTokenBackoff(botToken, waitMs, { subsystem, reason, source: "rest_api" });
-    } catch {
-        // Best-effort rate-limit coordination with TokenCoordinator
-    }
-}
-
-async function _readRateLimitBodySafe(res) {
-    if (res?.status !== 429) return null;
-    if (typeof res?.json === "function") {
-        try {
-            return await res.json();
-        } catch {
-            // Fall through to text/null if body is not valid JSON
-        }
-    }
-    if (typeof res?.text === "function") {
-        try {
-            const raw = await res.text();
-            return raw ? JSON.parse(raw) : null;
-        } catch {
-            return null;
-        }
-    }
-    return null;
-}
-
-async function _resolveHttpRetryDelay(res, attempt, attempts, headers, subsystem) {
-    const shouldRetry = shouldRetryResponse(res.status, attempt, attempts);
-    if (res.status !== 429 && !shouldRetry) return null;
-    const rateLimitBody = await _readRateLimitBodySafe(res);
-    const delayMs = calculateRetryDelay(res, attempt, rateLimitBody);
-    if (res.status === 429) _reportBotRateLimitBackoff(headers, res, delayMs, subsystem || "discordAPI", rateLimitBody);
-    return shouldRetry ? delayMs : null;
 }
 
 async function fetchWithRetry(pathAndSearch, options = {}) {
@@ -1641,6 +1521,7 @@ module.exports = {
         prepareDiscordRequestHeaders,
         DISCORD_API_BODY_MAX_BYTES,
         prepareMessagePayload,
-        buildMultipartFormData
+        buildMultipartFormData,
+        parseRetryAfterMs
     }
 };
