@@ -235,7 +235,7 @@ test("systemAlertForwarding: mutes MongoDB TLS/network setting errors and dedupe
     const origConsoleWarn = console.warn;
     const origConsoleLog = console.log;
     const origDateNow = Date.now;
-    let fakeNow = 1700000000000;
+    let fakeNow = Date.UTC(2023, 10, 14, 22, 13, 20);
 
     try {
         Date.now = () => fakeNow;
