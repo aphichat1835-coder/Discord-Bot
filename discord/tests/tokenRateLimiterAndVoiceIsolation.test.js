@@ -457,3 +457,16 @@ test('Voice State: Case F - Reconnect session registration is not wiped by old c
     assert.equal(tokenCoordinator.getVoiceActivity(token)?.sessionId, 'session-gen-2');
 });
 
+test('Rate Limiter: getTokenBackoffState reports active deadline and clears after expiry', async () => {
+    const token = 'token-backoff-state-probe';
+    assert.deepEqual(tokenCoordinator.getTokenBackoffState(token), { backoffUntil: 0, remainingMs: 0 });
+
+    tokenCoordinator.applyTokenBackoff(token, 350, { subsystem: 'joinCampaign', reason: '429_rate_limit' });
+    const active = tokenCoordinator.getTokenBackoffState(token);
+    assert.ok(active.backoffUntil > Date.now());
+    assert.ok(active.remainingMs > 100 && active.remainingMs <= 400);
+
+    await new Promise((r) => setTimeout(r, 400));
+    assert.deepEqual(tokenCoordinator.getTokenBackoffState(token), { backoffUntil: 0, remainingMs: 0 });
+});
+

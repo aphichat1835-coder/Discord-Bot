@@ -2,13 +2,12 @@
 
 const { MessageFlags } = require("discord.js");
 const { isConfiguredOwner } = require("../../../core/env");
-const { safeDefer, safeReply } = require("../../../guards/commandGuards");
+const { safeDefer } = require("../../../guards/commandGuards");
 const appConfig = require("../../../config.json");
 const emoji = require("../ui/emojis");
 const { getMode } = require("../modes/modeRegistry");
-const { buildPanelPayload } = require("../ui/panelBuilder");
-const { getLiveTargetMemberIds, validateGuildTargets } = require("../services/preflightService");
-const { countEligibleCandidates } = require("../services/candidateQueryService");
+const { buildLauncherPanelPayload } = require("../ui/panelBuilder");
+const joinCampaignService = require("../services/joinCampaignService");
 const database = require("../../../../database/index");
 
 function isOwner(interaction) {
@@ -25,6 +24,13 @@ function _validateCommandAccessAndState(interaction, repository) {
 
     if (!isOwner(interaction)) {
         return { ok: false, error: `> ${emoji.no_entry} คำสั่งนี้ใช้ได้เฉพาะ **เจ้าของบอท** เท่านั้นครับ` };
+    }
+
+    if (joinCampaignService.isRunning) {
+        return {
+            ok: false,
+            error: `> ${emoji.alert} กำลังมีงานดึงสมาชิกทำงานอยู่ในระบบ กรุณารอให้งานเดิมเสร็จสิ้นก่อนสร้างแผงควบคุมใหม่ครับ`
+        };
     }
 
     const activeJob = repository.findActiveRunningJob ? repository.findActiveRunningJob() : null;
@@ -52,7 +58,39 @@ async function _cleanupOldChannelPanel(repository, channel, channelId) {
     }
 }
 
-async function handleJoinPanelCommand(interaction, client) {
+async function _dispatchLauncherPayload(interaction, payload) {
+    if (interaction.deferred) {
+        return interaction.editReply(payload);
+    }
+    if (typeof interaction.fetchReply === "function") {
+        await interaction.reply(payload);
+        return interaction.fetchReply();
+    }
+    return interaction.reply(payload);
+}
+
+async function _sendLauncherReply(interaction, mode) {
+    const payloadWithFiles = buildLauncherPanelPayload({
+        mode,
+        includeFiles: true
+    });
+
+    try {
+        return await _dispatchLauncherPayload(interaction, payloadWithFiles);
+    } catch (err) {
+        const isMissingPerm = Number(err?.code) === 50013 || /missing permissions/i.test(String(err?.message || ""));
+        if (payloadWithFiles.files && isMissingPerm) {
+            const fallbackPayload = buildLauncherPanelPayload({
+                mode,
+                includeFiles: false
+            });
+            return _dispatchLauncherPayload(interaction, fallbackPayload);
+        }
+        throw err;
+    }
+}
+
+async function handleJoinPanelCommand(interaction) {
     const repository = database.repositories.joinCampaign;
     const accessCheck = _validateCommandAccessAndState(interaction, repository);
     if (!accessCheck.ok) {
@@ -62,98 +100,26 @@ async function handleJoinPanelCommand(interaction, client) {
         });
     }
 
-    const targetGuildOption = interaction.options.getString("target_guild")?.trim();
-    const sourceGuildOption = interaction.options.getString("source_guild")?.trim();
+    const mode = getMode();
 
-    // 1. Validate options consistency
-    if (sourceGuildOption && !targetGuildOption) {
-        return interaction.reply({
-            content: `> ${emoji.alert} เมื่อระบุเซิร์ฟเวอร์ต้นทาง จำเป็นต้องระบุ **เซิร์ฟเวอร์ปลายทาง** (\`target_guild\`) ด้วยเสมอครับ`,
-            flags: MessageFlags.Ephemeral
-        });
-    }
-
-    // 2. Resolve Mode
-    const modeId = sourceGuildOption ? "GUILD_TO_GUILD" : "ALL_TO_TARGET";
-    const mode = getMode(modeId);
-
-    const baseConfig = {
-        targetGuildId: targetGuildOption || null,
-        sourceGuildId: sourceGuildOption || null
-    };
-
-    let readyCount = null;
-    let targetGuildName = null;
-    let sourceGuildName = null;
-
-    // 3. Defer reply to prevent interaction timeout during network checks and banner upload
+    // Defer reply to prevent interaction timeout during banner upload
     await safeDefer(interaction);
 
-    // 4. Strict Pre-validation if target guild is provided
-    if (baseConfig.targetGuildId) {
-        const targetValidation = await validateGuildTargets({
-            client,
-            mode,
-            baseConfig
-        });
-
-        if (!targetValidation.ok) {
-            return safeReply(interaction, {
-                content: `> ${emoji.no_entry} ${targetValidation.error}`
-            });
-        }
-
-        targetGuildName = targetValidation.targetGuildName;
-        sourceGuildName = targetValidation.sourceGuildName;
-
-        try {
-            const liveMemberIds = await getLiveTargetMemberIds(targetValidation.targetGuild);
-            readyCount = await countEligibleCandidates({
-                mode,
-                baseConfig,
-                targetMemberIds: liveMemberIds
-            });
-        } catch (err) {
-            return safeReply(interaction, {
-                content: `> ${emoji.alert} ${err.message || "เกิดข้อผิดพลาดในการตรวจสอบรายชื่อสมาชิกปัจจุบัน"}`
-            });
-        }
-    }
-
-    // 5. Duplicate Panel Clean Up: delete old panel in this channel only after validation passes
+    // Duplicate Panel Clean Up: delete old panel in this channel
     await _cleanupOldChannelPanel(repository, interaction.channel, interaction.channelId);
 
-    // 6. Build Panel Payload
-    const payload = buildPanelPayload({
-        mode,
-        panelState: baseConfig,
-        readyCount,
-        liveJob: null,
-        sourceGuildName,
-        targetGuildName,
-        includeFiles: true
-    });
+    // Send Layer 1 Launcher Panel to Channel (fallback cleanly if AttachFiles is missing)
+    const replyMessage = await _sendLauncherReply(interaction, mode);
 
-    // 7. Send Panel to Channel (smooth transition from thinking state)
-    let replyMessage;
-    if (interaction.deferred) {
-        replyMessage = await interaction.editReply(payload);
-    } else if (typeof interaction.fetchReply === "function") {
-        await interaction.reply(payload);
-        replyMessage = await interaction.fetchReply();
-    } else {
-        replyMessage = await interaction.reply(payload);
-    }
-
-    // 8. Persist Panel State to SQLite
+    // Persist Panel State to SQLite
     repository.savePanel({
         messageId: replyMessage.id,
         channelId: interaction.channelId,
         guildId: interaction.guildId,
         mode: mode.id,
-        sourceGuildId: baseConfig.sourceGuildId,
-        targetGuildId: baseConfig.targetGuildId,
-        lastReadyCount: readyCount,
+        sourceGuildId: null,
+        targetGuildId: null,
+        lastReadyCount: null,
         lastStatusSummary: null
     });
 }

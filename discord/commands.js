@@ -81,6 +81,20 @@ function getCommandRuntimeDiagnostics(client = null) {
     };
 }
 
+async function clearJoinCampaignGuildPanels(guildId) {
+    if (!guildId) return 0;
+    try {
+        const { isDatabaseOpen } = require("../database/sqlite/connection");
+        if (!isDatabaseOpen()) return 0;
+        const database = require("../database/index");
+        return database.repositories?.joinCampaign?.deletePanelsByGuildId?.(guildId) || 0;
+    } catch (e) {
+        if (/no such table/i.test(String(e?.message || ""))) return 0;
+        console.error(`[JOIN_CAMPAIGN] ❌ cleanupGuild DB delete failed for ${guildId}: ${e.message}`);
+        return 0;
+    }
+}
+
 async function cleanupGuild(guildId) {
     panelMessages.delete(guildId);
     roleSweep.cleanupGuild(guildId);
@@ -91,7 +105,8 @@ async function cleanupGuild(guildId) {
         ),
         voiceAdmin.clearGuildData(guildId).catch(e =>
             console.error(`[VOICE_ADMIN] ❌ cleanupGuild DB delete failed for ${guildId}: ${e.message}`)
-        )
+        ),
+        clearJoinCampaignGuildPanels(guildId)
     ]);
 }
 

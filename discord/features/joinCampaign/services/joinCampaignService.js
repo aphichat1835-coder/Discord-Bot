@@ -13,6 +13,12 @@ const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = requir
 const { buildDiscordGuildUrl, buildDiscordChannelUrl, formatBlueLink } = require("../../../core/webhookFormatters");
 
 const stagedSessions = new Map();
+const confirmingStageIds = new Set();
+
+function _hasActiveSqlJob(repository) {
+    const activeJob = repository?.findActiveRunningJob?.();
+    return Boolean(activeJob && ["RUNNING", "STAGE", "INTERRUPTED"].includes(activeJob.status));
+}
 
 function calculateJobDurationMs(job) {
     if (!job?.createdAt) return 0;
@@ -55,7 +61,7 @@ function findCampaignPanel(repository, channelId, jobId) {
     return null;
 }
 
-async function renderPanelFailureMessage({ client, panel, updatedPanel, mode, targetGuildName }) {
+async function renderPanelFailureMessage({ client, panel, updatedPanel, mode, targetGuildName, sourceGuildName = null }) {
     if (!client || !panel.channelId || !panel.messageId) return;
     const channel = await client.channels?.fetch?.(panel.channelId).catch(() => null);
     if (!channel) return;
@@ -63,17 +69,21 @@ async function renderPanelFailureMessage({ client, panel, updatedPanel, mode, ta
     if (!message) return;
 
     const resolvedMode = typeof mode === "string" ? getMode(mode) : mode;
+    const resolvedSourceGuildName = sourceGuildName ||
+        (panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null) ||
+        null;
     const payload = buildPanelPayload({
         mode: resolvedMode,
         panelState: updatedPanel,
         readyCount: updatedPanel.lastReadyCount,
         liveJob: null,
+        sourceGuildName: resolvedSourceGuildName,
         targetGuildName: targetGuildName || "เซิร์ฟเวอร์เป้าหมาย"
     });
     await message.edit(payload).catch(() => {});
 }
 
-async function updatePanelFailureState({ client, repository, channelId, jobId, errorMsg, mode, targetGuildName, readyCount }) {
+async function updatePanelFailureState({ client, repository, channelId, jobId, errorMsg, mode, targetGuildName, sourceGuildName = null, readyCount }) {
     try {
         const panel = findCampaignPanel(repository, channelId, jobId);
         if (!panel) return;
@@ -91,7 +101,7 @@ async function updatePanelFailureState({ client, repository, channelId, jobId, e
             repository.savePanel(updatedPanel);
         }
 
-        await renderPanelFailureMessage({ client, panel, updatedPanel, mode, targetGuildName });
+        await renderPanelFailureMessage({ client, panel, updatedPanel, mode, targetGuildName, sourceGuildName });
     } catch (_err) {
         // Non-critical background failure panel update
     }
@@ -114,7 +124,7 @@ class JoinCampaignService {
         channelId = null,
         tokenManager = null
     }) {
-        if (this.isRunning) {
+        if (this.isRunning || _hasActiveSqlJob(repository)) {
             return {
                 ok: false,
                 error: "ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จก่อนนะครับ"
@@ -266,6 +276,7 @@ class JoinCampaignService {
                 errorMsg,
                 mode,
                 targetGuildName: preflight.targetGuildName,
+                sourceGuildName: preflight.sourceGuildName,
                 readyCount: freshReadyCount
             });
         } catch {
@@ -311,6 +322,13 @@ class JoinCampaignService {
     }
 
     async confirmAndStartCampaign({ stageId, client, repository, tokenManager = oauthTokenManager, discord = null }) {
+        if (confirmingStageIds.has(stageId)) {
+            return {
+                ok: false,
+                error: "กำลังตรวจสอบและเริ่มงานชุดนี้ กรุณารอสักครู่ครับ"
+            };
+        }
+
         const session = stagedSessions.get(stageId);
         if (!session) {
             return {
@@ -319,70 +337,75 @@ class JoinCampaignService {
             };
         }
 
-        stagedSessions.delete(stageId);
-
-        if (this.isRunning) {
-            return {
-                ok: false,
-                error: "ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จก่อนนะครับ"
-            };
-        }
-
-        const jobId = `camp_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-        const mode = getMode(session.modeId);
-        const { preflight } = session;
-
-        const refreshRes = await this._refreshCampaignStartSnapshot({ client, preflight, mode, tokenManager });
-        if (!refreshRes.ok) return refreshRes;
-
-        const { targetMemberIds: freshTargetMemberIds, readyCount: freshReadyCount } = refreshRes;
-        const job = this._createCampaignJobRecord(repository, { jobId, mode, preflight, freshReadyCount, session });
-        if (!job) {
-            return {
-                ok: false,
-                error: "ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จก่อนนะครับ"
-            };
-        }
-
-        const panelGuildId = this._associateCampaignPanel({ repository, session, preflight, jobId, freshReadyCount, client });
-
+        confirmingStageIds.add(stageId);
         try {
-            const startResult = await campaignWorker.startWorker({
-                job: {
-                    ...job,
-                    guildId: panelGuildId || preflight.targetGuildId,
-                    startedByChannelId: session.channelId,
-                    webhookUrl: session.webhookUrl,
-                    targetMemberIds: freshTargetMemberIds
-                },
-                client,
-                repository,
-                ...(tokenManager ? { tokenManager } : {}),
-                ...(discord ? { discord } : {})
-            });
-
-            if (startResult?.workerPromise) {
-                startResult.workerPromise.catch((loopErr) => this._markCampaignJobFailed({
-                    repository, client, session, preflight, jobId, mode, freshReadyCount,
-                    error: loopErr?.message ? loopErr : new Error("Worker loop terminated unexpectedly")
-                }));
+            if (this.isRunning || _hasActiveSqlJob(repository)) {
+                return {
+                    ok: false,
+                    error: "ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จก่อนนะครับ"
+                };
             }
-        } catch (err) {
-            const errorMsg = await this._markCampaignJobFailed({ repository, client, session, preflight, jobId, mode, freshReadyCount, error: err });
+
+            const jobId = `camp_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+            const mode = getMode(session.modeId);
+            const { preflight } = session;
+
+            const refreshRes = await this._refreshCampaignStartSnapshot({ client, preflight, mode, tokenManager });
+            if (!refreshRes.ok) return refreshRes;
+
+            stagedSessions.delete(stageId);
+
+            const { targetMemberIds: freshTargetMemberIds, readyCount: freshReadyCount } = refreshRes;
+            const job = this._createCampaignJobRecord(repository, { jobId, mode, preflight, freshReadyCount, session });
+            if (!job) {
+                return {
+                    ok: false,
+                    error: "ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จก่อนนะครับ"
+                };
+            }
+
+            const panelGuildId = this._associateCampaignPanel({ repository, session, preflight, jobId, freshReadyCount, client });
+
+            try {
+                const startResult = await campaignWorker.startWorker({
+                    job: {
+                        ...job,
+                        guildId: panelGuildId || preflight.targetGuildId,
+                        startedByChannelId: session.channelId,
+                        webhookUrl: session.webhookUrl,
+                        targetMemberIds: freshTargetMemberIds
+                    },
+                    client,
+                    repository,
+                    ...(tokenManager ? { tokenManager } : {}),
+                    ...(discord ? { discord } : {})
+                });
+
+                if (startResult?.workerPromise) {
+                    startResult.workerPromise.catch((loopErr) => this._markCampaignJobFailed({
+                        repository, client, session, preflight, jobId, mode, freshReadyCount,
+                        error: loopErr?.message ? loopErr : new Error("Worker loop terminated unexpectedly")
+                    }));
+                }
+            } catch (err) {
+                const errorMsg = await this._markCampaignJobFailed({ repository, client, session, preflight, jobId, mode, freshReadyCount, error: err });
+                return {
+                    ok: false,
+                    error: `ไม่สามารถเริ่มงานได้: ${errorMsg}`
+                };
+            }
+
+            this._dispatchCampaignStartedWebhook({ client, session, preflight, mode, panelGuildId, freshReadyCount });
+
             return {
-                ok: false,
-                error: `ไม่สามารถเริ่มงานได้: ${errorMsg}`
+                ok: true,
+                jobId,
+                requestedAmount: preflight.requestedQuota,
+                message: `เริ่มดึงสมาชิกเข้าสู่ **${preflight.targetGuildName}** เรียบร้อยแล้ว ระบบจะอัปเดตความคืบหน้าให้ทราบอย่างต่อเนื่องครับ`
             };
+        } finally {
+            confirmingStageIds.delete(stageId);
         }
-
-        this._dispatchCampaignStartedWebhook({ client, session, preflight, mode, panelGuildId, freshReadyCount });
-
-        return {
-            ok: true,
-            jobId,
-            requestedAmount: preflight.requestedQuota,
-            message: `เริ่มดึงสมาชิกเข้าสู่ **${preflight.targetGuildName}** เรียบร้อยแล้ว ระบบจะอัปเดตความคืบหน้าให้ทราบอย่างต่อเนื่องครับ`
-        };
     }
 
     getStatus(repository) {
@@ -445,7 +468,8 @@ class JoinCampaignService {
             };
         };
 
-        const completedCandidate = lastJob?.status !== "RUNNING" ? lastJob : null;
+        const isActiveJobStatus = Boolean(lastJob && ["RUNNING", "STAGE", "INTERRUPTED"].includes(String(lastJob.status || "").toUpperCase()));
+        const completedCandidate = lastJob && !isActiveJobStatus ? lastJob : null;
         const activeFormatted = formatForDashboard(activeJob);
         const lastFormatted = formatForDashboard(completedCandidate);
 

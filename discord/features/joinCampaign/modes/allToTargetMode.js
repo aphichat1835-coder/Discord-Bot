@@ -40,9 +40,7 @@ class AllToTargetMode {
     }
 
     buildMongoFilter() {
-        return {
-            isDeleted: { $ne: true }
-        };
+        return {};
     }
 
     resolveCandidateFilter(baseConfig = {}) {
@@ -57,9 +55,12 @@ class AllToTargetMode {
                 : `\`${panelState.targetGuildId}\``;
         }
 
-        const readyDisplay = readyCount !== null && readyCount !== undefined
-            ? `**${Number(readyCount).toLocaleString("th-TH")}** คน`
-            : "กำลังตรวจสอบ...";
+        let readyDisplay = "รอระบุเซิร์ฟเวอร์ปลายทาง";
+        if (readyCount !== null && readyCount !== undefined) {
+            readyDisplay = `**${Number(readyCount).toLocaleString("th-TH")}** คน`;
+        } else if (panelState.targetGuildId) {
+            readyDisplay = "กำลังตรวจสอบ...";
+        }
 
         return [
             {

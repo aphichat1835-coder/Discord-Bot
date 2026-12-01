@@ -285,11 +285,7 @@ const slashCommandsData = [
 
     {
         name: "join-panel",
-        description: "เปิดแผงควบคุมดึงสมาชิกเข้าเซิร์ฟเวอร์",
-        options: [
-            { type: 3, name: "target_guild", description: "ไอดีเซิร์ฟเวอร์ปลายทาง", required: false },
-            { type: 3, name: "source_guild", description: "ไอดีเซิร์ฟเวอร์ต้นทาง", required: false }
-        ]
+        description: "เปิดแผงควบคุมดึงสมาชิกเข้าเซิร์ฟเวอร์"
     }
 ].map(command => ({ ...command, dmPermission: false }));
 

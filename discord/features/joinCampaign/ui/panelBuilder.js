@@ -17,6 +17,7 @@ const { listModes } = require("../modes/modeRegistry");
 
 const IDS = Object.freeze({
     SELECT_MODE: "join_camp_mode_select",
+    BTN_SETUP: "join_camp_btn_setup",
     BTN_START: "join_camp_btn_start",
     BTN_RUNNING: "join_camp_btn_running"
 });
@@ -56,9 +57,16 @@ function _buildStatusField({ isRunning, liveJob, panelState }) {
         };
     }
     if (panelState.lastStatusSummary) {
+        const summaryText = String(panelState.lastStatusSummary);
+        let statusEmoji = emoji.success;
+        if (summaryText.startsWith("เกิดข้อผิดพลาด")) {
+            statusEmoji = emoji.error;
+        } else if (summaryText.startsWith("หยุดทำงาน") || summaryText.startsWith("หยุดชั่วคราว")) {
+            statusEmoji = emoji.alert;
+        }
         return {
-            name: `${emoji.success} สถานะล่าสุด`,
-            value: panelState.lastStatusSummary,
+            name: `${statusEmoji} สถานะล่าสุด`,
+            value: summaryText,
             inline: false
         };
     }
@@ -69,7 +77,7 @@ function _buildStatusField({ isRunning, liveJob, panelState }) {
     };
 }
 
-function _buildPanelEmbed({ mode, panelState, readyCount, liveJob, sourceGuildName, targetGuildName, isRunning, primaryOwnerId, hasAttachment }) {
+function _buildLauncherEmbed({ primaryOwnerId, hasAttachment }) {
     const embed = new EmbedBuilder()
         .setTitle(`${emoji.universe || emoji.sparkle} : Phomueangtai จัดการดึงสมาชิกเข้าเซิร์ฟเวอร์`)
         .setDescription(
@@ -78,6 +86,48 @@ function _buildPanelEmbed({ mode, panelState, readyCount, liveJob, sourceGuildNa
             `เลือกรูปแบบและตั้งค่าควบคุมผ่านปุ่มข้างล่าง ${emoji.dreamworld}\n\n` +
             `*Developed by <@${primaryOwnerId}>*`
         )
+        .setColor(config.system?.themeColors?.success || '#CC66FF');
+
+    _applyPanelImage(embed, hasAttachment);
+    return embed;
+}
+
+function _buildLauncherActionRow() {
+    const btnSetup = new ButtonBuilder()
+        .setCustomId(IDS.BTN_SETUP)
+        .setLabel("เริ่มตั้งค่าการดึงคน")
+        .setStyle(ButtonStyle.Primary)
+        .setDisabled(false);
+    return new ActionRowBuilder().addComponents(btnSetup);
+}
+
+function buildLauncherPanelPayload({
+    mode,
+    includeFiles = false
+} = {}) {
+    const primaryOwnerId = getPrimaryOwnerId(process.env, config) || config.system?.ownerId || "661415152146710558";
+    const bannerPath = getJoinPanelBannerPath();
+    const hasAttachment = Boolean(bannerPath);
+
+    const embed = _buildLauncherEmbed({ primaryOwnerId, hasAttachment });
+    const selectRow = _buildModeSelectRow(mode, false);
+    const actionRow = _buildLauncherActionRow();
+
+    const payload = {
+        embeds: [embed],
+        components: [selectRow, actionRow]
+    };
+
+    if (includeFiles && hasAttachment) {
+        payload.files = [new AttachmentBuilder(bannerPath, { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME })];
+    }
+
+    return payload;
+}
+
+function _buildPanelEmbed({ mode, panelState, readyCount, liveJob, sourceGuildName, targetGuildName, isRunning, hasAttachment }) {
+    const embed = new EmbedBuilder()
+        .setTitle(`${emoji.checkPanel || emoji.shield || emoji.sparkle} ข้อมูลและควบคุมการดึงสมาชิก`)
         .setColor(isRunning ? (config.system?.themeColors?.warning || '#D2691E') : (config.system?.themeColors?.success || '#CC66FF'));
 
     _applyPanelImage(embed, hasAttachment);
@@ -141,7 +191,6 @@ function buildPanelPayload({
     includeFiles = false
 }) {
     const isRunning = Boolean(liveJob?.status === "RUNNING");
-    const primaryOwnerId = getPrimaryOwnerId(process.env, config) || config.system?.ownerId || "661415152146710558";
     const bannerPath = getJoinPanelBannerPath();
     const hasAttachment = Boolean(bannerPath);
 
@@ -153,15 +202,13 @@ function buildPanelPayload({
         sourceGuildName,
         targetGuildName,
         isRunning,
-        primaryOwnerId,
         hasAttachment
     });
-    const selectRow = _buildModeSelectRow(mode, isRunning);
     const actionRow = _buildActionRow(isRunning);
 
     const payload = {
         embeds: [embed],
-        components: [selectRow, actionRow]
+        components: [actionRow]
     };
 
     if (includeFiles && hasAttachment) {
@@ -175,5 +222,6 @@ module.exports = {
     IDS,
     JOIN_PANEL_BANNER_ATTACHMENT_NAME,
     getJoinPanelBannerPath,
+    buildLauncherPanelPayload,
     buildPanelPayload
 };

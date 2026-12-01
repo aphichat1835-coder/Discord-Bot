@@ -20,7 +20,7 @@ function isValidDiscordWebhookUrl(url) {
         if (parsed.protocol !== "https:") return false;
         if (!DISCORD_WEBHOOK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
         if (parsed.username || parsed.password) return false;
-        return /^\/api(?:\/v\d+)?\/webhooks\/\d{17,22}\/[\w-]+$/i.test(parsed.pathname);
+        return /^\/api(?:\/v\d+)?\/webhooks\/\d{17,22}\/[\w-]+\/?$/i.test(parsed.pathname);
     } catch {
         return false;
     }
@@ -36,7 +36,7 @@ function formatDurationThai(ms) {
     return `${seconds} วินาที`;
 }
 
-function sendRawWebhook(webhookUrl, payload) {
+function sendRawWebhook(webhookUrl, payload, { timeoutMs = 10000 } = {}) {
     return new Promise((resolve) => {
         if (!isValidDiscordWebhookUrl(webhookUrl)) {
             return resolve(false);
@@ -52,7 +52,7 @@ function sendRawWebhook(webhookUrl, payload) {
                     "Content-Type": "application/json",
                     "Content-Length": Buffer.byteLength(data)
                 },
-                timeout: 10000
+                timeout: Math.max(500, Number(timeoutMs) || 10000)
             }, (res) => {
                 res.resume();
                 resolve(res.statusCode >= 200 && res.statusCode < 300);
@@ -76,6 +76,19 @@ function sendRawWebhook(webhookUrl, payload) {
     });
 }
 
+function _joinMentionsBounded(items, maxChars = 1500) {
+    const parts = [];
+    let length = 0;
+    for (const item of items) {
+        const mention = `<@${item.userId}>`;
+        const addedLen = (parts.length > 0 ? 1 : 0) + mention.length;
+        if (length + addedLen > maxChars) break;
+        parts.push(mention);
+        length += addedLen;
+    }
+    return parts.join(" ");
+}
+
 async function sendBatchLog({
     webhookUrl,
     mode,
@@ -88,9 +101,7 @@ async function sendBatchLog({
 }) {
     if (!webhookUrl || !isValidDiscordWebhookUrl(webhookUrl)) return;
 
-    const mentions = items
-        .map(item => `<@${item.userId}>`)
-        .join(" ");
+    const mentions = _joinMentionsBounded(items, 1500);
 
     const content = [
         `**${emoji.boost} รายงานการดึงสมาชิก (ชุดที่ ${batchNumber})**`,
@@ -98,7 +109,7 @@ async function sendBatchLog({
         `ความคืบหน้าชุดนี้: ดึงเข้าสำเร็จ **${joinedCount}** คน | อยู่ในเซิร์ฟแล้ว **${alreadyCount}** คน | ไม่สำเร็จ **${failedCount}** คน`,
         "",
         `รายชื่อสมาชิกในชุดนี้:`,
-        mentions.slice(0, 1500)
+        mentions
     ].join("\n");
 
     const payload = {
@@ -127,8 +138,12 @@ const USER_ERROR_RULES = Object.freeze([
         message: "ไม่สามารถตรวจสอบรายชื่อสมาชิกในเซิร์ฟเวอร์เป้าหมายได้ครบถ้วน (ระบบหยุดเพื่อความปลอดภัย)"
     },
     {
-        keywords: ["guild_full", "สมาชิกเต็ม", "30005", "maximum number of guilds"],
+        keywords: ["guild_full", "สมาชิกเต็ม", "30019", "maximum number of server members", "maximum number of guild members"],
         message: "เซิร์ฟเวอร์ปลายทางมีสมาชิกถึงจำนวนสูงสุดแล้ว"
+    },
+    {
+        keywords: ["30001", "maximum number of guilds"],
+        message: "บัญชีผู้ใช้งานเข้าร่วมเซิร์ฟเวอร์ครบจำนวนสูงสุดของ Discord แล้ว"
     },
     {
         keywords: ["active_campaign_exists", "มีงานดึงสมาชิกกำลังทำงาน"],
@@ -183,7 +198,8 @@ async function sendFinalSummaryEmbed({
     retryCount = 0,
     durationMs,
     finalStatus = "COMPLETED",
-    statusReason = null
+    statusReason = null,
+    timeoutMs = 10000
 }) {
     if (!webhookUrl || !isValidDiscordWebhookUrl(webhookUrl)) return;
 
@@ -290,7 +306,7 @@ async function sendFinalSummaryEmbed({
     await sendRawWebhook(webhookUrl, {
         embeds: [embed],
         allowed_mentions: { parse: [] }
-    });
+    }, { timeoutMs });
 }
 
 module.exports = {

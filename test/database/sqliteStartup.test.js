@@ -202,6 +202,59 @@ test("SQLite Foundation & Maintenance Engine Suite", async (t) => {
         assert.ok(bkpRes.sizeBytes > 0);
     });
 
+    await t.test("runBoundedCleanup purges stale terminal join_campaign_items while preserving active and recent jobs", () => {
+        const db = database.sqlite.getDb();
+        const repo = database.repositories.joinCampaign;
+        const now = Date.now();
+        const oldTs = now - (35 * 24 * 60 * 60 * 1000);
+        const recentTs = now - (2 * 24 * 60 * 60 * 1000);
+
+        repo.createJob({
+            id: "jc_old_done",
+            targetGuildId: "111111111111111111",
+            status: "COMPLETED",
+            requestedAmount: 1,
+            selectedAmount: 1,
+            createdAt: oldTs,
+            updatedAt: oldTs,
+            completedAt: oldTs
+        });
+        repo.createItems("jc_old_done", [{ userId: "u_old_1", tokenField: "oauth" }]);
+        db.prepare("UPDATE join_campaign_items SET updated_at = ? WHERE campaign_id = ?").run(oldTs, "jc_old_done");
+
+        repo.createJob({
+            id: "jc_recent_done",
+            targetGuildId: "111111111111111111",
+            status: "COMPLETED",
+            requestedAmount: 1,
+            selectedAmount: 1,
+            createdAt: recentTs,
+            updatedAt: recentTs,
+            completedAt: recentTs
+        });
+        repo.createItems("jc_recent_done", [{ userId: "u_recent_1", tokenField: "oauth" }]);
+
+        repo.createJob({
+            id: "jc_old_interrupted",
+            targetGuildId: "111111111111111111",
+            status: "INTERRUPTED",
+            requestedAmount: 1,
+            selectedAmount: 1,
+            createdAt: oldTs,
+            updatedAt: oldTs
+        });
+        repo.createItems("jc_old_interrupted", [{ userId: "u_active_1", tokenField: "oauth" }]);
+        db.prepare("UPDATE join_campaign_items SET updated_at = ? WHERE campaign_id = ?").run(oldTs, "jc_old_interrupted");
+
+        const stats = runBoundedCleanup(db, { now, maxBatches: 2 });
+        assert.equal(stats.joinCampaignItemsDeleted, 1);
+
+        assert.equal(repo.getTrackedUserIds("jc_old_done").size, 0, "Stale terminal job items should be purged");
+        assert.ok(repo.findJobById("jc_old_done"), "Terminal job summary row must remain for history/metrics");
+        assert.equal(repo.getTrackedUserIds("jc_recent_done").size, 1, "Recent terminal job items must be kept");
+        assert.equal(repo.getTrackedUserIds("jc_old_interrupted").size, 1, "Active/interrupted job items must never be purged");
+    });
+
     await t.test("initialize() releases process lock and closes connection if startup check fails", () => {
         closeDatabase();
         const failDbPath = path.join(tempDir, "fail_startup.sqlite");

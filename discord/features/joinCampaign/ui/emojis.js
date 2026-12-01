@@ -19,6 +19,7 @@ module.exports = {
     dreamworld: emojis.dreamworld || "🌌",
     key: emojis.key || "🔑",
     shield: emojis.shield || "🛡️",
+    checkPanel: emojis.shield || "<:check_pmt:1553835205553553599>",
     no_entry: emojis.no_entry || "⛔",
     owner: emojis.owner || "👑",
     activate: emojis.activate || "▶️",

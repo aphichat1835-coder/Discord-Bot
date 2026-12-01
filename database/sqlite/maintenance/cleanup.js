@@ -111,6 +111,42 @@ function cleanExpiredVoiceAdminNotices(db, now = Date.now(), maxBatches = 5) {
     }
 }
 
+function cleanStaleJoinCampaignItems(db, now = Date.now(), retentionMs = THIRTY_DAYS_MS, maxBatches = 2) {
+    const parsedRetention = Number(retentionMs);
+    const effectiveRetention = Number.isFinite(parsedRetention) && parsedRetention > 0 ? parsedRetention : THIRTY_DAYS_MS;
+    const cutoff = now - effectiveRetention;
+
+    try {
+        let totalDeleted = 0;
+        const stmt = db.prepare(`
+            DELETE FROM join_campaign_items
+            WHERE id IN (
+                SELECT i.id
+                FROM join_campaign_items i
+                LEFT JOIN join_campaign_jobs j ON j.id = i.campaign_id
+                WHERE (
+                    j.id IS NULL AND i.updated_at <= ?
+                ) OR (
+                    j.id IS NOT NULL
+                    AND j.status NOT IN ('RUNNING', 'STAGE', 'INTERRUPTED')
+                    AND COALESCE(j.completed_at, j.updated_at) <= ?
+                )
+                LIMIT ${BATCH_SIZE}
+            )
+        `);
+
+        for (let i = 0; i < maxBatches; i++) {
+            const info = stmt.run(cutoff, cutoff);
+            totalDeleted += info.changes;
+            if (info.changes < BATCH_SIZE) break;
+        }
+        return totalDeleted;
+    } catch (_err) { // NOSONAR -- Safe fallback if table does not exist or cleanup fails safely
+        // Ignored: Table may not exist in isolated test schemas, continue safely
+        return 0;
+    }
+}
+
 function runBoundedCleanup(db, options = {}) {
     if (!db) throw new TypeError("runBoundedCleanup requires an active database");
     const now = options.now || Date.now();
@@ -121,6 +157,7 @@ function runBoundedCleanup(db, options = {}) {
     const history = cleanExpiredHistory(db, now, options.maxBatches);
     const questLogs = cleanStaleQuestLogs(db, now, options.questRetentionMs, options.maxBatches);
     const notices = cleanExpiredVoiceAdminNotices(db, now, options.maxBatches);
+    const joinCampaignItems = cleanStaleJoinCampaignItems(db, now, options.joinCampaignRetentionMs, options.maxBatches);
 
     return {
         now,
@@ -130,7 +167,8 @@ function runBoundedCleanup(db, options = {}) {
         historyDeleted: history,
         questLogsDeleted: questLogs,
         noticesDeleted: notices,
-        totalDeleted: nonces + dms + cache + history + questLogs + notices
+        joinCampaignItemsDeleted: joinCampaignItems,
+        totalDeleted: nonces + dms + cache + history + questLogs + notices + joinCampaignItems
     };
 }
 
@@ -141,5 +179,6 @@ module.exports = {
     cleanExpiredHistory,
     cleanStaleQuestLogs,
     cleanExpiredVoiceAdminNotices,
+    cleanStaleJoinCampaignItems,
     runBoundedCleanup
 };

@@ -28,6 +28,7 @@ const database = require("../../database/index");
 const config = require("../config.json");
 
 const originalListCandidates = oauthTokenManager.listAccessTokenCandidates;
+const originalGetAccessToken = oauthTokenManager.getAccessToken;
 
 test.before(() => {
     oauthTokenManager.listAccessTokenCandidates = async () => ({
@@ -35,10 +36,15 @@ test.before(() => {
         hasMore: false,
         nextCursor: null
     });
+    oauthTokenManager.getAccessToken = async () => ({
+        ok: false,
+        code: "token_unavailable"
+    });
 });
 
 test.after(() => {
     oauthTokenManager.listAccessTokenCandidates = originalListCandidates;
+    oauthTokenManager.getAccessToken = originalGetAccessToken;
     closeDatabase();
     delete process.env.SQLITE_DB_PATH;
     try { fs.rmSync(testDir, { recursive: true, force: true }); } catch (_) {}
@@ -55,6 +61,7 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             user: { id: ownerId },
             replied: false,
             deferred: false,
+            deferredUpdate: false,
             replyPayload: null,
             deferOptions: null,
             modalShown: null,
@@ -74,6 +81,10 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
                 this.deferred = true;
                 this.deferOptions = opts;
             },
+            async deferUpdate() {
+                this.deferred = true;
+                this.deferredUpdate = true;
+            },
             async editReply(payload) {
                 this.editReplyPayload = payload;
             },
@@ -90,6 +101,7 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
     await t.test("1. isJoinCampaignInteraction matches valid customIds", () => {
         assert.equal(isJoinCampaignInteraction({ customId: "other_button" }), false);
         assert.equal(isJoinCampaignInteraction({ customId: PANEL_IDS.SELECT_MODE }), true);
+        assert.equal(isJoinCampaignInteraction({ customId: PANEL_IDS.BTN_SETUP }), true);
         assert.equal(isJoinCampaignInteraction({ customId: PANEL_IDS.BTN_START }), true);
         assert.equal(isJoinCampaignInteraction({ customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}stage_1` }), true);
         assert.equal(isJoinCampaignInteraction({ customId: `${CUSTOM_IDS.MODAL_SETUP_PREFIX}all_to_target` }), true);
@@ -109,16 +121,37 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         assert.match(interaction.replyPayload.content, /เจ้าของบอท/);
     });
 
-    await t.test("3. Mode select interaction shows setup modal", async () => {
-        const interaction = createMockInteraction({
+    await t.test("3. Mode select updates launcher panel and setup button opens mode-specific modal", async () => {
+        const repo = database.repositories.joinCampaign;
+        repo.savePanel({
+            messageId: "msg_launcher_1",
+            channelId: "chan_jc_1",
+            guildId: "guild_jc_1",
+            mode: "ALL_TO_TARGET"
+        });
+
+        const interactionSelect = createMockInteraction({
             customId: PANEL_IDS.SELECT_MODE,
-            values: ["all_to_target"],
+            values: ["GUILD_TO_GUILD"],
+            message: { id: "msg_launcher_1" },
             isStringSelectMenu: () => true
         });
 
-        const handled = await handleJoinCampaignInteraction(interaction, {});
-        assert.equal(handled, true);
-        assert.ok(interaction.modalShown);
+        const handledSelect = await handleJoinCampaignInteraction(interactionSelect, {});
+        assert.equal(handledSelect, true);
+        assert.equal(interactionSelect.modalShown, null);
+        assert.ok(interactionSelect.updatePayload);
+        assert.equal(repo.findPanelByChannelId("chan_jc_1")?.mode, "GUILD_TO_GUILD");
+
+        const interactionSetup = createMockInteraction({
+            customId: PANEL_IDS.BTN_SETUP,
+            isButton: () => true
+        });
+        const handledSetup = await handleJoinCampaignInteraction(interactionSetup, {});
+        assert.equal(handledSetup, true);
+        assert.ok(interactionSetup.modalShown);
+        assert.equal(interactionSetup.modalShown.data.custom_id, `${CUSTOM_IDS.MODAL_SETUP_PREFIX}GUILD_TO_GUILD`);
+        assert.equal(interactionSetup.modalShown.components.length, 2);
     });
 
     await t.test("4. Start button interaction handling", async () => {
@@ -177,14 +210,17 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             }
         };
 
-        // Failure case
+        // Failure case (must call deferUpdate before responding via editReply and clear stale embeds)
         const interactionFail = createMockInteraction({
             customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}missing_stage_id`,
             isButton: () => true
         });
         await handleJoinCampaignInteraction(interactionFail, mockClient);
-        assert.ok(interactionFail.updatePayload);
-        assert.match(interactionFail.updatePayload.content, /ไม่สามารถเริ่มงานได้/);
+        assert.equal(interactionFail.deferredUpdate, true);
+        assert.ok(interactionFail.editReplyPayload);
+        assert.deepEqual(interactionFail.editReplyPayload.embeds, []);
+        assert.deepEqual(interactionFail.editReplyPayload.components, []);
+        assert.match(interactionFail.editReplyPayload.content, /ไม่สามารถเริ่มงานได้/);
 
         // Success case using service.stageCampaign
         const { getMode } = require("../features/joinCampaign/modes/modeRegistry");
@@ -204,8 +240,29 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             isButton: () => true
         });
         await handleJoinCampaignInteraction(interactionSuccess, mockClient);
-        assert.ok(interactionSuccess.updatePayload);
-        assert.match(interactionSuccess.updatePayload.content, /เริ่มดึงสมาชิก/);
+        assert.equal(interactionSuccess.deferredUpdate, true);
+        assert.ok(interactionSuccess.editReplyPayload);
+        assert.match(interactionSuccess.editReplyPayload.content, /เริ่มดึงสมาชิก/);
+        await campaignWorker.waitForCompletion();
+
+        // Start button must also block when SQLite has an INTERRUPTED job while worker is idle
+        const interruptedJobId = `job_interrupted_${Date.now()}`;
+        database.repositories.joinCampaign.createJob({
+            id: interruptedJobId,
+            mode: "ALL_TO_TARGET",
+            targetGuildId: "999888777666555444",
+            status: "INTERRUPTED",
+            requestedAmount: 5,
+            selectedAmount: 5
+        });
+        const interactionInterrupted = createMockInteraction({
+            customId: PANEL_IDS.BTN_START,
+            isButton: () => true
+        });
+        await handleJoinCampaignInteraction(interactionInterrupted, mockClient);
+        assert.ok(interactionInterrupted.replied);
+        assert.match(interactionInterrupted.replyPayload.content, /กำลังทำงานอยู่/);
+        database.repositories.joinCampaign.db.prepare("DELETE FROM join_campaign_jobs WHERE id = ?").run(interruptedJobId);
     });
 
     await t.test("6. handleModalSubmit: Setup modal submit handling", async () => {
@@ -362,6 +419,19 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         assert.equal(status.active.alreadyCount, 5);
         assert.equal(status.active.failedCount, 1);
         assert.equal(status.active.requestedAmount, 50);
+        assert.equal(status.last, null);
+        assert.equal(status.lastCompletedJob, null);
+
+        // INTERRUPTED job must not leak into last / lastCompletedJob
+        const interruptedRepo = {
+            findActiveRunningJob: () => ({ ...mockJob, status: "INTERRUPTED" }),
+            listRecentJobs: () => [{ ...mockJob, status: "INTERRUPTED" }],
+            getMetrics: mockRepo.getMetrics
+        };
+        const interruptedStatus = joinCampaignService.getStatus(interruptedRepo);
+        assert.equal(interruptedStatus.active.status, "interrupted");
+        assert.equal(interruptedStatus.last, null);
+        assert.equal(interruptedStatus.lastCompletedJob, null);
 
         const recent = joinCampaignService.getHistory(mockRepo);
         assert.equal(recent.length, 1);

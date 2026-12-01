@@ -165,11 +165,15 @@ function sleep(ms, signal) {
     });
 }
 
-function parseRetryAfterMs(res) {
-    const header = res.headers?.get?.("retry-after");
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds > 0) {
-        return Math.min(Math.round(seconds * 1000), 5 * 60 * 1000);
+function parseRetryAfterMs(res, body = null) {
+    const header = res.headers?.get?.("retry-after") || res.headers?.get?.("x-ratelimit-reset-after");
+    const headerSeconds = Number(header);
+    if (Number.isFinite(headerSeconds) && headerSeconds > 0) {
+        return Math.min(Math.round(headerSeconds * 1000), 5 * 60 * 1000);
+    }
+    const bodySeconds = Number(body?.retry_after);
+    if (Number.isFinite(bodySeconds) && bodySeconds > 0) {
+        return Math.min(Math.round(bodySeconds * 1000), 5 * 60 * 1000);
     }
     return null;
 }
@@ -312,8 +316,50 @@ function calculateRetryDelay(res, attempt) {
     return retryAfter ?? Math.min(250 * attempt, 1500);
 }
 
+function _extractBotTokenFromHeaders(headers) {
+    if (!headers || typeof headers !== "object") return "";
+    const auth = headers.Authorization || headers.authorization || "";
+    const text = String(auth).trim();
+    if (!/^Bot\s+/i.test(text)) return "";
+    return text.replace(/^Bot\s+/i, "").trim();
+}
+
+function _getTokenCoordinatorSafe() {
+    try {
+        return require("../../tokens/tokenCoordinator");
+    } catch {
+        return null;
+    }
+}
+
+async function _awaitCoordinatorBotBackoff(headers, signal) {
+    const botToken = _extractBotTokenFromHeaders(headers);
+    if (!botToken) return;
+    const coordinator = _getTokenCoordinatorSafe();
+    const backoffState = coordinator?.getTokenBackoffState?.(botToken);
+    const waitMs = Math.min(Number(backoffState?.remainingMs || 0), 15000);
+    if (waitMs > 0) {
+        await sleep(waitMs, signal);
+    }
+}
+
+function _reportBotRateLimitBackoff(headers, res, waitMs, subsystem = "discordAPI") {
+    const botToken = _extractBotTokenFromHeaders(headers);
+    if (!botToken || !(waitMs > 0)) return;
+    const coordinator = _getTokenCoordinatorSafe();
+    if (!coordinator?.applyTokenBackoff) return;
+    try {
+        coordinator.setTokenType?.(botToken, "bot");
+        const scope = res?.headers?.get?.("x-ratelimit-scope");
+        const reason = scope === "global" ? "429_global_rate_limit" : "429_rate_limit";
+        coordinator.applyTokenBackoff(botToken, waitMs, { subsystem, reason, source: "rest_api" });
+    } catch {
+        // Best-effort rate-limit coordination with TokenCoordinator
+    }
+}
+
 async function fetchWithRetry(pathAndSearch, options = {}) {
-    const { retries, timeoutMs: rawTimeoutMs, label, ...fetchOptions } = options;
+    const { retries, timeoutMs: rawTimeoutMs, label, callerManagedRetry, subsystem, ...fetchOptions } = options;
     const endpointPath = normalizeDiscordApiPath(pathAndSearch);
     const attempts = Math.max(1, Number(retries || 3) || 3);
     const timeoutMs = Math.max(1000, Number(rawTimeoutMs || 10000) || 10000);
@@ -323,6 +369,10 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
             const abortErr = new Error("This operation was aborted");
             abortErr.name = "AbortError";
             throw abortErr;
+        }
+
+        if (!callerManagedRetry) {
+            await _awaitCoordinatorBotBackoff(fetchOptions.headers, fetchOptions.signal);
         }
 
         const controller = new AbortController();
@@ -342,7 +392,11 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
             });
 
             if (shouldRetryResponse(res.status, attempt, attempts)) {
-                await sleep(calculateRetryDelay(res, attempt), fetchOptions.signal);
+                const delayMs = calculateRetryDelay(res, attempt);
+                if (res.status === 429) {
+                    _reportBotRateLimitBackoff(fetchOptions.headers, res, delayMs, subsystem || "discordAPI");
+                }
+                await sleep(delayMs, fetchOptions.signal);
                 return attemptRequest(attempt + 1);
             }
 
@@ -1059,6 +1113,8 @@ async function addMemberToGuild(guildId, userId, accessToken, options = {}) {
             headers,
             body: JSON.stringify(bodyObj),
             retries,
+            callerManagedRetry: callerManaged,
+            subsystem: options?.subsystem || "joinCampaign",
             timeoutMs: options?.timeoutMs || 10000,
             signal: options?.signal
         });
@@ -1082,7 +1138,7 @@ async function addMemberToGuild(guildId, userId, accessToken, options = {}) {
     }
 
     const error = await readError(res);
-    const retryAfter = parseRetryAfterMs(res);
+    const retryAfter = parseRetryAfterMs(res, error);
 
     return {
         ok: false,

@@ -56,8 +56,7 @@ class GuildToGuildMode {
         const sourceGuildId = String(baseConfig.sourceGuildId || "").trim();
         return {
             "lastVerify.guildId": sourceGuildId,
-            "lastVerify.result": "success",
-            isDeleted: { $ne: true }
+            "lastVerify.result": "success"
         };
     }
 
@@ -69,9 +68,12 @@ class GuildToGuildMode {
         const sourceDisplay = formatGuildDisplay(panelState.sourceGuildId, sourceGuildName);
         const targetDisplay = formatGuildDisplay(panelState.targetGuildId, targetGuildName);
 
-        const readyDisplay = readyCount !== null && readyCount !== undefined
-            ? `**${Number(readyCount).toLocaleString("th-TH")}** คน`
-            : "กำลังตรวจสอบ...";
+        let readyDisplay = "รอระบุเซิร์ฟเวอร์ปลายทาง";
+        if (readyCount !== null && readyCount !== undefined) {
+            readyDisplay = `**${Number(readyCount).toLocaleString("th-TH")}** คน`;
+        } else if (panelState.targetGuildId) {
+            readyDisplay = "กำลังตรวจสอบ...";
+        }
 
         return [
             {

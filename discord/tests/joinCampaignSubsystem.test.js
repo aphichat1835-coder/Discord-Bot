@@ -19,7 +19,7 @@ runMigrations(testDb);
 
 const modeRegistry = require("../features/joinCampaign/modes/modeRegistry");
 const { buildBaseSetupModal, buildStartOptionsModal, CUSTOM_IDS } = require("../features/joinCampaign/ui/modals");
-const { buildPanelPayload, IDS: PANEL_IDS } = require("../features/joinCampaign/ui/panelBuilder");
+const { buildLauncherPanelPayload, buildPanelPayload, IDS: PANEL_IDS } = require("../features/joinCampaign/ui/panelBuilder");
 const { buildPreflightConfirmationPayload, IDS: CONFIRM_IDS } = require("../features/joinCampaign/ui/confirmationBuilder");
 const joinCampaignService = require("../features/joinCampaign/services/joinCampaignService");
 const { isJoinCampaignInteraction, handleJoinCampaignInteraction } = require("../features/joinCampaign/handlers/interactionRouter");
@@ -77,8 +77,23 @@ test("Join Campaign: Modals generate valid Discord Components", () => {
     assert.equal(startModal.components.length, 2); // requested_amount and webhook_url
 });
 
-test("Join Campaign: Panel builder constructs embed and rows reflecting state", () => {
+test("Join Campaign: Launcher and status panel builders construct 2-layer embeds and components", () => {
     const allMode = modeRegistry.getMode("ALL_TO_TARGET");
+    const launcherPayload = buildLauncherPanelPayload({
+        mode: allMode,
+        includeFiles: true
+    });
+    assert.equal(launcherPayload.embeds.length, 1);
+    assert.equal(launcherPayload.components.length, 2);
+    assert.match(launcherPayload.embeds[0].data.title, /Phomueangtai จัดการดึงสมาชิกเข้าเซิร์ฟเวอร์/);
+    assert.match(launcherPayload.embeds[0].data.description, /Developed by/);
+    assert.equal(launcherPayload.embeds[0].data.image?.url, "attachment://join-panel-banner.gif");
+    assert.equal(launcherPayload.components[0].components[0].data.custom_id, PANEL_IDS.SELECT_MODE);
+    assert.equal(launcherPayload.components[1].components[0].data.custom_id, PANEL_IDS.BTN_SETUP);
+    assert.equal(launcherPayload.components[1].components[0].data.label, "เริ่มตั้งค่าการดึงคน");
+    assert.ok(launcherPayload.files?.length === 1);
+    assert.equal(launcherPayload.files[0].name, "join-panel-banner.gif");
+
     const payloadIdle = buildPanelPayload({
         mode: allMode,
         panelState: {
@@ -88,11 +103,15 @@ test("Join Campaign: Panel builder constructs embed and rows reflecting state", 
         readyCount: 120,
         targetGuildName: "Target Server"
     });
-    assert.ok(payloadIdle.embeds.length === 1);
-    assert.ok(payloadIdle.components.length === 2);
-    
+    assert.equal(payloadIdle.embeds.length, 1);
+    assert.equal(payloadIdle.components.length, 1); // Start button only (no mode dropdown)
+    assert.match(payloadIdle.embeds[0].data.title, /ข้อมูลและควบคุมการดึงสมาชิก/);
+    assert.equal(payloadIdle.embeds[0].data.description, undefined);
+    assert.equal(payloadIdle.embeds[0].data.image?.url, "attachment://join-panel-banner.gif");
+
     // Start button is enabled when idle
-    const buttonRow = payloadIdle.components[1];
+    const buttonRow = payloadIdle.components[0];
+    assert.equal(buttonRow.components[0].data.custom_id, PANEL_IDS.BTN_START);
     assert.equal(buttonRow.components[0].data.disabled, false);
 
     const payloadRunning = buildPanelPayload({
@@ -109,14 +128,10 @@ test("Join Campaign: Panel builder constructs embed and rows reflecting state", 
         targetGuildName: "Target Server"
     });
     // Start button is disabled when running
-    const runningButtonRow = payloadRunning.components[1];
+    const runningButtonRow = payloadRunning.components[0];
+    assert.equal(runningButtonRow.components[0].data.custom_id, PANEL_IDS.BTN_RUNNING);
     assert.equal(runningButtonRow.components[0].data.disabled, true);
     assert.match(payloadRunning.embeds[0].data.fields.find(f => f.name.includes("สถานะ")).value, /กำลังดึงสมาชิก/);
-
-    // Standard branding & banner attachment verification
-    assert.match(payloadIdle.embeds[0].data.title, /Phomueangtai จัดการดึงสมาชิกเข้าเซิร์ฟเวอร์/);
-    assert.match(payloadIdle.embeds[0].data.description, /Developed by/);
-    assert.equal(payloadIdle.embeds[0].data.image?.url, "attachment://join-panel-banner.gif");
 
     const payloadWithFiles = buildPanelPayload({
         mode: allMode,
@@ -147,6 +162,7 @@ test("Join Campaign: Confirmation builder formats ephemeral confirmation with si
 
 test("Join Campaign: isJoinCampaignInteraction detects subsystem IDs", () => {
     assert.equal(isJoinCampaignInteraction({ customId: PANEL_IDS.SELECT_MODE }), true);
+    assert.equal(isJoinCampaignInteraction({ customId: PANEL_IDS.BTN_SETUP }), true);
     assert.equal(isJoinCampaignInteraction({ customId: PANEL_IDS.BTN_START }), true);
     assert.equal(isJoinCampaignInteraction({ customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}abc` }), true);
     assert.equal(isJoinCampaignInteraction({ customId: `${CUSTOM_IDS.MODAL_SETUP_PREFIX}ALL_TO_TARGET` }), true);
@@ -347,7 +363,7 @@ test("Join Campaign: Startup recovery increments recovery_count and releases exp
     repo.markJobCompleted(testJobId);
 });
 
-test("Join Campaign: Adaptive worker halts immediately on Discord Guild Full error 30005", async () => {
+test("Join Campaign: Adaptive worker halts immediately on Discord Guild Full error 30019", async () => {
     const repo = database.repositories.joinCampaign;
     const testJobId = `guild_full_${Date.now()}`;
 
@@ -370,14 +386,14 @@ test("Join Campaign: Adaptive worker halts immediately on Discord Guild Full err
         getAccessToken: async () => ({ accessToken: "mock_token" })
     };
 
-    // Discord API returns error 30005 (Maximum number of guild members reached)
+    // Discord API returns error 30019 (Maximum number of server members reached)
     const mockDiscordApi = {
         addMemberToGuild: async () => ({
             ok: false,
             status: 400,
             error: {
-                code: 30005,
-                message: "Maximum number of guild members reached (250000)"
+                code: 30019,
+                message: "Maximum number of server members reached"
             }
         })
     };
@@ -1599,8 +1615,8 @@ test("P1 audit: quota met takes precedence over guild full error (status COMPLET
     const mockDiscord = {
         addMemberToGuild: async (targetGuildId, userId) => {
             if (userId === "u3") {
-                // Returns 30005 (guild full) concurrently
-                return { status: 400, code: 30005, error: { code: 30005, message: "Maximum number of guild members reached" } };
+                // Returns 30019 (guild full) concurrently
+                return { status: 400, code: 30019, error: { code: 30019, message: "Maximum number of server members reached" } };
             }
             // u1 and u2 succeed, fulfilling requestedAmount = 2
             return { status: 201 };
@@ -1626,7 +1642,7 @@ test("P1 audit: quota met takes precedence over guild full error (status COMPLET
 
     const job = repo.findJobById(jobId);
     assert.equal(job.joinedCount, 2);
-    // When joinedCount meets requestedQuota, status MUST be COMPLETED even if a concurrent task encountered code 30005
+    // When joinedCount meets requestedQuota, status MUST be COMPLETED even if a concurrent task encountered code 30019
     assert.equal(job.status, "COMPLETED");
 });
 
@@ -3208,4 +3224,716 @@ test("Join Campaign: handleJoinPanelCommand defers reply and transitions via edi
     assert.ok(editedPayload.embeds?.length === 1);
     assert.equal(repo.findPanelByChannelId(channelId)?.messageId, messageId);
 });
+
+test("Join Campaign: error 30001 (user guild cap) and 30005 (roles cap) do not halt campaign as SERVER_FULL", async () => {
+    const repo = database.repositories.joinCampaign;
+    const jobId = `non_guild_full_${Date.now()}`;
+
+    const job = repo.createJob({
+        id: jobId,
+        mode: "ALL_TO_TARGET",
+        targetGuildId: "123456789012345678",
+        targetGuildName: "Target",
+        status: "RUNNING",
+        requestedAmount: 1,
+        selectedAmount: 3
+    });
+
+    const tokenManager = {
+        listAccessTokenCandidates: async () => ({
+            candidates: [
+                { userId: "u_30001", tokenField: "oauth" },
+                { userId: "u_30005", tokenField: "oauth" },
+                { userId: "u_ok", tokenField: "oauth" }
+            ],
+            hasMore: false
+        }),
+        getAccessToken: async () => ({ accessToken: "tok" })
+    };
+
+    const mockDiscord = {
+        addMemberToGuild: async (_guildId, userId) => {
+            if (userId === "u_30001") return { ok: false, status: 400, error: { code: 30001, message: "Maximum number of guilds reached (100)" } };
+            if (userId === "u_30005") return { ok: false, status: 400, error: { code: 30005, message: "Maximum number of guild roles reached (250)" } };
+            return { ok: true, status: 201 };
+        }
+    };
+
+    const mockClient = {
+        guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target" }]]) }
+    };
+
+    await campaignWorker.startWorker({
+        job,
+        client: mockClient,
+        repository: repo,
+        tokenManager,
+        discord: mockDiscord,
+        targetMemberIds: new Set(),
+        config: { maxConcurrency: 1, maxRateLimitRetries: 1 }
+    });
+    await campaignWorker.waitForCompletion();
+
+    const finished = repo.findJobById(jobId);
+    assert.equal(finished.status, "COMPLETED");
+    assert.equal(finished.joinedCount, 1);
+    assert.equal(finished.failedCount, 2);
+});
+
+test("Join Campaign: HTTP 401/50025 triggers one forceRefresh retry and succeeds with fresh token", async () => {
+    const repo = database.repositories.joinCampaign;
+    const jobId = `force_refresh_401_${Date.now()}`;
+
+    const job = repo.createJob({
+        id: jobId,
+        mode: "ALL_TO_TARGET",
+        targetGuildId: "123456789012345678",
+        targetGuildName: "Target",
+        status: "RUNNING",
+        requestedAmount: 1,
+        selectedAmount: 1
+    });
+
+    const getTokenCalls = [];
+    const tokenManager = {
+        listAccessTokenCandidates: async () => ({
+            candidates: [{ userId: "u_stale_401", tokenField: "oauth" }],
+            hasMore: false
+        }),
+        getAccessToken: async ({ forceRefresh }) => {
+            getTokenCalls.push(Boolean(forceRefresh));
+            return { accessToken: forceRefresh ? "fresh_tok" : "stale_tok" };
+        }
+    };
+
+    const mockDiscord = {
+        addMemberToGuild: async (_guildId, _userId, accessToken) => {
+            if (accessToken === "stale_tok") {
+                return { ok: false, status: 401, error: { code: 50025, message: "Invalid OAuth2 access token" } };
+            }
+            return { ok: true, status: 201 };
+        }
+    };
+
+    const mockClient = {
+        guilds: { cache: new Map([["123456789012345678", { id: "123456789012345678", name: "Target" }]]) }
+    };
+
+    await campaignWorker.startWorker({
+        job,
+        client: mockClient,
+        repository: repo,
+        tokenManager,
+        discord: mockDiscord,
+        targetMemberIds: new Set(),
+        config: { maxConcurrency: 1, maxRateLimitRetries: 1 }
+    });
+    await campaignWorker.waitForCompletion();
+
+    const finished = repo.findJobById(jobId);
+    assert.equal(finished.status, "COMPLETED");
+    assert.equal(finished.joinedCount, 1);
+    assert.deepEqual(getTokenCalls, [false, true]);
+});
+
+test("Join Campaign: confirmAndStartCampaign preserves stageId on transient snapshot error and blocks concurrent double-click", async () => {
+    const repo = database.repositories.joinCampaign;
+    let shouldFailFetch = true;
+    const mockTargetGuild = {
+        id: "123456789012345678",
+        name: "Target Server",
+        memberCount: 5,
+        members: {
+            me: { permissions: { has: () => true } },
+            fetch: async () => {
+                if (shouldFailFetch) throw new Error("transient gateway timeout");
+                return new Map();
+            }
+        }
+    };
+    const mockClient = {
+        guilds: {
+            cache: new Map([["123456789012345678", mockTargetGuild]]),
+            fetch: async () => mockTargetGuild
+        }
+    };
+    const tokenManager = {
+        listAccessTokenCandidates: async () => ({
+            candidates: [{ userId: "u_confirm_retry", tokenField: "oauth" }],
+            hasMore: false
+        }),
+        getAccessToken: async () => ({ accessToken: "tok" })
+    };
+
+    shouldFailFetch = false;
+    const staged = await joinCampaignService.stageCampaign({
+        client: mockClient,
+        repository: repo,
+        mode: modeRegistry.getMode("ALL_TO_TARGET"),
+        baseConfig: { targetGuildId: "123456789012345678" },
+        requestedAmount: 1,
+        tokenManager
+    });
+    assert.equal(staged.ok, true);
+
+    // Transient failure during confirm refresh should NOT consume stageId
+    shouldFailFetch = true;
+    const failConfirm = await joinCampaignService.confirmAndStartCampaign({
+        stageId: staged.stageId,
+        client: mockClient,
+        repository: repo,
+        tokenManager
+    });
+    assert.equal(failConfirm.ok, false);
+    assert.equal(failConfirm.error.includes("หมดอายุ"), false);
+
+    // Retry with same stageId now succeeds, and concurrent double-click is rejected
+    shouldFailFetch = false;
+    const [res1, res2] = await Promise.all([
+        joinCampaignService.confirmAndStartCampaign({
+            stageId: staged.stageId,
+            client: mockClient,
+            repository: repo,
+            tokenManager,
+            discord: { addMemberToGuild: async () => ({ ok: true, status: 201 }) }
+        }),
+        joinCampaignService.confirmAndStartCampaign({
+            stageId: staged.stageId,
+            client: mockClient,
+            repository: repo,
+            tokenManager,
+            discord: { addMemberToGuild: async () => ({ ok: true, status: 201 }) }
+        })
+    ]);
+
+    const okCount = [res1, res2].filter(r => r.ok).length;
+    const rejectCount = [res1, res2].filter(r => !r.ok).length;
+    assert.equal(okCount, 1);
+    assert.equal(rejectCount, 1);
+    await campaignWorker.waitForCompletion();
+});
+
+test("Join Campaign: runStartupRecovery catches post-resume worker rejection without unhandledRejection", async () => {
+    const repo = database.repositories.joinCampaign;
+    const jobId = `rec_post_fail_${Date.now()}`;
+    repo.createJob({
+        id: jobId,
+        mode: "ALL_TO_TARGET",
+        targetGuildId: "123456789012345678",
+        targetGuildName: "Target",
+        status: "INTERRUPTED",
+        requestedAmount: 5,
+        selectedAmount: 5
+    });
+
+    const mockTargetGuild = {
+        id: "123456789012345678",
+        name: "Target",
+        memberCount: 1,
+        members: { fetch: async () => new Map() }
+    };
+    const mockClient = {
+        guilds: {
+            cache: new Map([["123456789012345678", mockTargetGuild]]),
+            fetch: async () => mockTargetGuild
+        }
+    };
+
+    const brokenTokenManager = {
+        listAccessTokenCandidates: async () => {
+            throw new Error("mongo crashed mid-run");
+        }
+    };
+
+    let unhandledTriggered = false;
+    const onUnhandled = () => { unhandledTriggered = true; };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const res = await runStartupRecovery({
+            client: mockClient,
+            repository: repo,
+            tokenManager: brokenTokenManager
+        });
+        assert.equal(res.recovered, true);
+        await res.workerPromise.catch(() => {});
+        await new Promise(r => setTimeout(r, 20));
+        assert.equal(unhandledTriggered, false);
+        assert.equal(repo.findJobById(jobId)?.status, "FAILED");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("Join Campaign: panelBuilder shows prompt when unconfigured and status-matched emoji on lastStatusSummary", () => {
+    const allMode = modeRegistry.getMode("ALL_TO_TARGET");
+    const unconfiguredPayload = buildPanelPayload({
+        mode: allMode,
+        panelState: { mode: "ALL_TO_TARGET", targetGuildId: null }
+    });
+    const readyField = unconfiguredPayload.embeds[0].data.fields.find(f => f.name.includes("สมาชิกพร้อมดึงเข้า"));
+    assert.equal(readyField.value, "รอระบุเซิร์ฟเวอร์ปลายทาง");
+
+    const failedPayload = buildPanelPayload({
+        mode: allMode,
+        panelState: {
+            mode: "ALL_TO_TARGET",
+            targetGuildId: "123456789012345678",
+            lastStatusSummary: "เกิดข้อผิดพลาด **0** คน"
+        }
+    });
+    const statusField = failedPayload.embeds[0].data.fields.find(f => f.name.includes("สถานะล่าสุด"));
+    assert.equal(statusField.name.includes("✅"), false);
+});
+
+test("Join Campaign: 2-layer flow transforms launcher panel into status panel on setup modal submit", async () => {
+    const prevOwner = process.env.OWNER_ID;
+    const ownerId = "123456789012345678";
+    process.env.OWNER_ID = ownerId;
+    const oauthTokenManager = require("../tokens/oauthTokenManager");
+    const origListCandidates = oauthTokenManager.listAccessTokenCandidates;
+    oauthTokenManager.listAccessTokenCandidates = async () => ({
+        candidates: [{ userId: "cand_layer_1", tokenField: "oauth", scope: "identify guilds.join" }],
+        hasMore: false,
+        nextCursor: null
+    });
+    const repo = database.repositories.joinCampaign;
+    const channelId = `two_layer_chan_${Date.now()}`;
+    const messageId = `two_layer_msg_${Date.now()}`;
+    const targetGuildId = "123456789012345678";
+    const sourceGuildId = "987654321098765432";
+
+    let currentMessagePayload = null;
+    const mockTargetGuild = {
+        id: targetGuildId,
+        name: "Target Guild",
+        memberCount: 2,
+        members: {
+            me: { permissions: { has: () => true } },
+            fetch: async () => new Map()
+        }
+    };
+    const mockClient = {
+        channels: {
+            fetch: async () => ({
+                messages: {
+                    fetch: async () => ({
+                        edit: async (payload) => { currentMessagePayload = payload; }
+                    })
+                }
+            })
+        },
+        guilds: {
+            cache: new Map([[targetGuildId, mockTargetGuild]]),
+            fetch: async (id) => (id === targetGuildId ? mockTargetGuild : null)
+        }
+    };
+
+    try {
+        // 1. /join-panel creates Layer 1 Launcher
+        await handleJoinPanelCommand({
+            guild: { id: targetGuildId },
+            guildId: targetGuildId,
+            channelId,
+            user: { id: ownerId },
+            channel: { messages: { delete: async () => {} } },
+            deferred: false,
+            deferReply: async function () { this.deferred = true; },
+            editReply: async (payload) => {
+                currentMessagePayload = payload;
+                return { id: messageId };
+            }
+        }, mockClient);
+
+        assert.equal(currentMessagePayload.components.length, 2);
+        assert.equal(currentMessagePayload.components[1].components[0].data.label, "เริ่มตั้งค่าการดึงคน");
+        assert.match(currentMessagePayload.embeds[0].data.title, /Phomueangtai จัดการดึงสมาชิกเข้าเซิร์ฟเวอร์/);
+
+        // 2. Select GUILD_TO_GUILD in dropdown updates Layer 1 without modal
+        await handleJoinCampaignInteraction({
+            customId: PANEL_IDS.SELECT_MODE,
+            user: { id: ownerId },
+            channelId,
+            guildId: targetGuildId,
+            values: ["GUILD_TO_GUILD"],
+            message: { id: messageId },
+            isStringSelectMenu: () => true,
+            isButton: () => false,
+            isModalSubmit: () => false,
+            update: async (payload) => { currentMessagePayload = payload; }
+        }, mockClient);
+
+        assert.equal(repo.findPanelByChannelId(channelId)?.mode, "GUILD_TO_GUILD");
+
+        // 3. Click setup button opens GUILD_TO_GUILD modal (2 fields)
+        let shownModal = null;
+        await handleJoinCampaignInteraction({
+            customId: PANEL_IDS.BTN_SETUP,
+            user: { id: ownerId },
+            channelId,
+            guildId: targetGuildId,
+            isStringSelectMenu: () => false,
+            isButton: () => true,
+            isModalSubmit: () => false,
+            showModal: async (modal) => { shownModal = modal; }
+        }, mockClient);
+
+        assert.ok(shownModal);
+        assert.equal(shownModal.data.custom_id, `${CUSTOM_IDS.MODAL_SETUP_PREFIX}GUILD_TO_GUILD`);
+        assert.equal(shownModal.components.length, 2);
+
+        // 4. Submit setup modal transforms same message into Layer 2 Status Panel
+        await handleJoinCampaignInteraction({
+            customId: `${CUSTOM_IDS.MODAL_SETUP_PREFIX}GUILD_TO_GUILD`,
+            user: { id: ownerId },
+            channelId,
+            guildId: targetGuildId,
+            isStringSelectMenu: () => false,
+            isButton: () => false,
+            isModalSubmit: () => true,
+            deferReply: async () => {},
+            editReply: async () => {},
+            fields: {
+                getTextInputValue: (id) => (id === CUSTOM_IDS.FIELD_SOURCE ? sourceGuildId : targetGuildId)
+            }
+        }, mockClient);
+
+        assert.equal(currentMessagePayload.embeds[0].data.title, "<:check_pmt:1553835205553553599> ข้อมูลและควบคุมการดึงสมาชิก");
+        assert.equal(currentMessagePayload.embeds[0].data.description, undefined);
+        assert.equal(currentMessagePayload.embeds[0].data.image?.url, "attachment://join-panel-banner.gif");
+        assert.equal(currentMessagePayload.components.length, 1);
+        assert.equal(currentMessagePayload.components[0].components[0].data.custom_id, PANEL_IDS.BTN_START);
+    } finally {
+        oauthTokenManager.listAccessTokenCandidates = origListCandidates;
+        repo.deletePanelByChannelId(channelId);
+        if (prevOwner !== undefined) process.env.OWNER_ID = prevOwner;
+        else delete process.env.OWNER_ID;
+    }
+});
+
+test("Join Campaign: Worker classifies HTTP 204 as already_member rather than joined", async () => {
+    const repo = database.repositories.joinCampaign;
+    const oauthTokenManager = require("../tokens/oauthTokenManager");
+    const origListCandidates = oauthTokenManager.listAccessTokenCandidates;
+    const origGetAccessToken = oauthTokenManager.getAccessToken;
+
+    const jobId = `job_204_${Date.now()}`;
+    const targetGuildId = "123456789012345678";
+
+    oauthTokenManager.listAccessTokenCandidates = async () => ({
+        candidates: [
+            { userId: "u_existing_204", tokenField: "oauth", scope: "identify guilds.join", recordId: "rec_1" },
+            { userId: "u_new_201", tokenField: "oauth", scope: "identify guilds.join", recordId: "rec_2" }
+        ],
+        hasMore: false,
+        nextCursor: "rec_2"
+    });
+    oauthTokenManager.getAccessToken = async ({ userId }) => ({
+        ok: true,
+        accessToken: `tok_${userId}`
+    });
+
+    const mockDiscord = {
+        addMemberToGuild: async (_guildId, userId) => {
+            if (userId === "u_existing_204") {
+                return { ok: true, status: 204 };
+            }
+            return { ok: true, status: 201 };
+        }
+    };
+    const mockClient = {
+        channels: { fetch: async () => null },
+        guilds: {
+            cache: new Map([[targetGuildId, { id: targetGuildId, name: "Target Guild" }]]),
+            fetch: async () => ({ id: targetGuildId, name: "Target Guild" })
+        }
+    };
+
+    try {
+        const job = repo.createJob({
+            id: jobId,
+            mode: "ALL_TO_TARGET",
+            targetGuildId,
+            targetGuildName: "Target Guild",
+            status: "RUNNING",
+            requestedAmount: 1,
+            selectedAmount: 2
+        });
+
+        const { workerPromise } = await campaignWorker.startWorker({
+            job,
+            client: mockClient,
+            repository: repo,
+            discord: mockDiscord,
+            targetMemberIds: new Set()
+        });
+        await workerPromise;
+
+        const finished = repo.findJobById(jobId);
+        assert.equal(finished.status, "COMPLETED");
+        assert.equal(finished.joinedCount, 1);
+        assert.equal(finished.alreadyCount, 1);
+        assert.equal(finished.failedCount, 0);
+    } finally {
+        oauthTokenManager.listAccessTokenCandidates = origListCandidates;
+        oauthTokenManager.getAccessToken = origGetAccessToken;
+    }
+});
+
+test("Join Campaign: Preflight accepts formatted amounts and falls back to REST member list", async () => {
+    const oauthTokenManager = require("../tokens/oauthTokenManager");
+    const origListCandidates = oauthTokenManager.listAccessTokenCandidates;
+    oauthTokenManager.listAccessTokenCandidates = async () => ({
+        candidates: Array.from({ length: 5 }, (_, i) => ({
+            userId: `u_fmt_${i}`,
+            tokenField: "oauth",
+            scope: "identify guilds.join",
+            recordId: `rec_fmt_${i}`
+        })),
+        hasMore: false,
+        nextCursor: null
+    });
+
+    const targetGuildId = "123456789012345678";
+    const mockGuild = {
+        id: targetGuildId,
+        name: "REST Fallback Guild",
+        memberCount: 25,
+        members: {
+            me: { permissions: { has: () => true } },
+            fetch: async () => { throw new Error("Gateway member chunk timeout"); },
+            list: async () => new Map([["u_fmt_0", { id: "u_fmt_0" }]])
+        }
+    };
+    const mockClient = {
+        guilds: {
+            cache: new Map([[targetGuildId, mockGuild]]),
+            fetch: async () => mockGuild
+        }
+    };
+
+    try {
+        const res = await runPreflight({
+            client: mockClient,
+            mode: modeRegistry.getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId },
+            requestedAmount: "1,000"
+        });
+        assert.equal(res.ok, true);
+        assert.equal(res.readyCount, 4);
+        assert.equal(res.requestedQuota, 1000);
+    } finally {
+        oauthTokenManager.listAccessTokenCandidates = origListCandidates;
+    }
+});
+
+test("Join Campaign: commandHandler falls back when AttachFiles fails and setup infers mode from message", async () => {
+    const repo = database.repositories.joinCampaign;
+    const ownerId = "999000111222333444";
+    const prevOwner = process.env.OWNER_ID;
+    process.env.OWNER_ID = ownerId;
+    const channelId = `fallback_chan_${Date.now()}`;
+    let sentPayload = null;
+
+    try {
+        // 1. AttachFiles 50013 fallback in commandHandler
+        await handleJoinPanelCommand({
+            guild: { id: "123456789012345678" },
+            guildId: "123456789012345678",
+            channelId,
+            user: { id: ownerId },
+            channel: { messages: { delete: async () => {} } },
+            deferred: false,
+            deferReply: async function () { this.deferred = true; },
+            editReply: async (payload) => {
+                if (payload.files?.length) {
+                    const err = new Error("Missing Permissions");
+                    err.code = 50013;
+                    throw err;
+                }
+                sentPayload = payload;
+                return { id: "msg_fallback_1" };
+            }
+        });
+        assert.ok(sentPayload);
+        assert.equal(sentPayload.files, undefined);
+        assert.equal(sentPayload.components.length, 2);
+
+        // 2. If panel record is missing from DB, _handleSetupButton infers GUILD_TO_GUILD from message components
+        repo.deletePanelByChannelId(channelId);
+        const launcherG2G = buildLauncherPanelPayload({ mode: modeRegistry.getMode("GUILD_TO_GUILD") });
+        let shownModal = null;
+        await handleJoinCampaignInteraction({
+            customId: PANEL_IDS.BTN_SETUP,
+            user: { id: ownerId },
+            channelId,
+            guildId: "123456789012345678",
+            message: { id: "msg_fallback_1", components: launcherG2G.components },
+            isStringSelectMenu: () => false,
+            isButton: () => true,
+            isModalSubmit: () => false,
+            showModal: async (modal) => { shownModal = modal; }
+        }, {});
+        assert.ok(shownModal);
+        assert.equal(shownModal.data.custom_id, `${CUSTOM_IDS.MODAL_SETUP_PREFIX}GUILD_TO_GUILD`);
+        assert.equal(shownModal.components.length, 2);
+    } finally {
+        repo.deletePanelByChannelId(channelId);
+        if (prevOwner !== undefined) process.env.OWNER_ID = prevOwner;
+        else delete process.env.OWNER_ID;
+    }
+});
+
+test("Join Campaign: commands.cleanupGuild removes join_campaign_panels for departed guild", async () => {
+    const repo = database.repositories.joinCampaign;
+    const commands = require("../commands");
+    const sessionManager = require("../voiceWorker/sessionManager");
+    const voiceAdmin = require("../features/voiceAdmin");
+
+    const origDeleteOne = sessionManager.PanelStateModel.deleteOne;
+    const origClearVoiceAdmin = voiceAdmin.clearGuildData;
+    sessionManager.PanelStateModel.deleteOne = async () => ({ deletedCount: 0 });
+    voiceAdmin.clearGuildData = async () => {};
+
+    const departedGuildId = `departed_guild_${Date.now()}`;
+    const activeGuildId = `active_guild_${Date.now()}`;
+
+    try {
+        repo.savePanel({
+            messageId: `msg_dep_${Date.now()}`,
+            channelId: "chan_dep_1",
+            guildId: departedGuildId,
+            mode: "ALL_TO_TARGET"
+        });
+        repo.savePanel({
+            messageId: `msg_act_${Date.now()}`,
+            channelId: "chan_act_1",
+            guildId: activeGuildId,
+            mode: "ALL_TO_TARGET"
+        });
+
+        await commands.cleanupGuild(departedGuildId);
+        assert.equal(repo.findPanelByChannelId("chan_dep_1"), null, "Departed guild panels should be removed");
+        assert.ok(repo.findPanelByChannelId("chan_act_1"), "Other guild panels must be preserved");
+    } finally {
+        sessionManager.PanelStateModel.deleteOne = origDeleteOne;
+        voiceAdmin.clearGuildData = origClearVoiceAdmin;
+        repo.deletePanelsByGuildId(departedGuildId);
+        repo.deletePanelsByGuildId(activeGuildId);
+    }
+});
+
+test("Join Campaign: Worker coordinates Bot REST 429 backoff and quarantine with tokenCoordinator", async () => {
+    const repo = database.repositories.joinCampaign;
+    const oauthTokenManager = require("../tokens/oauthTokenManager");
+    const { TokenCoordinator } = require("../tokens/tokenCoordinator");
+    const origListCandidates = oauthTokenManager.listAccessTokenCandidates;
+    const origGetAccessToken = oauthTokenManager.getAccessToken;
+
+    const coordinator = new TokenCoordinator();
+    const botToken = "mock-bot-rest-token-xyz";
+    const targetGuildId = "123456789012345678";
+    const mockClient = {
+        channels: { fetch: async () => null },
+        guilds: {
+            cache: new Map([[targetGuildId, { id: targetGuildId, name: "Target Guild" }]]),
+            fetch: async () => ({ id: targetGuildId, name: "Target Guild" })
+        }
+    };
+
+    try {
+        // 1. Worker emits 429 backoff to tokenCoordinator and honors pre-existing backoff
+        oauthTokenManager.listAccessTokenCandidates = async () => ({
+            candidates: [{ userId: "u_rl_1", tokenField: "oauth", scope: "identify guilds.join", recordId: "rec_rl_1" }],
+            hasMore: false,
+            nextCursor: "rec_rl_1"
+        });
+        oauthTokenManager.getAccessToken = async () => ({ ok: true, accessToken: "oauth_tok_1" });
+
+        let attempts = 0;
+        let sawSharedBackoff = false;
+        const rateLimitEvents = [];
+        coordinator.on("token:rate_limited", (evt) => rateLimitEvents.push(evt));
+
+        // Pre-seed a short backoff from another subsystem before worker starts
+        coordinator.applyTokenBackoff(botToken, 320, { subsystem: "dmBroadcast", reason: "429_test" });
+        const startAt = Date.now();
+
+        const mockDiscord429 = {
+            getBotToken: () => botToken,
+            addMemberToGuild: async () => {
+                attempts++;
+                if (attempts === 1) {
+                    sawSharedBackoff = Date.now() - startAt >= 280;
+                    return {
+                        ok: false,
+                        status: 429,
+                        retryAfter: 300,
+                        headers: { get: (k) => (k === "x-ratelimit-scope" ? "global" : null) },
+                        error: { retry_after: 0.3, global: true }
+                    };
+                }
+                return { ok: true, status: 201 };
+            }
+        };
+
+        const job1 = repo.createJob({
+            id: `job_coord_429_${Date.now()}`,
+            mode: "ALL_TO_TARGET",
+            targetGuildId,
+            targetGuildName: "Target Guild",
+            status: "RUNNING",
+            requestedAmount: 1,
+            selectedAmount: 1
+        });
+
+        const { workerPromise: wp1 } = await campaignWorker.startWorker({
+            job: job1,
+            client: mockClient,
+            repository: repo,
+            discord: mockDiscord429,
+            tokenCoordinator: coordinator,
+            targetMemberIds: new Set()
+        });
+        await wp1;
+
+        const done1 = repo.findJobById(job1.id);
+        assert.equal(done1.status, "COMPLETED");
+        assert.equal(sawSharedBackoff, true, "Worker must honor pre-existing tokenCoordinator backoff");
+        assert.equal(coordinator.getTokenType(botToken), "bot");
+        assert.equal(coordinator.hasActivity(botToken, "joinCampaign"), false, "Activity must be released on completion");
+        assert.ok(rateLimitEvents.some(e => e.subsystem === "joinCampaign" && e.reason === "429_global_rate_limit"));
+
+        // 2. Quarantined bot token halts worker cleanly as FAILED
+        coordinator.quarantineToken(botToken, "Bot token 401 unauthorized");
+        const job2 = repo.createJob({
+            id: `job_coord_quar_${Date.now()}`,
+            mode: "ALL_TO_TARGET",
+            targetGuildId,
+            targetGuildName: "Target Guild",
+            status: "RUNNING",
+            requestedAmount: 1,
+            selectedAmount: 1
+        });
+        const { workerPromise: wp2 } = await campaignWorker.startWorker({
+            job: job2,
+            client: mockClient,
+            repository: repo,
+            discord: mockDiscord429,
+            tokenCoordinator: coordinator,
+            targetMemberIds: new Set()
+        });
+        await wp2;
+
+        const done2 = repo.findJobById(job2.id);
+        assert.equal(done2.status, "FAILED");
+        assert.match(done2.lastError || "", /กักกัน/);
+    } finally {
+        coordinator.reset();
+        oauthTokenManager.listAccessTokenCandidates = origListCandidates;
+        oauthTokenManager.getAccessToken = origGetAccessToken;
+    }
+});
+
+
+
 

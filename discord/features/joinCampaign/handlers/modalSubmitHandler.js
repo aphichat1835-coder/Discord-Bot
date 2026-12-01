@@ -73,7 +73,7 @@ async function _handleSetupModalSubmit(interaction, client, repository) {
 
     // Find existing panel for this channel in SQLite
     const existingPanel = repository.findPanelByChannelId(interaction.channelId);
-    const messageId = existingPanel?.messageId || interaction.message?.id;
+    const messageId = interaction.message?.id || existingPanel?.messageId;
 
     const updatedPanelState = {
         messageId,

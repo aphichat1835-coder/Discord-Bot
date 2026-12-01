@@ -516,6 +516,12 @@ class JoinCampaignRepository {
         return info.changes;
     }
 
+    deletePanelsByGuildId(guildId) {
+        if (!guildId) return 0;
+        const info = this.db.prepare("DELETE FROM join_campaign_panels WHERE guild_id = ?").run(String(guildId));
+        return info.changes;
+    }
+
     // --- Hydration Helpers ---
     _hydrateJob(row) {
         return {

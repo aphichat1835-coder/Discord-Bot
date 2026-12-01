@@ -26,8 +26,15 @@ async function _fetchChunkedMembers(guild) {
 
 async function _fetchGuildMemberIds(guild) {
     if (guild.memberCount && guild.memberCount <= 1000) {
-        const members = await guild.members.fetch();
-        return new Set(members.keys());
+        try {
+            const members = await guild.members.fetch();
+            return new Set(members.keys());
+        } catch (fetchErr) {
+            if (typeof guild.members?.list === "function") {
+                return _fetchChunkedMembers(guild);
+            }
+            throw fetchErr;
+        }
     }
     return _fetchChunkedMembers(guild);
 }
@@ -184,7 +191,7 @@ async function runPreflight({ client, mode, baseConfig = {}, webhookUrl = null, 
     // If blank or not provided, default to readyCount.
     let requestedQuota = readyCount;
     if (requestedAmount !== null && requestedAmount !== undefined && String(requestedAmount).trim() !== "") {
-        const rawStr = String(requestedAmount).trim();
+        const rawStr = String(requestedAmount).trim().replace(/[,\s]+/g, "");
         if (!/^\d+$/.test(rawStr)) {
             return {
                 ok: false,

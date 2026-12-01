@@ -140,8 +140,11 @@ test("batchLogger: sanitizeUserFacingError prevents technical leakage", (t) => {
     t.assert.match(techError, /ฐานข้อมูล/);
     t.assert.equal(techError.includes("127.0.0.1"), false);
 
-    const discordError = sanitizeUserFacingError("DiscordAPIError[30005]: Maximum number of guilds reached");
-    t.assert.match(discordError, /เซิร์ฟเวอร์/);
+    const discordServerFull = sanitizeUserFacingError("DiscordAPIError[30019]: Maximum number of server members reached");
+    t.assert.match(discordServerFull, /จำนวนสูงสุด/);
+
+    const discordUserLimit = sanitizeUserFacingError("DiscordAPIError[30001]: Maximum number of guilds reached");
+    t.assert.match(discordUserLimit, /เซิร์ฟเวอร์/);
 });
 
 test("batchLogger: isValidDiscordWebhookUrl strictly validates Discord webhook patterns", (t) => { // NOSONAR -- node:test assertions are not recognized by S2699.
