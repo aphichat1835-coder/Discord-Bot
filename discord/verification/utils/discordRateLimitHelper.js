@@ -30,11 +30,11 @@ function sleep(ms, signal) {
 }
 
 function parseRetryAfterMs(res, body = null, { maxDelayMs = MAX_DISCORD_RETRY_DELAY_MS } = {}) {
-    const candidates = [
-        res.headers?.get?.("retry-after"),
-        body?.retry_after,
-        res.headers?.get?.("x-ratelimit-reset-after")
-    ];
+    const isRateLimited = Number(res?.status) === 429;
+    const candidates = [res?.headers?.get?.("retry-after")];
+    if (isRateLimited || res?.status == null) {
+        candidates.push(body?.retry_after, res?.headers?.get?.("x-ratelimit-reset-after"));
+    }
     for (const value of candidates) {
         const seconds = Number(value);
         if (Number.isFinite(seconds) && seconds > 0) {

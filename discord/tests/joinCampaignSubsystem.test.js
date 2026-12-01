@@ -4118,8 +4118,13 @@ test("Join Campaign: Codex P1 / CodeRabbit #3/#4/#5 — bot 401/50014 isolation,
                 config: { maxConcurrency: 1, progressEvery: 1000 }
             }));
 
+            const earlyWorkerExit = workerPromise.then(
+                () => { throw new Error("Worker completed before join61Started and refillStarted were entered"); },
+                (err) => { throw err; }
+            );
             await Promise.race([
                 Promise.all([join61Started, refillStarted]),
+                earlyWorkerExit,
                 new Promise((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for join61Started and refillStarted")), 1500))
             ]);
             assert.equal(refillCalls, 2, "Second refill must start while active join 61 is in flight");

@@ -574,13 +574,17 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
         //    while Bearer requests continue on their existing path
         totalRequests = 0;
         tokenCoordinator.applyTokenBackoff(testBotToken, 300, { subsystem: 'test', reason: 'pre_quarantine_429' });
-        setTimeout(() => {
+        const quarantineTimer = setTimeout(() => {
             tokenCoordinator.quarantineToken(testBotToken, 'revoked_mid_backoff');
         }, 20);
-        await assert.rejects(
-            () => discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890'),
-            (err) => err?.code === 'bot_token_quarantined' && err?.retryable === false
-        );
+        try {
+            await assert.rejects(
+                () => discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890'),
+                (err) => err?.code === 'bot_token_quarantined' && err?.retryable === false
+            );
+        } finally {
+            clearTimeout(quarantineTimer);
+        }
         assert.equal(totalRequests, 0, 'Quarantined bot token must never dispatch REST request');
 
         mockResponses.push({
@@ -594,24 +598,49 @@ test('DiscordAPI REST Coordination: loops until extended backoff expires and rec
 
         tokenCoordinator.reset();
 
-        // 5. parseRetryAfterMs precedence (Retry-After > body.retry_after > X-RateLimit-Reset-After) and uncapped coordinator deadline (>5m)
+        // 5. parseRetryAfterMs precedence (Retry-After > body.retry_after > X-RateLimit-Reset-After), 5xx ignores X-RateLimit-Reset-After,
+        //    and uncapped coordinator deadline (>5m)
         const { parseRetryAfterMs } = discordAPI._test;
         const makeHdrs = (map) => ({ get: (k) => map[String(k).toLowerCase()] || null });
         assert.equal(
-            parseRetryAfterMs({ headers: makeHdrs({ 'x-ratelimit-reset-after': '2' }) }, { retry_after: 30 }),
+            parseRetryAfterMs({ status: 429, headers: makeHdrs({ 'x-ratelimit-reset-after': '2' }) }, { retry_after: 30 }),
             30000,
-            'body.retry_after must take precedence over x-ratelimit-reset-after'
+            'body.retry_after must take precedence over x-ratelimit-reset-after on 429'
         );
         assert.equal(
-            parseRetryAfterMs({ headers: makeHdrs({ 'retry-after': '12', 'x-ratelimit-reset-after': '2' }) }, { retry_after: 30 }),
+            parseRetryAfterMs({ status: 429, headers: makeHdrs({ 'retry-after': '12', 'x-ratelimit-reset-after': '2' }) }, { retry_after: 30 }),
             12000,
             'Retry-After header must take precedence over body.retry_after'
         );
         assert.equal(
-            parseRetryAfterMs({ headers: makeHdrs({ 'x-ratelimit-reset-after': '4' }) }, {}),
+            parseRetryAfterMs({ status: 429, headers: makeHdrs({ 'x-ratelimit-reset-after': '4' }) }, {}),
             4000,
-            'x-ratelimit-reset-after must still act as final fallback'
+            'x-ratelimit-reset-after must still act as final fallback on 429'
         );
+        assert.equal(
+            parseRetryAfterMs({ status: 503, headers: makeHdrs({ 'x-ratelimit-reset-after': '120' }) }, {}),
+            null,
+            '5xx must ignore x-ratelimit-reset-after bucket reset header'
+        );
+        assert.equal(
+            parseRetryAfterMs({ status: 503, headers: makeHdrs({ 'retry-after': '2', 'x-ratelimit-reset-after': '120' }) }, {}),
+            2000,
+            '5xx must still honor Retry-After header'
+        );
+
+        // 503 with x-ratelimit-reset-after: 120 and no Retry-After uses short retry fallback instead of waiting 120s
+        let first503DeliveredAt = 0;
+        mockResponses.push({
+            statusCode: 503,
+            headers: { 'x-ratelimit-reset-after': '120' },
+            body: '',
+            onDeliver: (ts) => { first503DeliveredAt = ts; }
+        });
+        mockResponses.push({ statusCode: 204, headers: {}, body: '' });
+        const res503 = await discordAPI.addRoleToMember('123456789012345678', '234567890123456789', '345678901234567890');
+        assert.equal(res503.ok, true);
+        assert.ok(first503DeliveredAt > 0);
+        assert.ok(reqSentAt - first503DeliveredAt < 1000, `503 retry should use short fallback, waited ${reqSentAt - first503DeliveredAt}ms`);
 
         let longDeliveredAt = 0;
         mockResponses.push({

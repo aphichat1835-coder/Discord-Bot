@@ -98,6 +98,24 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
         };
     }
 
+    async function waitForEditEntry(handlerPromise, entryPromise, label, timeoutMs = 1500) {
+        let handlerSettled = false;
+        let handlerErr = null;
+        const settledSignal = handlerPromise.then(
+            () => { handlerSettled = true; return "settled"; },
+            (err) => { handlerSettled = true; handlerErr = err; return "settled"; }
+        );
+        const outcome = await Promise.race([
+            entryPromise.then(() => "entered"),
+            settledSignal,
+            new Promise((_, rej) => setTimeout(() => rej(new Error(`Timed out waiting for ${label}`)), timeoutMs))
+        ]);
+        if (handlerErr) throw handlerErr;
+        if (outcome !== "entered" || handlerSettled) {
+            throw new Error(`${label} settled before entering editReply`);
+        }
+    }
+
     await t.test("1. isJoinCampaignInteraction matches valid customIds", () => {
         assert.equal(isJoinCampaignInteraction({ customId: "other_button" }), false);
         assert.equal(isJoinCampaignInteraction({ customId: PANEL_IDS.SELECT_MODE }), true);
@@ -697,26 +715,39 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             }
         });
 
-        const p1 = handleJoinCampaignInteraction(click1, mockClientNoBanner);
-        await firstFetchEntered;
-        const p2 = handleJoinCampaignInteraction(click2, mockClientNoBanner);
-        await click2EnteredEdit;
-        releaseFirstFetch();
+        let p1 = null;
+        let p2 = null;
+        try {
+            p1 = handleJoinCampaignInteraction(click1, mockClientNoBanner);
+            await Promise.race([
+                firstFetchEntered,
+                p1.then(() => { throw new Error("click1 settled before entering refresh fetch"); }),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("Timed out waiting for firstFetchEntered")), 1500))
+            ]);
+            p2 = handleJoinCampaignInteraction(click2, mockClientNoBanner);
+            await waitForEditEntry(p2, click2EnteredEdit, "click2 editReply");
+            releaseFirstFetch();
 
-        const startDeadline = Date.now() + 1000;
-        while (!joinCampaignService.isStageStarted(raceStage.stageId) && Date.now() < startDeadline) {
-            await new Promise(resolve => setTimeout(resolve, 2));
+            const startDeadline = Date.now() + 1000;
+            while (!joinCampaignService.isStageStarted(raceStage.stageId) && Date.now() < startDeadline) {
+                await new Promise(resolve => setTimeout(resolve, 2));
+            }
+            assert.equal(joinCampaignService.isStageStarted(raceStage.stageId), true, "Click 1 must start stage while click 2 edit is in flight");
+            releaseClick2Edit();
+
+            await Promise.all([p1, p2]);
+            await campaignWorker.waitForCompletion();
+
+            const finalEdit = sharedMessageHistory[sharedMessageHistory.length - 1];
+            assert.equal(finalEdit.who, "click1", "Terminal success edit must be the final message state");
+            assert.deepEqual(finalEdit.payload.components, []);
+            assert.match(finalEdit.payload.content, /เริ่มดึงสมาชิก/);
+        } finally {
+            releaseFirstFetch?.();
+            releaseClick2Edit?.();
+            await Promise.allSettled([p1, p2].filter(Boolean));
+            await campaignWorker.waitForCompletion();
         }
-        assert.equal(joinCampaignService.isStageStarted(raceStage.stageId), true, "Click 1 must start stage while click 2 edit is in flight");
-        releaseClick2Edit();
-
-        await Promise.all([p1, p2]);
-        await campaignWorker.waitForCompletion();
-
-        const finalEdit = sharedMessageHistory[sharedMessageHistory.length - 1];
-        assert.equal(finalEdit.who, "click1", "Terminal success edit must be the final message state");
-        assert.deepEqual(finalEdit.payload.components, []);
-        assert.match(finalEdit.payload.content, /เริ่มดึงสมาชิก/);
     });
 
     await t.test("13. CodeRabbit follow-up guards: phase/active-job mode guard, savePanel preservation, non-retryable/running-panel guards, queue rejection, and Start prompt", async () => {
@@ -848,12 +879,19 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
                 fastClick1.editReplyPayload = payload;
             }
         });
-        const fastPromise = handleJoinCampaignInteraction(fastClick1, fastClient);
-        await click1EnteredEdit;
-        await campaignWorker.waitForCompletion();
-        // Worker finished and marked job terminal BEFORE fastClick1's confirm edit & _updateMainPanelRunningState run
-        click1ConfirmEditResolve();
-        await fastPromise;
+        let fastPromise = null;
+        try {
+            fastPromise = handleJoinCampaignInteraction(fastClick1, fastClient);
+            await waitForEditEntry(fastPromise, click1EnteredEdit, "fastClick1 editReply");
+            await campaignWorker.waitForCompletion();
+            // Worker finished and marked job terminal BEFORE fastClick1's confirm edit & _updateMainPanelRunningState run
+            click1ConfirmEditResolve();
+            await fastPromise;
+        } finally {
+            click1ConfirmEditResolve?.();
+            if (fastPromise) await Promise.allSettled([fastPromise]);
+            await campaignWorker.waitForCompletion();
+        }
         const runningOverwrites = fastPanelEdits.filter(p =>
             p.components?.[0]?.components?.[0]?.data?.custom_id === PANEL_IDS.BTN_RUNNING
         );
@@ -889,6 +927,184 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             assert.equal(unhandledFired, false, "Queue cleanup must not leave a second unhandled rejection");
         } finally {
             process.off("unhandledRejection", onUnhandled);
+        }
+    });
+
+    await t.test("14. Codex P2: concurrent confirm lock conflict keeps stage retryable and preserves confirm button", async () => {
+        const repo = database.repositories.joinCampaign;
+        const { getMode } = require("../features/joinCampaign/modes/modeRegistry");
+        const channelId = `chan_conflict_${Date.now()}`;
+
+        let enteredAResolve;
+        const enteredA = new Promise(resolve => { enteredAResolve = resolve; });
+        let releaseA;
+        const gateA = new Promise(resolve => { releaseA = resolve; });
+        let enteredBResolve;
+        const enteredB = new Promise(resolve => { enteredBResolve = resolve; });
+        let releaseB;
+        const gateB = new Promise(resolve => { releaseB = resolve; });
+        let fetchCount = 0;
+
+        const targetGuild = {
+            id: "999888777666555444",
+            name: "Conflict Guild",
+            memberCount: 2,
+            members: {
+                me: { permissions: { has: () => true } },
+                fetch: async () => {
+                    fetchCount += 1;
+                    if (fetchCount === 3) {
+                        enteredAResolve();
+                        await gateA;
+                    } else if (fetchCount === 4) {
+                        enteredBResolve();
+                        await gateB;
+                    }
+                    return new Map();
+                }
+            }
+        };
+        const mockClient = {
+            channels: { fetch: async () => null },
+            guilds: {
+                cache: new Map([["999888777666555444", targetGuild]]),
+                fetch: async () => targetGuild
+            }
+        };
+
+        const stageA = await joinCampaignService.stageCampaign({
+            client: mockClient,
+            repository: repo,
+            mode: getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId: "999888777666555444" },
+            requestedAmount: 1,
+            startedByUserId: ownerId,
+            channelId
+        });
+        const stageB = await joinCampaignService.stageCampaign({
+            client: mockClient,
+            repository: repo,
+            mode: getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId: "999888777666555444" },
+            requestedAmount: 1,
+            startedByUserId: ownerId,
+            channelId
+        });
+        assert.equal(stageA.ok, true);
+        assert.equal(stageB.ok, true);
+
+        const confirmA = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageA.stageId}`,
+            channelId,
+            isButton: () => true
+        });
+        const confirmB = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageB.stageId}`,
+            channelId,
+            isButton: () => true
+        });
+
+        const pA = handleJoinCampaignInteraction(confirmA, mockClient);
+        await enteredA;
+        const pB = handleJoinCampaignInteraction(confirmB, mockClient);
+        await enteredB;
+
+        releaseA();
+        await pA;
+        assert.match(confirmA.editReplyPayload.content, /เริ่มดึงสมาชิก/);
+
+        releaseB();
+        await pB;
+        assert.equal(confirmB.editReplyPayload.components.length, 1, "Conflicted stage must keep confirm button for retry");
+        assert.equal(
+            confirmB.editReplyPayload.components[0].components[0].data.custom_id,
+            `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageB.stageId}`
+        );
+        assert.equal(joinCampaignService.isStageStarted(stageB.stageId), false);
+
+        await campaignWorker.waitForCompletion();
+
+        const confirmBRetry = createMockInteraction({
+            customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageB.stageId}`,
+            channelId,
+            isButton: () => true
+        });
+        await handleJoinCampaignInteraction(confirmBRetry, mockClient);
+        assert.match(confirmBRetry.editReplyPayload.content, /เริ่มดึงสมาชิก/);
+        await campaignWorker.waitForCompletion();
+    });
+
+    await t.test("15. CodeRabbit round 3: failed launcher mode edit keeps old saved mode, and startWorker failure shows error without setting startedStageIds", async () => {
+        const repo = database.repositories.joinCampaign;
+        const { getMode } = require("../features/joinCampaign/modes/modeRegistry");
+
+        // 1. Failed launcher interaction.update leaves previous mode intact in SQLite
+        const chModeFail = `chan_mode_fail_${Date.now()}`;
+        repo.savePanel({
+            messageId: "msg_mode_fail",
+            channelId: chModeFail,
+            guildId: "guild_jc_1",
+            mode: "ALL_TO_TARGET"
+        });
+        const failingSelect = createMockInteraction({
+            customId: PANEL_IDS.SELECT_MODE,
+            channelId: chModeFail,
+            values: ["GUILD_TO_GUILD"],
+            message: { id: "msg_mode_fail", attachments: [] },
+            isStringSelectMenu: () => true,
+            update: async () => {
+                throw new Error("Discord message edit failed");
+            }
+        });
+        await assert.rejects(() => handleJoinCampaignInteraction(failingSelect, {}), /Discord message edit failed/);
+        assert.equal(repo.findPanelByChannelId(chModeFail)?.mode, "ALL_TO_TARGET", "Saved mode must not diverge when launcher update fails");
+
+        // 2. If startWorker throws, router displays failure error and clears confirm controls instead of suppressing via isStageStarted
+        const chStartFail = `chan_start_fail_${Date.now()}`;
+        const targetGuild = {
+            id: "999888777666555444",
+            name: "Start Fail Guild",
+            memberCount: 2,
+            members: {
+                me: { permissions: { has: () => true } },
+                fetch: async () => new Map()
+            }
+        };
+        const mockClient = {
+            channels: { fetch: async () => null },
+            guilds: {
+                cache: new Map([["999888777666555444", targetGuild]]),
+                fetch: async () => targetGuild
+            }
+        };
+        const stageFail = await joinCampaignService.stageCampaign({
+            client: mockClient,
+            repository: repo,
+            mode: getMode("ALL_TO_TARGET"),
+            baseConfig: { targetGuildId: "999888777666555444" },
+            requestedAmount: 1,
+            startedByUserId: ownerId,
+            channelId: chStartFail
+        });
+        assert.equal(stageFail.ok, true);
+
+        const origStartWorker = campaignWorker.startWorker;
+        campaignWorker.startWorker = async () => {
+            throw new Error("simulated worker startup crash");
+        };
+        try {
+            const confirmStartFail = createMockInteraction({
+                customId: `${CONFIRM_IDS.BTN_CONFIRM_PREFIX}${stageFail.stageId}`,
+                channelId: chStartFail,
+                isButton: () => true
+            });
+            await handleJoinCampaignInteraction(confirmStartFail, mockClient);
+            assert.equal(joinCampaignService.isStageStarted(stageFail.stageId), false);
+            assert.ok(confirmStartFail.editReplyPayload, "Failed start must deliver error response to router");
+            assert.match(confirmStartFail.editReplyPayload.content, /ไม่สามารถเริ่มงานได้/);
+            assert.deepEqual(confirmStartFail.editReplyPayload.components, []);
+        } finally {
+            campaignWorker.startWorker = origStartWorker;
         }
     });
 });

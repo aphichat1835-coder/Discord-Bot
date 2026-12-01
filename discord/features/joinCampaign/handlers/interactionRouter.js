@@ -103,6 +103,16 @@ async function _handleModeSelect(interaction, repository) {
     }
     const messageId = interaction.message?.id || existingPanel?.messageId;
 
+    const payload = buildLauncherPanelPayload({
+        mode,
+        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+    });
+    if (typeof interaction.update === "function") {
+        await interaction.update(payload);
+    } else if (typeof interaction.deferUpdate === "function") {
+        await interaction.deferUpdate();
+    }
+
     if (messageId) {
         repository.savePanel({
             messageId,
@@ -114,16 +124,6 @@ async function _handleModeSelect(interaction, repository) {
             lastReadyCount: null,
             lastStatusSummary: null
         });
-    }
-
-    const payload = buildLauncherPanelPayload({
-        mode,
-        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
-    });
-    if (typeof interaction.update === "function") {
-        await interaction.update(payload);
-    } else if (typeof interaction.deferUpdate === "function") {
-        await interaction.deferUpdate();
     }
 }
 
@@ -175,48 +175,53 @@ function _isStoredJobStillRunning(repository, jobId) {
     if (!jobId) return false;
     if (typeof repository?.findJobById === "function") {
         const storedJob = repository.findJobById(jobId);
-        return Boolean(storedJob && storedJob.status === "RUNNING");
+        return storedJob?.status === "RUNNING";
     }
     return true;
 }
 
+function _resolveActiveRunningPanel(repository, channelId, jobId, expectedMessageId = null) {
+    const panel = repository.findPanelByChannelId(channelId);
+    if (!panel?.messageId) return null;
+    if (expectedMessageId && panel.messageId !== expectedMessageId) return null;
+    const targetJobId = jobId || panel.activeJobId;
+    if (panel.activeJobId && targetJobId && panel.activeJobId !== targetJobId) return null;
+    return _isStoredJobStillRunning(repository, targetJobId) ? { panel, targetJobId } : null;
+}
+
+function _buildRunningPanelEditPayload(client, panel, message, requestedAmount) {
+    const mode = getMode(panel.mode);
+    const targetGuild = client.guilds.cache.get(panel.targetGuildId);
+    const sourceGuild = panel.sourceGuildId ? client.guilds.cache.get(panel.sourceGuildId) : null;
+    const targetQuota = requestedAmount || panel.requestedAmount || panel.lastReadyCount;
+    return buildPanelPayload({
+        mode,
+        panelState: panel,
+        readyCount: panel.lastReadyCount,
+        liveJob: {
+            status: "RUNNING",
+            joinedCount: 0,
+            requestedAmount: targetQuota
+        },
+        sourceGuildName: sourceGuild?.name || null,
+        targetGuildName: targetGuild?.name || panel.targetGuildId,
+        allowAttachmentReference: hasMessageBannerAttachment(message)
+    });
+}
+
 async function _updateMainPanelRunningState(client, repository, channelId, requestedAmount, jobId = null) {
     try {
-        const panel = repository.findPanelByChannelId(channelId);
-        if (!panel?.messageId) return;
+        const initial = _resolveActiveRunningPanel(repository, channelId, jobId);
+        if (!initial) return;
 
-        const targetJobId = jobId || panel.activeJobId;
-        if (panel.activeJobId && targetJobId && panel.activeJobId !== targetJobId) return;
-        if (!_isStoredJobStillRunning(repository, targetJobId)) return;
-
-        const channel = await client.channels.fetch(panel.channelId).catch(() => null);
-        if (!channel) return;
-
-        const message = await channel.messages.fetch(panel.messageId).catch(() => null);
+        const channel = await client.channels.fetch(initial.panel.channelId).catch(() => null);
+        const message = channel ? await channel.messages.fetch(initial.panel.messageId).catch(() => null) : null;
         if (!message) return;
 
-        const latestPanel = repository.findPanelByChannelId(channelId);
-        if (!latestPanel || latestPanel.messageId !== panel.messageId) return;
-        if (latestPanel.activeJobId && targetJobId && latestPanel.activeJobId !== targetJobId) return;
-        if (!_isStoredJobStillRunning(repository, targetJobId)) return;
+        const latest = _resolveActiveRunningPanel(repository, channelId, initial.targetJobId, initial.panel.messageId);
+        if (!latest) return;
 
-        const mode = getMode(latestPanel.mode);
-        const targetGuild = client.guilds.cache.get(latestPanel.targetGuildId);
-        const sourceGuild = latestPanel.sourceGuildId ? client.guilds.cache.get(latestPanel.sourceGuildId) : null;
-        const targetQuota = requestedAmount || latestPanel.requestedAmount || latestPanel.lastReadyCount;
-        const payload = buildPanelPayload({
-            mode,
-            panelState: latestPanel,
-            readyCount: latestPanel.lastReadyCount,
-            liveJob: {
-                status: "RUNNING",
-                joinedCount: 0,
-                requestedAmount: targetQuota
-            },
-            sourceGuildName: sourceGuild?.name || null,
-            targetGuildName: targetGuild?.name || latestPanel.targetGuildId,
-            allowAttachmentReference: hasMessageBannerAttachment(message)
-        });
+        const payload = _buildRunningPanelEditPayload(client, latest.panel, message, requestedAmount);
         await message.edit(payload).catch(() => {});
     } catch (_) {
         // Non-critical background message edit failure; panel refreshes on next worker update

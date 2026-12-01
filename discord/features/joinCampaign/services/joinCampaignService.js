@@ -369,20 +369,17 @@ class JoinCampaignService {
             const refreshRes = await this._refreshCampaignStartSnapshot({ client, preflight, mode, tokenManager });
             if (!refreshRes.ok) return refreshRes;
 
-            stagedSessions.delete(stageId);
-            startedStageIds.add(stageId);
-            setTimeout(() => {
-                startedStageIds.delete(stageId);
-            }, 15 * 60 * 1000).unref();
-
             const { targetMemberIds: freshTargetMemberIds, readyCount: freshReadyCount } = refreshRes;
             const job = this._createCampaignJobRecord(repository, { jobId, mode, preflight, freshReadyCount, session });
             if (!job) {
                 return {
                     ok: false,
+                    retryable: true,
                     error: "ตอนนี้มีงานดึงสมาชิกกำลังทำงานอยู่ กรุณารอให้งานเดิมเสร็จก่อนนะครับ"
                 };
             }
+
+            stagedSessions.delete(stageId);
 
             const panelGuildId = this._associateCampaignPanel({ repository, session, preflight, jobId, freshReadyCount, client });
 
@@ -414,6 +411,11 @@ class JoinCampaignService {
                     error: `ไม่สามารถเริ่มงานได้: ${errorMsg}`
                 };
             }
+
+            startedStageIds.add(stageId);
+            setTimeout(() => {
+                startedStageIds.delete(stageId);
+            }, 15 * 60 * 1000).unref();
 
             this._dispatchCampaignStartedWebhook({ client, session, preflight, mode, panelGuildId, freshReadyCount });
 
