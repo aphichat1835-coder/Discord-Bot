@@ -1682,7 +1682,7 @@ router.post("/api/guild/:guildId/webhook-log/url", requireAdmin, requireGuildAdm
       });
     }
 
-    const config = await GuildConfig.findOne().where("guildId").equals(String(guildId));
+    const config = await GuildConfig.findOne().where("guildId").equals(String(guildId)).lean();
     const previousUrl = config?.verification?.webhookLog?.url || "";
     const isNewUrl = previousUrl.trim() !== url.trim();
     let currentVersion = config?.verification?.webhookLog?.destinationVersion || 1;

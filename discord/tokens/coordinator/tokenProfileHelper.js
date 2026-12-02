@@ -1,10 +1,11 @@
 "use strict";
 
-const { buildUserHeaders } = require("../../quest/core/clientProfile");
+const { buildUserHeaders, buildBotHeaders } = require("../../quest/core/clientProfile");
 const { formatCodeWrappedText, formatAccountDisplayName } = require("../../core/webhookFormatters");
 
 const RAW_TOKENS_MAX = 5000;
 const DISCORD_USERS_ME_URL = "https://discord.com/api/v9/users/@me";
+const DISCORD_BOT_USERS_ME_URL = "https://discord.com/api/v10/users/@me";
 
 function isTokenHashString(value) {
     return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value.trim());
@@ -55,12 +56,12 @@ function resolveDiscordUserAvatarUrl(user) {
     }
 }
 
-async function _fetchMeJsonWithHeaders(headers) {
+async function _fetchMeJsonWithHeaders(headers, targetUrl = DISCORD_USERS_ME_URL) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     timer.unref?.();
     try {
-        const res = await fetch(DISCORD_USERS_ME_URL, {
+        const res = await fetch(targetUrl, {
             method: "GET",
             headers,
             signal: controller.signal
@@ -97,11 +98,7 @@ async function _fetchUserOrBotMe(cleanToken) {
     if (userResult.ok || userResult.status !== 401) {
         return { result: userResult, detectedBot: false };
     }
-    const botResult = await _fetchMeJsonWithHeaders({
-        Authorization: `Bot ${cleanToken}`,
-        "User-Agent": "DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)",
-        Accept: "application/json"
-    });
+    const botResult = await _fetchMeJsonWithHeaders(buildBotHeaders(cleanToken), DISCORD_BOT_USERS_ME_URL);
     return botResult.ok
         ? { result: botResult, detectedBot: true }
         : { result: userResult, detectedBot: false };

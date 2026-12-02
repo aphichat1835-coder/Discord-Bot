@@ -10,7 +10,9 @@ const {
     safeReply,
     safeDefer,
     sanitizeUserMessage,
-    isVoicePanelControl
+    isVoicePanelControl,
+    isExpiredInteractionError,
+    buildInteractionFailureWebhookEvent
 } = require("../guards/commandGuards");
 const { IDS, PREFIXES } = require("../commands/customIds");
 
@@ -174,4 +176,52 @@ test("voice panel control matcher uses shared custom IDs and prefixes", () => {
     assert.equal(isVoicePanelControl(`${PREFIXES.STATUS_PAGE}2`, IDS, PREFIXES), true);
     assert.equal(isVoicePanelControl("rolebtn_1", IDS, PREFIXES), false);
     assert.equal(isVoicePanelControl(null, IDS, PREFIXES), false);
+});
+
+test("isExpiredInteractionError detects 10062 and Unknown interaction errors only", () => {
+    assert.equal(isExpiredInteractionError({ code: 10062, message: "Unknown interaction" }), true);
+    assert.equal(isExpiredInteractionError({ rawError: { code: 10062 } }), true);
+    assert.equal(isExpiredInteractionError(new Error("Unknown interaction")), true);
+    assert.equal(isExpiredInteractionError({ code: 50013, message: "Missing Permissions" }), false);
+    assert.equal(isExpiredInteractionError(null), false);
+});
+
+test("buildInteractionFailureWebhookEvent routes 10062 expirations to LOG and other errors to ALERT", () => {
+    const interaction = {
+        user: { tag: "tester#0001", id: "123456789012345678" },
+        guild: { name: "Test Guild" }
+    };
+
+    const expiredResult = buildInteractionFailureWebhookEvent({
+        err: { code: 10062, message: "Unknown interaction" },
+        interaction,
+        targetLabel: "ping",
+        errorCode: "command.unhandled_error",
+        title: "คำสั่ง /ping ทำงานไม่สำเร็จ",
+        expiredCode: "command.interaction_expired",
+        expiredTitle: "คำสั่ง /ping หมดเวลาตอบรับ (10062)",
+        dedupePrefix: "command"
+    });
+    assert.equal(expiredResult.expired, true);
+    assert.equal(expiredResult.payload.target, "LOG");
+    assert.equal(expiredResult.payload.severity, "WARNING");
+    assert.equal(expiredResult.payload.code, "command.interaction_expired");
+    assert.equal(expiredResult.payload.state, undefined);
+    assert.equal(expiredResult.payload.context["รหัส"], "10062");
+
+    const errorResult = buildInteractionFailureWebhookEvent({
+        err: Object.assign(new Error("boom"), { code: 50013 }),
+        interaction,
+        targetLabel: "ban",
+        errorCode: "command.unhandled_error",
+        title: "คำสั่ง /ban ทำงานไม่สำเร็จ",
+        expiredCode: "command.interaction_expired",
+        expiredTitle: "คำสั่ง /ban หมดเวลาตอบรับ (10062)",
+        dedupePrefix: "command"
+    });
+    assert.equal(errorResult.expired, false);
+    assert.equal(errorResult.payload.target, "ALERT");
+    assert.equal(errorResult.payload.severity, "ERROR");
+    assert.equal(errorResult.payload.state, "OPEN");
+    assert.equal(errorResult.payload.code, "command.unhandled_error");
 });

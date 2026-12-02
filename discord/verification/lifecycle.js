@@ -480,6 +480,9 @@ async function stopVerificationRuntime(options = {}) {
     if (typeof tokenManager.stop === "function") {
         await tokenManager.stop();
     }
+    if (typeof verificationWebhookManager.stopAndDrain === "function") {
+        await verificationWebhookManager.stopAndDrain(3000);
+    }
     await waitForMaintenanceIdle();
 }
 

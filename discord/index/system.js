@@ -58,7 +58,9 @@ const MUTED_ALWAYS_SUBSTRINGS = Object.freeze([
     "MongoDB Connection Lost",
     "MongoDB Error:",
     "MongoDB save failed:",
-    "[ROLE_BTN]"
+    "[ROLE_BTN]",
+    "dashboard_auth_rejected",
+    "dashboard_request_blocked"
 ]);
 
 const MUTED_GATEWAY_EVENTS = Object.freeze([
@@ -70,7 +72,8 @@ const MUTED_GATEWAY_EVENTS = Object.freeze([
 ]);
 
 const MUTED_TAG_PHRASE_RULES = Object.freeze([
-    { tag: "[EVENT]", phrases: ["handleInteraction error:"] },
+    { tag: "[EVENT]", phrases: ["handleInteraction error:", "Interaction expired"] },
+    { tag: "[SLASH]", phrases: ["Interaction expired"] },
     { tag: "[PROTECTION]", phrases: ["ModCase persistence failed safely", "Top-level message pipeline failed safely"] },
     { tag: "[DB_SCHEDULER]", phrases: ["Automated backup failed:", "Automated backup exception:"] },
     { tag: "[VERIFICATION]", phrases: ["maintenance failed:"] },
@@ -660,5 +663,5 @@ module.exports = {
     originalLog, originalError, originalWarn,
     initLogCapture, initCrashShield, initCronJobs, stopCronJobs, setFatalShutdownHandler, terminateAfterFatal,
     criticalFingerprint, createCriticalAlertDispatcher, stopRuntimeCleanups, isTransientGatewayError,
-    isRecoverableRuntimeError
+    isRecoverableRuntimeError, isMutedLogLine
 };

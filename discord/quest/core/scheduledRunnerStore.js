@@ -29,6 +29,45 @@ async function createScheduledRunner({
     });
 }
 
+async function upsertScheduledRunner({
+    ownerId,
+    guildId = null,
+    channelId,
+    accountId,
+    username = '',
+    token,
+    nextCheckAt = null
+}) {
+    const encrypted = encryptToken(token, ownerId, accountId);
+    const existing = await findScheduledRunner(ownerId, accountId).catch(() => null);
+    if (existing?._id) {
+        const updated = await updateScheduledRunner(String(existing._id), {
+            guildId,
+            channelId,
+            username,
+            token_ciphertext: encrypted.ciphertext,
+            token_iv: encrypted.iv,
+            token_tag: encrypted.tag,
+            token_salt: encrypted.salt,
+            mode: 'scheduled',
+            enabled: true,
+            lastError: null,
+            nextCheckAt
+        });
+        return { record: updated || existing, createdNew: false };
+    }
+    const created = await createScheduledRunner({
+        ownerId,
+        guildId,
+        channelId,
+        accountId,
+        username,
+        token,
+        nextCheckAt
+    });
+    return { record: created, createdNew: true };
+}
+
 async function getScheduledRunner(id) {
     return getScheduledRunnerRepository().findById(id);
 }
@@ -71,6 +110,7 @@ function decryptRunnerRecordToken(record) {
 
 module.exports = {
     createScheduledRunner,
+    upsertScheduledRunner,
     getScheduledRunner,
     findScheduledRunner,
     findAnyScheduledRunner,

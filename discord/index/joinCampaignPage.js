@@ -249,23 +249,15 @@ function renderHistory(history){
 
 async function refreshStatus(){
     try{
-        const data = await api('/api/join-campaign/status');
-        const status = data.status || {};
+        const snap = await api('/api/join-campaign/snapshot?limit=15');
+        const status = snap.status || {};
         renderSummary(status.active || status.last);
-
-        api('/api/join-campaign/history?limit=15')
-            .then(h => { if(h && h.success && Array.isArray(h.history)) renderHistory(h.history); })
-            .catch(() => {});
-        api('/api/join-campaign/metrics')
-            .then(m => {
-                if(m && m.success && m.metrics) {
-                    setText('totalJobs', m.metrics.totalJobs || 0);
-                    setText('totalJoined', m.metrics.totalJoined || 0);
-                    setText('successRate', (m.metrics.successRatePercent || 0) + '%');
-                }
-            })
-            .catch(() => {});
-
+        if(Array.isArray(snap.history)) renderHistory(snap.history);
+        if(snap.metrics){
+            setText('totalJobs', snap.metrics.totalJobs || 0);
+            setText('totalJoined', snap.metrics.totalJoined || 0);
+            setText('successRate', (snap.metrics.successRatePercent || 0) + '%');
+        }
         setFreshness('อัปเดตล่าสุด: '+new Date().toLocaleTimeString('th-TH'), false);
     }catch(e){
         setFreshness('⚠️ โหลดสถานะไม่ได้ — ข้อมูลด้านล่างอาจเก่า', true);
@@ -273,7 +265,7 @@ async function refreshStatus(){
 }
 
 refreshStatus();
-dashboardInterval(refreshStatus, 3000);
+dashboardInterval(refreshStatus, 5000);
 </script>`);
 }
 

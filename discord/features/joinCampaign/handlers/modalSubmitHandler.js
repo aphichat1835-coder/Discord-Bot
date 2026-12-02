@@ -3,7 +3,7 @@
 const { MessageFlags } = require("discord.js");
 const emoji = require("../ui/emojis");
 const { getMode } = require("../modes/modeRegistry");
-const { buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
+const { buildPanelPayload, editMessageWithBannerPayload } = require("../ui/panelBuilder");
 const { CUSTOM_IDS } = require("../ui/modals");
 const { validateGuildTargets, getLiveTargetMemberIds } = require("../services/preflightService");
 const { countEligibleCandidates } = require("../services/candidateQueryService");
@@ -17,16 +17,15 @@ async function _syncPanelMessage(client, channelId, messageId, mode, panelState,
         if (!channel) return;
         const message = await channel.messages.fetch(messageId).catch(() => null);
         if (!message) return;
-        const panelPayload = buildPanelPayload({
+        await editMessageWithBannerPayload(message, bannerOpts => buildPanelPayload({
             mode,
             panelState,
             readyCount,
             liveJob: null,
             sourceGuildName: validation.sourceGuildName,
             targetGuildName: validation.targetGuildName,
-            allowAttachmentReference: hasMessageBannerAttachment(message)
-        });
-        await message.edit(panelPayload).catch(() => {});
+            ...bannerOpts
+        })).catch(() => {});
     } catch (editErr) {
         console.warn("[JoinCampaign] Failed to update panel message on modal submit:", editErr.message);
     }
@@ -153,5 +152,8 @@ async function handleModalSubmit(interaction, client) {
 }
 
 module.exports = {
-    handleModalSubmit
+    handleModalSubmit,
+    _test: {
+        _syncPanelMessage
+    }
 };

@@ -7,12 +7,20 @@ const checkAudit = require("../../scripts/checkAudit");
 
 test("CheckAudit Script Suite", async (t) => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     await t.test("1. resolveNpmBin and getAuditEnv contracts", () => {
+        const fs = require("node:fs");
+        const path = require("node:path");
         const npmBin = checkAudit.resolveNpmBin();
         assert.ok(typeof npmBin === "string" && npmBin.length > 0);
+        if (path.isAbsolute(npmBin)) {
+            assert.equal(fs.existsSync(npmBin), true);
+        }
 
         const env = checkAudit.getAuditEnv();
         assert.ok(env && typeof env.PATH === "string");
         assert.ok(env.PATH.length > 0);
+        if (path.isAbsolute(npmBin)) {
+            assert.ok(env.PATH.split(path.delimiter).includes(path.dirname(npmBin)));
+        }
     });
 
     await t.test("2. _matchesAdvisory matches strings, URLs, and package names", () => {

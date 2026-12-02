@@ -759,13 +759,37 @@ function pageLogs(webLogs, MAX_LOGS) {
     return shell("บันทึกระบบ", `
 <div class="container-lg">
 <h1 class="page-title gradient-text">📜 บันทึกระบบ</h1>
-<p class="page-sub">${webLogs.length} / ${MAX_LOGS} รายการ — <span style="color:var(--green2);">● info</span> <span style="color:var(--yellow2);">● warn</span> <span style="color:var(--red2);">● error</span></p>
+<p class="page-sub"><span id="log-count">${webLogs.length}</span> / ${MAX_LOGS} รายการ — <span style="color:var(--green2);">● info</span> <span style="color:var(--yellow2);">● warn</span> <span style="color:var(--red2);">● error</span> <span id="log-live" style="color:var(--accent3);margin-left:8px;">● live</span></p>
 ${navBar("/logs")}
 <div class="terminal" id="term" style="height:72vh;">${logsHtml}</div>
 </div>
 <script>
-document.getElementById('term').scrollTop=document.getElementById('term').scrollHeight;
-dashboardInterval(()=>location.reload(),10000);
+(function(){
+    const term=document.getElementById('term'),countEl=document.getElementById('log-count'),liveEl=document.getElementById('log-live');
+    term.scrollTop=term.scrollHeight;
+    function render(items){
+        if(!Array.isArray(items)) return;
+        const nearBottom=term.scrollHeight-term.scrollTop-term.clientHeight<80;
+        const clsMap={info:'info',ok:'ok',warn:'warn',error:'error'};
+        const frag=document.createDocumentFragment();
+        items.slice().reverse().forEach(function(l){
+            const d=document.createElement('div');
+            d.className='log-line '+(clsMap[l.type]||'info');
+            d.textContent='['+(l.time||'')+'] '+(l.msg||'');
+            frag.appendChild(d);
+        });
+        term.replaceChildren(frag);
+        countEl.textContent=String(items.length);
+        if(nearBottom) term.scrollTop=term.scrollHeight;
+    }
+    async function poll(){try{const r=await fetch('/api/logs');if(r.ok) render(await r.json());}catch{}}
+    if(typeof EventSource!=='undefined'){
+        const es=new EventSource('/api/events');
+        es.addEventListener('snapshot',function(ev){try{const p=JSON.parse(ev.data);if(p&&Array.isArray(p.logs)) render(p.logs);}catch{}});
+        es.onerror=function(){liveEl.textContent='● polling';es.close();dashboardInterval(poll,10000);};
+        window.addEventListener('beforeunload',function(){es.close();});
+    }else{dashboardInterval(poll,10000);}
+})();
 </script>`);
 }
 
@@ -823,15 +847,15 @@ function pageVoiceLogs(logs) {
     return shell("บันทึกการเชื่อมต่อเสียง", `
 <div class="container-lg">
 <h1 class="page-title gradient-text">🔊 บันทึกการเชื่อมต่อเสียง</h1>
-<p class="page-sub">อัปเดตทุก 15 วิ — เก็บ ${(logs || []).length}/200 events ล่าสุด</p>
+<p class="page-sub">อัปเดตเรียลไทม์ — เก็บ <span id="v-count">${(logs || []).length}</span>/200 events ล่าสุด</p>
 ${navBar("/logs/voice")}
 
 <div class="voice-row" style="margin-bottom:18px;">
-    <div class="voice-box"><div class="vval" style="color:var(--green2);">${summary.connect}</div><div class="vlbl">🟢 เชื่อมต่อ</div></div>
-    <div class="voice-box"><div class="vval" style="color:var(--blue2);">${summary.recover}</div><div class="vlbl">💖 กู้คืน</div></div>
-    <div class="voice-box"><div class="vval" style="color:var(--yellow2);">${summary.drop}</div><div class="vlbl">⚡ หลุด (ด่วน)</div></div>
-    <div class="voice-box"><div class="vval" style="color:var(--orange);">${summary.disconnect}</div><div class="vlbl">⚠️ หลุด</div></div>
-    <div class="voice-box"><div class="vval" style="color:var(--red2);">${summary.fail}</div><div class="vlbl">💔 ล้มเหลว</div></div>
+    <div class="voice-box"><div class="vval" id="v-connect" style="color:var(--green2);">${summary.connect}</div><div class="vlbl">🟢 เชื่อมต่อ</div></div>
+    <div class="voice-box"><div class="vval" id="v-recover" style="color:var(--blue2);">${summary.recover}</div><div class="vlbl">💖 กู้คืน</div></div>
+    <div class="voice-box"><div class="vval" id="v-drop" style="color:var(--yellow2);">${summary.drop}</div><div class="vlbl">⚡ หลุด (ด่วน)</div></div>
+    <div class="voice-box"><div class="vval" id="v-disconnect" style="color:var(--orange);">${summary.disconnect}</div><div class="vlbl">⚠️ หลุด</div></div>
+    <div class="voice-box"><div class="vval" id="v-fail" style="color:var(--red2);">${summary.fail}</div><div class="vlbl">💔 ล้มเหลว</div></div>
 </div>
 
 <div class="card" style="padding:0;overflow:hidden;">
@@ -847,12 +871,56 @@ ${navBar("/logs/voice")}
                 <th>รายละเอียด</th>
             </tr>
         </thead>
-        <tbody>${rows}</tbody>
+        <tbody id="v-rows">${rows}</tbody>
     </table>
     </div>
 </div>
 </div>
-<script>dashboardInterval(()=>location.reload(),15000);</script>`);
+<script>
+(function(){
+    const tbody=document.getElementById('v-rows'),countEl=document.getElementById('v-count');
+    const cMap={connect:'var(--green2)',recover:'var(--blue2)',drop:'var(--yellow2)',disconnect:'var(--orange)',fail:'var(--red2)'};
+    const iMap={connect:'🟢',recover:'💖',drop:'⚡',disconnect:'⚠️',fail:'💔'};
+    const lMap={connect:'เชื่อมต่อ',recover:'กู้คืน',drop:'หลุด (ด่วน)',disconnect:'หลุด',fail:'ล้มเหลว'};
+    function render(items){
+        if(!Array.isArray(items)) return;
+        const s={connect:0,recover:0,drop:0,disconnect:0,fail:0};
+        const frag=document.createDocumentFragment();
+        if(items.length===0){
+            const tr=document.createElement('tr'),td=document.createElement('td');
+            td.colSpan=6;td.style.cssText='text-align:center;padding:28px;color:var(--text3);';
+            td.textContent='ยังไม่มี Event — บอทยังไม่ได้เชื่อมต่อ Voice';tr.appendChild(td);frag.appendChild(tr);
+        }else{
+            items.forEach(function(e){
+                if(s[e.type]!==undefined) s[e.type]++;
+                const tr=document.createElement('tr');
+                const cells=[
+                    new Date(e.ts||Date.now()).toLocaleTimeString('th-TH',{hour12:false}),
+                    (iMap[e.type]||'❓')+' '+(lMap[e.type]||e.type||'-'),
+                    e.account||'-',e.guild||'-',e.voice||'-',e.detail||'-'
+                ];
+                cells.forEach(function(val,idx){
+                    const td=document.createElement('td');
+                    if(idx===0) td.style.cssText='color:var(--text3);white-space:nowrap;font-size:0.8em;';
+                    else if(idx===1){td.style.cssText='font-weight:700;';td.style.color=cMap[e.type]||'var(--text2)';}
+                    else td.style.cssText=(idx===5?'color:var(--text3);':'color:var(--text2);')+'font-size:0.8em;';
+                    td.textContent=val;tr.appendChild(td);
+                });
+                frag.appendChild(tr);
+            });
+        }
+        tbody.replaceChildren(frag);countEl.textContent=String(items.length);
+        Object.keys(s).forEach(function(k){const el=document.getElementById('v-'+k);if(el) el.textContent=String(s[k]);});
+    }
+    async function poll(){try{const r=await fetch('/api/logs/voice');if(r.ok){const j=await r.json();if(j&&Array.isArray(j.logs)) render(j.logs);}}catch{}}
+    if(typeof EventSource!=='undefined'){
+        const es=new EventSource('/api/events');
+        es.addEventListener('snapshot',function(ev){try{const p=JSON.parse(ev.data);if(p&&Array.isArray(p.voiceLogs)) render(p.voiceLogs);}catch{}});
+        es.onerror=function(){es.close();dashboardInterval(poll,15000);};
+        window.addEventListener('beforeunload',function(){es.close();});
+    }else{dashboardInterval(poll,15000);}
+})();
+</script>`);
 }
 // ════════════════════════════════════════════════════════════════════════════
 //  🖥️  SESSION DETAIL PAGE

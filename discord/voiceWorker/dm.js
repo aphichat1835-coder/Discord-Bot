@@ -359,11 +359,21 @@ function buildTerminalAlertEmbed(type) {
         .setTitle(`${crossEmoji} ${titleText}`);
 }
 
+const TERMINAL_DEDUPE_WINDOW_MS = 60_000;
+const TRACKER_PERMANENT_CODES = new Set([10008, 10003, 10013, 50007, 404]);
+
+function isPermanentTrackerMessageError(error) {
+    const code = Number(error?.code || error?.rawError?.code || error?.status || 0);
+    return TRACKER_PERMANENT_CODES.has(code);
+}
+
 async function sendVoiceTerminalDM(ownerId, type, sessionId = null) {
     if (!ownerId) return { status: "skipped", reason: "owner_missing" };
     try {
         const embed = buildTerminalAlertEmbed(type);
-        const eventKey = `voice:terminal:${ownerId}:${type}:${sessionId || Date.now()}:${Date.now()}`;
+        const bucket = Math.floor(Date.now() / TERMINAL_DEDUPE_WINDOW_MS);
+        const scope = sessionId || "none";
+        const eventKey = `voice:terminal:${ownerId}:${type}:${scope}:${bucket}`;
         return await dmService.send({
             eventKey,
             recipientId: String(ownerId),
@@ -611,7 +621,10 @@ async function flushVoiceLogDM(ownerId, options = {}) {
         try {
             await tracker.message.edit(payload);
             return { status: "updated", message: tracker.message };
-        } catch {
+        } catch (err) {
+            if (!isPermanentTrackerMessageError(err)) {
+                return { status: "failed", reason: plain(err?.code || err?.message, "EDIT_FAILED"), retryDeferred: true };
+            }
             tracker.message = null;
         }
     }
@@ -623,6 +636,7 @@ async function flushVoiceLogDM(ownerId, options = {}) {
             recipientId: strOwnerId,
             category: "voice_log",
             priority: "high",
+            skipOutboxRetry: true,
             payload
         });
         if (result?.status === "sent" && result.message) {

@@ -59,17 +59,34 @@ async function _executeTokenAttempt(coordinator, hash, operation, options) {
     return result;
 }
 
+function _abortableSleep(ms, signal) {
+    if (!signal) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    if (signal.aborted) {
+        return Promise.reject(signal.reason || new Error('This operation was aborted'));
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason || new Error('This operation was aborted'));
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        timer.unref?.();
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 async function _handle429Retry(coordinator, hash, subsystem, operation, options, firstErr) {
     const rawWaitMs = coordinator._parse429WaitMs(firstErr);
     const waitMs = Number.isFinite(rawWaitMs) && rawWaitMs >= 0
         ? Math.max(300, Math.min(Math.floor(rawWaitMs), 60000))
         : 2500;
     coordinator.applyTokenBackoff(hash, waitMs, { subsystem, reason: '429_rate_limit', source: 'rest_api' });
-    await new Promise((r) => setTimeout(r, waitMs));
-    if (options?.signal?.aborted) {
-        const abortErr = options.signal.reason || new Error('This operation was aborted');
-        throw abortErr;
-    }
+    await _abortableSleep(waitMs, options?.signal);
     try {
         return await _executeTokenAttempt(coordinator, hash, operation, options);
     } catch (retryErr) {

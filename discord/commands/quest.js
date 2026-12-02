@@ -1,17 +1,18 @@
 'use strict';
 
+const { MessageFlags } = require('discord.js');
 const {
     AttachmentBuilder,
     MessageEmbed,
     MessageActionRow,
     MessageButton,
-    MessageSelectMenu,
-    Modal,
-    TextInputComponent
+    MessageSelectMenu
 } = require('../core/discordBuilders');
+const { buildLabelModal } = require('../core/componentsV2');
 const config = require('../config.json');
 const { IDS } = require('./customIds');
 const { isConfiguredOwner } = require('../core/env');
+const { cleanToken } = require('../sessions/tokenUtils');
 const { safeReply, safeDefer } = require('../guards/commandGuards');
 const { getDiscordAvatarUrl, getDiscordGuildIconUrl } = require('../core/webhooks');
 const { buildDiscordChannelUrl, buildDiscordMessageUrl } = require('../core/webhookFormatters');
@@ -21,6 +22,7 @@ const {
     stopScheduledJob,
     stopAllForUser,
     listScheduledRunners,
+    deleteScheduledRunner,
     startUserQuestSession
 } = require('../quest');
 
@@ -118,19 +120,20 @@ async function showQuestModal(interaction, mode = 'oneshot', targetChannelId = n
         ? `${IDS.MODAL_QUEST_RUN}:${mode}:${targetChannelId}`
         : `${IDS.MODAL_QUEST_RUN}:${mode}`;
 
-    const modal = new Modal()
-        .setCustomId(modalCustomId)
-        .setTitle(isDaily ? '🤖 AUTO DAILY QUEST' : '🔥 AUTO QUEST LOGIN');
-
-    const tokenInput = new TextInputComponent()
-        .setCustomId(IDS.FIELD_QUEST_TOKENS)
-        .setLabel('🔑 DISCORD TOKENS')
-        .setStyle('PARAGRAPH')
-        .setPlaceholder('1 TOKEN ต่อ 1 บรรทัด (รองรับสูงสุด 10 บัญชี)')
-        .setRequired(true);
-
-    const row = new MessageActionRow().addComponents(tokenInput);
-    modal.addComponents(row);
+    const modal = buildLabelModal({
+        customId: modalCustomId,
+        title: isDaily ? '🤖 AUTO DAILY QUEST' : '🔥 AUTO QUEST LOGIN',
+        fields: [
+            {
+                customId: IDS.FIELD_QUEST_TOKENS,
+                label: '🔑 DISCORD TOKENS',
+                description: 'รองรับ Token บัญชี Discord สูงสุด 10 บัญชีต่อครั้ง',
+                placeholder: '1 TOKEN ต่อ 1 บรรทัด (รองรับสูงสุด 10 บัญชี)',
+                paragraph: true,
+                required: true
+            }
+        ]
+    });
 
     return interaction.showModal(modal);
 }
@@ -166,23 +169,44 @@ async function buildStopPanelPayload(ownerId) {
         );
 
     const components = [];
+    const selectOptions = [];
 
-    if (rows.length > 0) {
+    for (const row of rows) {
+        if (selectOptions.length >= 25) break;
+        selectOptions.push({
+            label: (row.username || 'Unknown').slice(0, 100),
+            description: `${shortStatus(row)} (Auto Daily)`.slice(0, 100),
+            value: String(row._id),
+            emoji: discordEmoji
+        });
+    }
+
+    for (const job of oneShotJobs) {
+        if (selectOptions.length >= 25) break;
+        selectOptions.push({
+            label: (job.username || job.accountId || 'Unknown').slice(0, 100),
+            description: 'โหมดทำรอบเดียว (One-Shot)',
+            value: `job:${job.key}`,
+            emoji: discordEmoji
+        });
+    }
+
+    if (selectOptions.length > 0) {
         const select = new MessageSelectMenu()
             .setCustomId(IDS.SELECT_QUEST_STOP)
             .setPlaceholder('เลือกบัญชีที่ต้องการหยุด...')
             .setMinValues(1)
-            .setMaxValues(Math.min(rows.length, 10))
-            .addOptions(rows.slice(0, 10).map((row) => ({
-                label: (row.username || 'Unknown').slice(0, 100),
-                description: shortStatus(row),
-                value: String(row._id),
-                emoji: discordEmoji
-            })));
+            .setMaxValues(selectOptions.length)
+            .addOptions(selectOptions);
         components.push(new MessageActionRow().addComponents(select));
     }
 
     const buttonRow = new MessageActionRow().addComponents(
+        new MessageButton()
+            .setCustomId(IDS.BTN_QUEST_REFRESH)
+            .setLabel('รีเฟรช')
+            .setEmoji(config.emojis?.loading_circle || '🔄')
+            .setStyle('SECONDARY'),
         new MessageButton()
             .setCustomId(IDS.BTN_QUEST_STOP_ALL)
             .setLabel('หยุดทั้งหมด')
@@ -194,6 +218,32 @@ async function buildStopPanelPayload(ownerId) {
     return { content: null, embeds: [embed], components };
 }
 
+async function dispatchQuestPanelPayload(interaction, payload) {
+    if (interaction.deferred) return interaction.editReply(payload);
+    if (interaction.replied) return interaction.followUp(payload);
+    return interaction.reply(payload);
+}
+
+async function sendQuestPanelWithFallback(interaction, { showDaily, channelId }) {
+    const bannerPath = getQuestBannerPath();
+    const hasAttachment = Boolean(bannerPath);
+    const embed = buildQuestPanelEmbed(interaction, { hasAttachment });
+    const row = buildQuestPanelRow({ showDaily, channelId });
+    const payload = { embeds: [embed], components: [row] };
+    if (hasAttachment) {
+        payload.files = [new AttachmentBuilder(bannerPath, { name: QUEST_BANNER_ATTACHMENT_NAME })];
+    }
+    try {
+        return await dispatchQuestPanelPayload(interaction, payload);
+    } catch (err) {
+        if (hasAttachment && Number(err?.code) === 50013) {
+            const fallbackEmbed = buildQuestPanelEmbed(interaction, { hasAttachment: false });
+            return safeReply(interaction, { embeds: [fallbackEmbed], components: [row] });
+        }
+        throw err;
+    }
+}
+
 async function handleQuestCommand(interaction) {
     const subcommand = interaction.options.getSubcommand(false) || 'panel';
 
@@ -201,38 +251,30 @@ async function handleQuestCommand(interaction) {
         if (!isBotOwner(interaction.user.id)) {
             return safeReply(interaction, {
                 content: `> ${config.emojis?.no_entry || '⛔'} คำสั่งเปิดแผงควบคุม \`/quest panel\` สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
-                flags: 64
+                flags: MessageFlags.Ephemeral
             });
         }
         await safeDefer(interaction);
         const showDaily = interaction.options?.getBoolean?.('auto_daily') === true;
         const logChannel = interaction.options?.getChannel?.('log_channel');
         const channelId = logChannel?.id || null;
-        const bannerPath = getQuestBannerPath();
-        const hasAttachment = Boolean(bannerPath);
-        const embed = buildQuestPanelEmbed(interaction, { hasAttachment });
-        const row = buildQuestPanelRow({ showDaily, channelId });
-        const payload = { embeds: [embed], components: [row] };
-        if (hasAttachment) {
-            payload.files = [new AttachmentBuilder(bannerPath, { name: QUEST_BANNER_ATTACHMENT_NAME })];
-        }
-        return safeReply(interaction, payload);
+        return sendQuestPanelWithFallback(interaction, { showDaily, channelId });
     }
 
     return safeReply(interaction, {
         content: `> ${config.emojis?.error || '❌'} คำสั่งย่อยไม่ถูกต้อง กรุณาใช้ \`/quest panel\``,
-        flags: 64
+        flags: MessageFlags.Ephemeral
     });
 }
 
 async function handleQuestStopAction(interaction) {
     if (typeof interaction.deferReply === 'function') {
-        await interaction.deferReply({ flags: 64 });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const payload = await buildStopPanelPayload(interaction.user.id);
         return interaction.editReply(payload);
     }
     const payload = await buildStopPanelPayload(interaction.user.id);
-    return interaction.reply({ ...payload, flags: 64 });
+    return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
 }
 
 async function handleQuestRefreshAction(interaction) {
@@ -252,9 +294,14 @@ async function handleQuestStopAllAction(interaction) {
     const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '<a:CROSS_pmt:1553833049135906816>';
     stopAllForUser(interaction.user.id);
     const scheduledList = await listScheduledRunners(interaction.user.id).catch(() => []);
-    for (const r of scheduledList) {
-        stopScheduledJob(interaction.user.id, String(r._id));
-    }
+    await Promise.allSettled(
+        scheduledList.map(async (r) => {
+            const schedId = String(r._id);
+            if (!stopScheduledJob(interaction.user.id, schedId)) {
+                await deleteScheduledRunner(schedId, interaction.user.id).catch(() => {});
+            }
+        })
+    );
     const payload = {
         content: `> ${crossEmoji} สั่งหยุดการทำเควสทั้งหมดเรียบร้อยแล้ว`,
         embeds: [],
@@ -295,7 +342,7 @@ async function handleQuestButton(interaction) {
 
     return safeReply(interaction, {
         content: `> ${config.emojis?.warning || '⚠️'} ปุ่มควบคุมนี้หมดอายุหรือไม่รองรับแล้ว`,
-        flags: 64
+        flags: MessageFlags.Ephemeral
     });
 }
 
@@ -309,8 +356,12 @@ async function handleQuestSelect(interaction) {
     const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '<a:CROSS_pmt:1553833049135906816>';
     const selectedIds = interaction.values || [];
     let stopped = 0;
-    for (const scheduleId of selectedIds) {
-        if (stopScheduledJob(interaction.user.id, scheduleId)) {
+    for (const selectedValue of selectedIds) {
+        if (typeof selectedValue === 'string' && selectedValue.startsWith('job:')) {
+            if (stopJob(interaction.user.id, selectedValue.slice(4))) {
+                stopped++;
+            }
+        } else if (stopScheduledJob(interaction.user.id, selectedValue)) {
             stopped++;
         }
     }
@@ -357,24 +408,37 @@ async function handleQuestModalSubmit(interaction) {
     const targetChannelId = parts.length > 2 ? parts[2] : null;
 
     const rawTokens = interaction.fields.getTextInputValue(IDS.FIELD_QUEST_TOKENS) || '';
-    const tokens = [...new Set(rawTokens.split('\n').map((t) => t.trim()).filter(Boolean))];
+    const tokens = [...new Set(rawTokens.split('\n').map((t) => cleanToken(t)).filter(Boolean))];
 
     if (tokens.length === 0) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.error || '❌'} ไม่พบ Token กรุณาระบุอย่างน้อย 1 Token ในแบบฟอร์ม`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
     if (tokens.length > 10) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.error || '❌'} สามารถส่งได้สูงสุด **10 บัญชี** ต่อครั้ง กรุณาแบ่งส่งใหม่`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
-    await interaction.deferReply({ flags: 64 });
-    await interaction.editReply({ content: `${config.emojis?.loading || '⏳'} กำลังโหลด...` }).catch(() => null);
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    await interaction.editReply({ content: `${config.emojis?.loading || '⏳'} กำลังตรวจสอบและเริ่มต้นระบบ...` }).catch(() => null);
+
+    let lastProgressAt = Date.now();
+    const onProgress = tokens.length > 1
+        ? async (done, total) => {
+            if (done >= total) return;
+            const now = Date.now();
+            if (now - lastProgressAt < 1800) return;
+            lastProgressAt = now;
+            await interaction.editReply({
+                content: `${config.emojis?.loading || '⏳'} กำลังตรวจสอบและเริ่ม Quest ${done}/${total} บัญชี...`
+            }).catch(() => {});
+        }
+        : null;
 
     const panelUrl = interaction.message?.id
         ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
@@ -393,7 +457,8 @@ async function handleQuestModalSubmit(interaction) {
         panelUrl,
         logChannelId: targetChannelId || null,
         tokens,
-        mode
+        mode,
+        onProgress
     });
 
     const finalContent = formatModalSubmitResponse(results, isDaily, targetChannelId);

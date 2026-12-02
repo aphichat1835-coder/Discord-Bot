@@ -282,30 +282,43 @@ function isPostJitterSessionValid(session, shuttingDown, runnable) {
     return Boolean(runnable(session));
 }
 
+const STALE_RECONNECT_GRACE_MS = 20000;
+const forceReconnectFlights = new Map();
+
+function isEpochCurrent(getSession, sessionId, expectedEpoch) {
+    if (!expectedEpoch) return true;
+    const current = getSession(sessionId);
+    return !current || Number(current._recoveryEpoch || 0) === expectedEpoch;
+}
+
 async function recoverSessionConnection(sessionId, tokenHash, deps = {}) {
     const { getSession, shuttingDown, runnable, maxAttempts, wait, jitter } = resolveRecoveryDeps(deps);
+    const initialSession = getSession(sessionId);
+    const entryEpoch = deps._expectedEpoch ?? Number(initialSession?._recoveryEpoch || 0);
     try {
-        const session = getSession(sessionId);
-        if (!isSessionEligibleForRecovery(session, shuttingDown, runnable)) return;
+        if (!isSessionEligibleForRecovery(initialSession, shuttingDown, runnable)) return;
 
-        if (!await performRecoveryPreflight(sessionId, tokenHash, session, deps)) return;
+        if (!await performRecoveryPreflight(sessionId, tokenHash, initialSession, deps)) return;
 
-        if (!await checkRecoveryAttemptLimits(sessionId, tokenHash, session, deps, maxAttempts)) return;
+        if (!await checkRecoveryAttemptLimits(sessionId, tokenHash, initialSession, deps, maxAttempts)) return;
 
         await wait(jitter(1000, 3000));
 
-        if (shuttingDown()) return;
+        if (shuttingDown() || !isEpochCurrent(getSession, sessionId, entryEpoch)) return;
 
         const latest = getSession(sessionId);
         if (!isPostJitterSessionValid(latest, shuttingDown, runnable)) return;
 
         if (!await resolveRecoveryClient(sessionId, latest, tokenHash, deps)) return;
+        if (!isEpochCurrent(getSession, sessionId, entryEpoch)) return;
         await restoreRecoveryVoiceConnection(sessionId, tokenHash, latest, deps);
 
     } catch (e) {
         console.error(`[HEARTBEAT] 💔 Recovery failed for ${sanitizeLogText(sessionId)}: ${e.message}`);
     } finally {
-        releaseRecoveryOwnership(sessionId, deps);
+        if (isEpochCurrent(getSession, sessionId, entryEpoch)) {
+            releaseRecoveryOwnership(sessionId, deps);
+        }
     }
 }
 
@@ -400,6 +413,20 @@ function syncSessionClientFromPool(sessionId, session, tokenHash, deps = {}) {
     if (!session.client && pooledClient) session.client = pooledClient;
 }
 
+function clearStaleReconnectingFlag(sessionId, session, now, locked) {
+    if (!session?.reconnecting || locked) return false;
+    const passiveStartedAt = Number(session._passiveReconnectStartedAt || 0);
+    const refTimestamp = passiveStartedAt || Number(session.recoveryState?.lastAttemptAt || session.recoveryState?.openedAt || 0);
+    if (!refTimestamp || (now - refTimestamp) < STALE_RECONNECT_GRACE_MS) {
+        return false;
+    }
+    console.warn(`[HEARTBEAT] 🩺 Detected stale reconnecting flag for ${sanitizeLogText(sessionId)} (${Math.round((now - refTimestamp) / 1000)}s) — unblocking recovery.`);
+    session.reconnecting = false;
+    session._passiveReconnectStartedAt = null;
+    session.urgentRecovery = true;
+    return true;
+}
+
 function processSessionHealthCheck(sessionId, session, now, deps = {}) {
     const runnable = deps.isSessionRunnable || isSessionRunnable;
     if (!runnable(session) || advanceHibernationState(session, now)) return false;
@@ -412,6 +439,11 @@ function processSessionHealthCheck(sessionId, session, now, deps = {}) {
 
     const readyStatus = deps.readyStatus || VoiceConnectionStatus.Ready;
     const needsRecovery = !isSessionConnectionReady(session, readyStatus, deps);
+    const locked = (deps.isSessionLocked || isSessionLocked)(sessionId);
+    if (needsRecovery) {
+        clearStaleReconnectingFlag(sessionId, session, now, locked);
+    }
+
     const isUrgent = Boolean(session.urgentRecovery);
     session.urgentRecovery = false;
 
@@ -422,11 +454,66 @@ function processSessionHealthCheck(sessionId, session, now, deps = {}) {
     }
 
     const onCooldown = isOnRecoveryCooldown(sessionId, now, deps);
-    const locked = (deps.isSessionLocked || isSessionLocked)(sessionId);
     if ((isUrgent || !onCooldown) && !session.reconnecting && !locked) {
         return (deps.scheduleHealthRecovery || scheduleHealthRecovery)(sessionId, session, tokenHash, now, deps);
     }
     return false;
+}
+
+async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
+    const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
+    const session = getSession(sessionId);
+    if (!session) return { ok: false, error: "ไม่พบ Session ในระบบ" };
+
+    const lock = deps.lockSession || lockSession;
+    const unlock = deps.unlockSession || unlockSession;
+    if (!lock(sessionId)) {
+        // Override any stale recovery lock only to re-acquire exclusivity under the new epoch.
+        unlock(sessionId);
+        lock(sessionId);
+    }
+
+    const nextEpoch = Number(session._recoveryEpoch || 0) + 1;
+    session._recoveryEpoch = nextEpoch;
+    clearHibernateTimer(sessionId);
+    recoveryTimestamps.delete(sessionId);
+    clearReconnect(sessionId);
+
+    session.state = "active";
+    delete session.failedReason;
+    delete session.tokenInvalid;
+
+    if (session.recoveryState) {
+        session.recoveryState.phase = "recovering";
+        session.recoveryState.attempts = 0;
+        session.recoveryState.hibernateUntil = null;
+        session.recoveryState.lastAttemptAt = Date.now();
+    }
+    session.reconnecting = true;
+    session._passiveReconnectStartedAt = null;
+    session.urgentRecovery = false;
+    session.lastActivity = Date.now();
+
+    if (session.connection) {
+        try { session.connection.destroy(); } catch {}
+        session.connection = null;
+    }
+
+    console.log(`[WORKER] 🚀 Force reconnect triggered for ${sanitizeLogText(sessionId)}`);
+
+    try {
+        const recover = deps.recoverSessionConnection || recoverSessionConnection;
+        await recover(sessionId, tokenHash, { ...deps, _expectedEpoch: nextEpoch });
+        const updated = getSession(sessionId);
+        const readyStatus = deps.readyStatus || VoiceConnectionStatus.Ready;
+        const isReady = updated?.client?.isReady?.() && updated?.connection?.state?.status === readyStatus;
+        return { ok: true, ready: isReady };
+    } catch (err) {
+        console.error(`[WORKER] ❌ Force reconnect failed for ${sanitizeLogText(sessionId)}: ${err.message}`);
+        return { ok: false, error: err.message };
+    } finally {
+        releaseRecoveryOwnership(sessionId, deps);
+    }
 }
 
 async function forceReconnectSession(sessionId, deps = {}) {
@@ -445,42 +532,20 @@ async function forceReconnectSession(sessionId, deps = {}) {
         return { ok: false, error: "ไม่พบ Token สำหรับ Session นี้" };
     }
 
-    clearHibernateTimer(sessionId);
-    recoveryTimestamps.delete(sessionId);
-    clearReconnect(sessionId);
-    unlockSession(sessionId);
-
-    session.state = "active";
-    delete session.failedReason;
-    delete session.tokenInvalid;
-
-    if (session.recoveryState) {
-        session.recoveryState.phase = "recovering";
-        session.recoveryState.attempts = 0;
-        session.recoveryState.hibernateUntil = null;
-        session.recoveryState.lastAttemptAt = Date.now();
-    }
-    session.reconnecting = true;
-    session.lastActivity = Date.now();
-
-    if (session.connection) {
-        try { session.connection.destroy(); } catch {}
-        session.connection = null;
+    const existingFlight = forceReconnectFlights.get(sessionId);
+    if (existingFlight) {
+        console.log(`[WORKER] ⏳ Coalescing concurrent force reconnect for ${sanitizeLogText(sessionId)}`);
+        return existingFlight;
     }
 
-    console.log(`[WORKER] 🚀 Force reconnect triggered for ${sanitizeLogText(sessionId)}`);
-
-    try {
-        const recover = deps.recoverSessionConnection || recoverSessionConnection;
-        await recover(sessionId, tokenHash, deps);
-        const updated = getSession(sessionId);
-        const readyStatus = deps.readyStatus || VoiceConnectionStatus.Ready;
-        const isReady = updated?.client?.isReady?.() && updated?.connection?.state?.status === readyStatus;
-        return { ok: true, ready: isReady };
-    } catch (err) {
-        console.error(`[WORKER] ❌ Force reconnect failed for ${sanitizeLogText(sessionId)}: ${err.message}`);
-        return { ok: false, error: err.message };
-    }
+    const flightPromise = runExclusiveForceReconnect(sessionId, tokenHash, deps)
+        .finally(() => {
+            if (forceReconnectFlights.get(sessionId) === flightPromise) {
+                forceReconnectFlights.delete(sessionId);
+            }
+        });
+    forceReconnectFlights.set(sessionId, flightPromise);
+    return flightPromise;
 }
 
 const IDLE_SETTING_CACHE_MISS = Symbol("idle_setting_cache_miss");
