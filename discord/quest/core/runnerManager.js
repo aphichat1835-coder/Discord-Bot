@@ -1,5 +1,6 @@
 'use strict';
 
+const { MessageFlags } = require('discord.js');
 const {
     fetchMe,
     fetchQuests,
@@ -14,8 +15,11 @@ const {
     isRunnableQuest,
     fetchUserStatus,
     restoreUserStatus,
-    isFatalAuthError
+    isFatalAuthError,
+    isTransientNetworkError,
+    classifyQuestStartupFetchError
 } = require('./questSession');
+const { validateTokenFormat } = require('../../sessions/tokenUtils');
 const { encryptToken, maskToken } = require('./tokenCrypto');
 const tokenCoordinator = require('../../tokens/tokenCoordinator');
 const config = require('../../config.json');
@@ -35,6 +39,8 @@ const {
     formatRunnerStatusEmbed,
     formatQuestCurrentTask,
     buildQuestErrorEmbed,
+    buildQuestLogPayload,
+    deliverQuestLogPayload,
     resolveDiscordAvatarUrl
 } = require('./runnerStatusHeader');
 const {
@@ -55,11 +61,12 @@ const {
     nextRecheckState,
     formatScheduleTime,
     transientRetryDelayMs,
+    runOneShotRoundWithTransientRetry,
     RECHECK_INTERVAL_MS,
     zonedParts
 } = require('./runnerSchedule');
 const {
-    createScheduledRunner,
+    upsertScheduledRunner,
     listScheduledRunners,
     updateScheduledRunner,
     deleteScheduledRunner,
@@ -72,6 +79,7 @@ const {
 const {
     resolveUserDMChannel,
     isPermanentDmError,
+    isPermanentLiveMessageError,
     buildQuestAuthFailureEmbed,
     buildQuestStoppedEmbed,
     sendQuestSummaryDM,
@@ -263,6 +271,7 @@ async function startRunner({
     let countAlreadyReported = false;
     let oneShotSession = null;
     let oneShotSummaryReported = false;
+    let oneShotIssues = [];
     const claimRetryAt = new Map();
     const logLines = [];
 
@@ -319,6 +328,7 @@ async function startRunner({
             completedQuests: completedQuestsCount,
             completedQuestCount: completedQuestsCount,
             completedQuestList: [...completedQuestNames],
+            issues: [...oneShotIssues],
             allTimeSupported,
             allTimeCompleted,
             todaySupported,
@@ -328,7 +338,9 @@ async function startRunner({
 
     async function handleFlushDeliveryError(err, payload, editingExisting) {
         if (editingExisting) {
-            liveMsg = null;
+            if (isPermanentLiveMessageError(err)) {
+                liveMsg = null;
+            }
             if (isPermanentDmError(err)) {
                 dmDisabled = true;
                 outputChannel = null;
@@ -356,7 +368,7 @@ async function startRunner({
         console.warn(`[Quest Runner:${jobKey}] Log message update failed (${err.code || err.message}); continuing runner silently without output`);
     }
 
-    async function deliverFlushPayload(payload) {
+    async function deliverFlushPayload(makeEmbed, extra = {}) {
         if (dmDisabled) return;
         const editingExisting = Boolean(liveMsg);
         try {
@@ -366,27 +378,24 @@ async function startRunner({
                     dmDisabled = true;
                     return;
                 }
-                liveMsg = await ch.send(payload);
+                liveMsg = await deliverQuestLogPayload((p) => ch.send(p), makeEmbed, extra);
             } else {
-                await liveMsg.edit(payload);
+                const updated = await deliverQuestLogPayload((p) => liveMsg.edit(p), makeEmbed, { ...extra, existingMessage: liveMsg });
+                if (updated) liveMsg = updated;
             }
         } catch (err) {
-            await handleFlushDeliveryError(err, payload, editingExisting);
+            const fallbackPayload = buildQuestLogPayload(makeEmbed({ hasImageAttachment: false }), { includeLineAttachment: false, ...extra });
+            await handleFlushDeliveryError(err, fallbackPayload, editingExisting);
         }
     }
 
     async function flush({ silentRollover = false } = {}) {
         const task = flushPromise.then(async () => {
             lastRenderAt = Date.now();
-            const visibleLines = [...logLines];
-            const rawContent = '```\n' + visibleLines.join('\n') + '\n```';
+            const rawContent = '```\n' + [...logLines].join('\n') + '\n```';
             const embedState = buildRunnerEmbedState();
-            const liveEmbed = formatRunnerStatusEmbed(rawContent, embedState);
-            const payload = { embeds: [liveEmbed] };
-            if (silentRollover) {
-                payload.flags = 4096;
-            }
-            await deliverFlushPayload(payload);
+            const extra = silentRollover ? { flags: MessageFlags.SuppressNotifications } : {};
+            await deliverFlushPayload((lineOpts) => formatRunnerStatusEmbed(rawContent, { ...embedState, ...lineOpts }), extra);
         });
 
         flushPromise = task.catch(() => {});
@@ -477,7 +486,9 @@ async function startRunner({
         if (mode !== 'oneshot' || logoutReported) return;
         logoutReported = true;
         addLog(`🔒 LOGOUT : ${username}`);
-        await flush();
+        if (!oneShotSummaryReported || !liveMsg) {
+            await flush();
+        }
     }
 
     async function reportRunnableCount(count) {
@@ -571,7 +582,7 @@ async function startRunner({
         addLog(`🎉 ${username}: ทำสำเร็จ ${completedQuestsCount} QUESTS`);
         addLog('🧹 QUEST ACTIVITY CLEARED');
 
-        let issues = [];
+        oneShotIssues = Array.isArray(summary.issues) ? [...summary.issues] : [];
         if (summary.totalSupportedQuests === 0) {
             addLog('ℹ️ ไม่พบ Quest ที่บอทสามารถทำได้ในขณะนี้');
         } else if (summary.issues.length === 0 && completedQuestsCount === summary.totalSupportedQuests) {
@@ -584,7 +595,6 @@ async function startRunner({
                 addLog(`${index + 1}. ${issue.name}`);
                 addLog(`   └ ${issue.reason}`);
             });
-            issues = summary.issues;
         }
 
         if (!dmDisabled) {
@@ -597,7 +607,7 @@ async function startRunner({
                 totalQuests: totalQuestsCount ?? summary.totalSupportedQuests,
                 completedQuests: completedQuestsCount,
                 completedQuestList: completedQuestNames,
-                issues,
+                issues: oneShotIssues,
                 jobKey,
                 targetMessage: liveMsg,
                 channelId: usingFallbackDm ? null : logChannelId,
@@ -1025,14 +1035,18 @@ async function startRunner({
     async function executeOneShotModeLoop() {
         let noProgressRounds = 0;
         while (!signal.aborted) {
-            const outcome = await runRoundSafely();
-            if (signal.aborted || isOneShotSessionComplete(oneShotSession) || outcome.supportedCount === 0) {
-                break;
-            }
+            const outcome = await runOneShotRoundWithTransientRetry({
+                runRound: runRoundSafely,
+                isTransientError: isTransientNetworkError,
+                username,
+                addLog,
+                render,
+                sleep,
+                signal
+            });
+            if (signal.aborted || isOneShotSessionComplete(oneShotSession) || outcome.supportedCount === 0) break;
             noProgressRounds = outcome.progressed ? 0 : noProgressRounds + 1;
-            if (noProgressRounds >= 3) {
-                break;
-            }
+            if (noProgressRounds >= 3) break;
         }
         await reportOneShotSummary();
         await reportOneShotLogout();
@@ -1073,15 +1087,14 @@ async function startRunner({
         errorType = 'RUNNER_ABORTED';
         addLog(`🛑 ${username}: RUNNER STOPPED`);
         if (liveMsg) {
-            const stoppedEmbed = buildQuestStoppedEmbed({
-                username,
-                accountId,
-                ownerId,
-                avatarUrl,
-                reason: 'ผู้ใช้สั่งหยุดการทำงานของ Quest แล้ว',
-                jobKey
-            });
-            await liveMsg.edit({ embeds: [stoppedEmbed] }).catch(() => {});
+            await deliverQuestLogPayload(
+                (p) => liveMsg.edit(p),
+                (lineOpts) => buildQuestStoppedEmbed({
+                    username, accountId, ownerId, avatarUrl, ...lineOpts,
+                    reason: 'ผู้ใช้สั่งหยุดการทำงานของ Quest แล้ว', jobKey
+                }),
+                { existingMessage: liveMsg }
+            ).catch(() => {});
         }
     }
 
@@ -1092,14 +1105,11 @@ async function startRunner({
         addLog(`🔒 ${username}: AUTH FAILED (${authReason})`);
         persistSchedule({ lastError: `Fatal auth failure (${authReason.toLowerCase()})` });
         if (liveMsg) {
-            const authFailEmbed = buildQuestAuthFailureEmbed({
-                username,
-                accountId,
-                ownerId,
-                avatarUrl,
-                jobKey
-            });
-            await liveMsg.edit({ embeds: [authFailEmbed] }).catch(() => {});
+            await deliverQuestLogPayload(
+                (p) => liveMsg.edit(p),
+                (lineOpts) => buildQuestAuthFailureEmbed({ username, accountId, ownerId, avatarUrl, ...lineOpts, jobKey }),
+                { existingMessage: liveMsg }
+            ).catch(() => {});
         }
         if (!dmDisabled) {
             await sendQuestAuthFailureDM({
@@ -1116,29 +1126,13 @@ async function startRunner({
         runnerStatus = 'error';
         errorType = 'RATE_LIMIT_429';
         addLog(`⚠️ ${username}: RATE LIMIT (429)`);
-        if (liveMsg) {
-            const rateLimitEmbed = buildQuestErrorEmbed({
-                errorType: 'RATE_LIMIT_429',
-                ownerId,
-                username
-            });
-            await liveMsg.edit({ embeds: [rateLimitEmbed] }).catch(() => {});
-        }
     }
 
     async function handleExecutionFailure(err) {
         runnerStatus = 'error';
-        errorType = 'EXECUTION_FAILED';
+        errorType = isTransientNetworkError(err) ? 'NETWORK_ERROR' : 'EXECUTION_FAILED';
         addLog(`❌ ${username}: FATAL ERROR — ${err.message}`);
         persistSchedule({ lastError: err.message });
-        if (liveMsg) {
-            const execFailEmbed = buildQuestErrorEmbed({
-                errorType: 'EXECUTION_FAILED',
-                ownerId,
-                username
-            });
-            await liveMsg.edit({ embeds: [execFailEmbed] }).catch(() => {});
-        }
         sendWebhookEvent({
             target: 'ALERT',
             severity: 'ERROR',
@@ -1159,12 +1153,13 @@ async function startRunner({
     }
 
     async function handleRunnerFatalError(err) {
+        const hadLiveMsg = Boolean(liveMsg);
         if (err.message === 'aborted') {
-            const hadLiveMsg = Boolean(liveMsg);
             await handleAbortError();
             if (hadLiveMsg) return;
         } else if (isFatalAuthError(err)) {
             await handleAuthError(err);
+            if (hadLiveMsg) return;
         } else if (err?.status === 429 || err?.code === 429 || String(err?.message).includes('429')) {
             await handleRateLimitError();
         } else {
@@ -1272,7 +1267,8 @@ async function startUserQuestSession({
     panelUrl = null,
     logChannelId = null,
     tokens = [],
-    mode = 'oneshot'
+    mode = 'oneshot',
+    onProgress = null
 }) {
     return withOwnerAdmissionLock(invokerId, async () => {
         const results = [];
@@ -1303,18 +1299,21 @@ async function startUserQuestSession({
 
         for (let i = 0; i < tokens.length; i++) {
             const token = tokens[i];
+            if (!validateTokenFormat(token)) {
+                results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} Token ลำดับที่ ${i + 1} รูปแบบไม่ถูกต้อง` });
+                accountSummaries.push({ index: i + 1, started: false, statusText: 'รูปแบบ Token ไม่ถูกต้อง', token });
+                if (typeof onProgress === 'function') await onProgress(i + 1, tokens.length).catch(() => {});
+                continue;
+            }
             try {
                 let me;
                 try {
                     me = await fetchMe(token);
                 } catch (authErr) {
-                    results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} Token ลำดับที่ ${i + 1} ไม่ถูกต้องหรือหมดอายุ` });
-                    accountSummaries.push({
-                        index: i + 1,
-                        started: false,
-                        statusText: 'Token ไม่ถูกต้อง/หมดอายุ',
-                        token
-                    });
+                    const errInfo = classifyQuestStartupFetchError(i, authErr, config.emojis);
+                    results.push({ started: false, line: errInfo.line });
+                    accountSummaries.push({ index: i + 1, started: false, statusText: errInfo.statusText, token });
+                    if (typeof onProgress === 'function') await onProgress(i + 1, tokens.length).catch(() => {});
                     continue;
                 }
 
@@ -1327,76 +1326,50 @@ async function startUserQuestSession({
                     if (findAnyJobByAccount(accountId)) {
                         results.push({ started: false, line: `${config.emojis?.warning || '⚠️'} **${username}** : Token นี้ กำลังทำงานอยู่เเล้วในระบบ` });
                         accountSummaries.push({
-                            index: i + 1,
-                            started: false,
-                            accountId,
-                            username,
-                            globalName,
-                            avatarUrl,
-                            statusText: 'กำลังทำงานอยู่แล้วในระบบ',
-                            token
+                            index: i + 1, started: false, accountId, username, globalName, avatarUrl,
+                            statusText: 'กำลังทำงานอยู่แล้วในระบบ', token
                         });
                         return;
                     }
 
                     let scheduleId = null;
+                    let createdSchedule = false;
                     if (mode === 'scheduled') {
-                        const sched = await createScheduledRunner({
-                            ownerId: invokerId,
-                            guildId,
-                            channelId: logChannelId || 'dm',
-                            accountId,
-                            username,
-                            token
+                        const upserted = await upsertScheduledRunner({
+                            ownerId: invokerId, guildId, channelId: logChannelId || 'dm',
+                            accountId, username, token
                         });
-                        scheduleId = String(sched._id);
+                        scheduleId = String(upserted.record._id);
+                        createdSchedule = upserted.createdNew;
                     }
 
-                    const jobKey = mode === 'scheduled'
-                        ? `scheduled:${scheduleId}`
-                        : `${invokerId}:oneshot:${startIndex++}`;
-
-                    await startRunner({
-                        jobKey,
-                        ownerId: invokerId,
-                        userToken: token,
-                        channelId,
-                        logChannelId,
-                        client,
-                        mode,
-                        scheduleId,
-                        accountId,
-                        username,
-                        avatarUrl
-                    });
+                    const jobKey = mode === 'scheduled' ? `scheduled:${scheduleId}` : `${invokerId}:oneshot:${startIndex++}`;
+                    try {
+                        await startRunner({
+                            jobKey, ownerId: invokerId, userToken: token, channelId, logChannelId,
+                            client, mode, scheduleId, accountId, username, avatarUrl
+                        });
+                    } catch (startErr) {
+                        if (createdSchedule && scheduleId) await deleteScheduledRunner(scheduleId, invokerId).catch(() => {});
+                        throw startErr;
+                    }
 
                     results.push({
-                        started: true,
-                        username,
+                        started: true, username,
                         line: mode === 'scheduled'
                             ? `🤖 เริ่มระบบอัตโนมัติรายวัน: **${username}**\n   ตรวจทันที และตรวจประจำเวลา **00:00 / 08:00 / 16:00 น.**`
                             : `${config.emojis?.check_alt || config.emojis?.success || '✅'} เริ่ม Quest auto : **${username}**`
                     });
                     accountSummaries.push({
-                        index: i + 1,
-                        started: true,
-                        accountId,
-                        username,
-                        globalName,
-                        avatarUrl,
-                        statusText: 'เริ่มทำแล้ว ✅',
-                        token
+                        index: i + 1, started: true, accountId, username, globalName, avatarUrl,
+                        statusText: 'เริ่มทำแล้ว ✅', token
                     });
                 });
             } catch (err) {
                 results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} บัญชีลำดับที่ ${i + 1} ไม่สำเร็จ: ${err.message}` });
-                accountSummaries.push({
-                    index: i + 1,
-                    started: false,
-                    statusText: `ล้มเหลว: ${err.message}`,
-                    token
-                });
+                accountSummaries.push({ index: i + 1, started: false, statusText: `ล้มเหลว: ${err.message}`, token });
             }
+            if (typeof onProgress === 'function') await onProgress(i + 1, tokens.length).catch(() => {});
         }
 
         dispatchQuestSessionStartedLog({

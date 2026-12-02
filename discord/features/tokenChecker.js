@@ -1,7 +1,8 @@
 'use strict';
 
 const { MessageEmbed } = require('../core/discordBuilders');
-const { buildUserHeaders } = require('../quest/core/clientProfile');
+const { buildUserHeaders, buildBotHeaders } = require('../quest/core/clientProfile');
+const { parseRetryAfterFromHeadersAndData } = require('../quest/utils/httpRetry');
 const tokenCoordinator = require('../tokens/tokenCoordinator');
 const config = require('../config.json');
 
@@ -88,11 +89,13 @@ function resolveAvatarUrl(user) {
 
 const DISCORD_USER_ME_URL = 'https://discord.com/api/v9/users/@me';
 const DISCORD_BILLING_SUBS_URL = 'https://discord.com/api/v9/users/@me/billing/subscriptions';
-const DISCORD_BOT_APP_ME_URL = 'https://discord.com/api/v9/oauth2/applications/@me';
-const DISCORD_BOT_GUILDS_URL = 'https://discord.com/api/v9/users/@me/guilds';
+const DISCORD_BOT_USER_ME_URL = 'https://discord.com/api/v10/users/@me';
+const DISCORD_BOT_APP_ME_URL = 'https://discord.com/api/v10/oauth2/applications/@me';
+const DISCORD_BOT_GUILDS_URL = 'https://discord.com/api/v10/users/@me/guilds';
 const DISCORD_API_ENDPOINTS = new Map([
     ['userMe', DISCORD_USER_ME_URL],
     ['billingSubs', DISCORD_BILLING_SUBS_URL],
+    ['botUserMe', DISCORD_BOT_USER_ME_URL],
     ['botAppMe', DISCORD_BOT_APP_ME_URL],
     ['botGuilds', DISCORD_BOT_GUILDS_URL]
 ]);
@@ -112,7 +115,11 @@ async function _fetchDiscordResponse(endpointKey, headers, timeoutMs) {
             signal: controller.signal
         });
         if (!res?.ok) {
-            return { ok: false, status: res?.status, json: async () => null };
+            const data = res?.status === 429 ? await res.json().catch(() => null) : null;
+            const retryAfterMs = res?.status === 429
+                ? parseRetryAfterFromHeadersAndData(res.headers, data)
+                : null;
+            return { ok: false, status: res?.status, retryAfterMs, headers: res?.headers || null, json: async () => null };
         }
         const data = await res.json().catch(() => null);
         return { ok: true, status: res.status, json: async () => data };
@@ -126,20 +133,12 @@ async function fetchDiscordUser(token) {
 }
 
 async function fetchDiscordBot(token) {
-    return _fetchDiscordResponse('userMe', {
-        Authorization: `Bot ${token}`,
-        'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
-        Accept: 'application/json'
-    }, 8000);
+    return _fetchDiscordResponse('botUserMe', buildBotHeaders(token), 8000);
 }
 
 async function fetchDiscordBotApplication(token) {
     try {
-        const res = await _fetchDiscordResponse('botAppMe', {
-            Authorization: `Bot ${token}`,
-            'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
-            Accept: 'application/json'
-        }, 8000);
+        const res = await _fetchDiscordResponse('botAppMe', buildBotHeaders(token), 8000);
         return res.ok ? await res.json() : null;
     } catch {
         return null;
@@ -148,11 +147,7 @@ async function fetchDiscordBotApplication(token) {
 
 async function fetchDiscordBotGuilds(token) {
     try {
-        const res = await _fetchDiscordResponse('botGuilds', {
-            Authorization: `Bot ${token}`,
-            'User-Agent': 'DiscordBot (https://github.com/discordjs/discord.js, 14.16.3)',
-            Accept: 'application/json'
-        }, 8000);
+        const res = await _fetchDiscordResponse('botGuilds', buildBotHeaders(token), 8000);
         if (!res.ok) return null;
         const guilds = await res.json();
         return Array.isArray(guilds) ? guilds : null;
@@ -366,6 +361,15 @@ async function checkSingleToken(token, options = {}) {
             }
 
             if (!userRes.ok) {
+                if (userRes.status === 429) {
+                    const rateErr = new Error('HTTP 429 Too Many Requests');
+                    rateErr.status = 429;
+                    rateErr.headers = userRes.headers || null;
+                    if (userRes.retryAfterMs !== null && userRes.retryAfterMs !== undefined) {
+                        rateErr.retryAfterMs = userRes.retryAfterMs;
+                    }
+                    throw rateErr;
+                }
                 if (userRes.status === 401) {
                     tokenCoordinator.quarantineToken(cleanToken, 'Token Invalid / Expired (HTTP 401)');
                 }
@@ -410,6 +414,9 @@ async function checkSingleToken(token, options = {}) {
 
         return profile;
     } catch (err) {
+        if (Number(err?.status) === 429) {
+            return classifyUserResponseError(429, cleanToken);
+        }
         if (err?.code === 'TOKEN_QUARANTINED') {
             return {
                 valid: false,
@@ -854,6 +861,7 @@ module.exports = {
     fetchDiscordBotApplication,
     fetchDiscordBotGuilds,
     _test: {
-        _fetchDiscordResponse
+        _fetchDiscordResponse,
+        DISCORD_API_ENDPOINTS
     }
 };

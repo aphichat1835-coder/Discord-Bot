@@ -514,7 +514,8 @@ async function getOwnerFullMemberDetail({ guildId, userId }) {
         oauthTokenManager.getOwnerTokenState(safeUserId),
         scopedGuildUserQuery(VerifyLog.findOne(), safeGuildId, safeUserId)
             .where("ipInfo.encryptedRawIp").exists(true).ne("")
-            .sort({ verifiedAt: -1, createdAt: -1, _id: -1 }),
+            .sort({ verifiedAt: -1, createdAt: -1, _id: -1 })
+            .lean(),
         ipIdentityHistory.findLinkForUser(safeGuildId, safeUserId)
     ]);
     const history = identityLink?.ipHash

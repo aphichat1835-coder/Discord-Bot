@@ -77,7 +77,11 @@ async function waitForTargetVoice(clientRef, session, timeoutMs = 3000, connecti
     const info = await poll();
     const connectionReady = connection?.state?.status === VoiceConnectionStatus.Ready;
     const joinedChannelId = connection?.joinConfig?.channelId || null;
-    if (!info.inspectable && connectionReady && String(joinedChannelId) === String(session?.voiceId)) {
+    if (
+        connectionReady &&
+        String(joinedChannelId) === String(session?.voiceId) &&
+        (!info.inspectable || !info.channelId)
+    ) {
         return {
             ...info,
             inTargetGuild: true,

@@ -20,6 +20,7 @@ const {
     shouldBypassDashboardReadApi,
     createRateLimiter,
     makeCheckAuth,
+    hasAuthenticatedSessionOrSecret,
     logIntrusion,
     getRateLimitStats
 } = require("../guards/dashboardGuards");
@@ -31,6 +32,11 @@ const { getReleaseIdentity } = require("../core/releaseIdentity");
 const { registerVoiceRoutes, _test: voiceTest } = require("./voiceRoutes");
 const { registerAdminRoutes, _test: adminTest } = require("./adminRoutes");
 const { registerDatabaseRoutes } = require("./databaseRoutes");
+const { registerRealtimeAndMetricsRoutes } = require("./telemetryEndpoints");
+const dmService = require("../dm");
+const tokenCoordinator = require("../tokens/tokenCoordinator");
+const { getDiscordApiDiagnostics } = require("../verification/utils/discordAPI");
+const { getIpLookupDiagnostics } = require("../verification/utils/ipUtils");
 
 function buildReadinessPayload({ client, sessionManager, voiceWorker, commandsReady, featureFlags, verification, release, sqlite }) {
     const botOnline = client?.isReady?.() ?? false;
@@ -231,6 +237,9 @@ function registerRoutes({
             sessions: sessionDiagnostics(),
             voiceWorker: voiceWorker.getWorkerDiagnostics?.() || {},
             webhooks: getWebhookDeliveryDiagnostics(),
+            dmOutbox: dmService.getDiagnostics?.() || {},
+            discordApi: getDiscordApiDiagnostics?.() || {},
+            ipLookup: getIpLookupDiagnostics?.() || {},
             memoryMonitor: memoryMonitor?.getMemoryMonitorState?.() || {},
             requestCounters: requestCounterDiagnostics(),
             commands: commands.getCommandRuntimeDiagnostics?.(client) || null,
@@ -325,10 +334,22 @@ function registerRoutes({
     app.get("/health", sendReadiness);
     app.get("/ready", sendReadiness);
 
+    const readRateLimiter = createRateLimiter(new Map(), {
+        limits: {
+            rateLimitWindowMs: config.limits?.rateLimitWindowMs || 60000,
+            rateLimitRequests: Math.max(180, Number(config.limits?.rateLimitRequests || 30) * 6)
+        }
+    });
+
     app.use("/api", (req, res, next) => {
         if (shouldBypassDashboardReadApi(req)) return next();
 
-        return rateLimiter(req, res, () => {
+        const isReadMethod = ["GET", "HEAD", "OPTIONS"].includes(String(req.method || "GET").toUpperCase());
+        const activeLimiter = (isReadMethod && hasAuthenticatedSessionOrSecret(req, API_SECRET))
+            ? readRateLimiter
+            : rateLimiter;
+
+        return activeLimiter(req, res, () => {
             if (!checkAuth(req, res)) return;
             return auth.requireCsrf(req, res, next);
         });
@@ -369,6 +390,23 @@ function registerRoutes({
 
     app.get("/api/logs", (req, res) => {
         res.json(webLogs.slice(-MAX_LOGS).reverse());
+    });
+
+    const realtimeTelemetry = registerRealtimeAndMetricsRoutes({
+        app,
+        checkAuth,
+        sessionManager,
+        voiceWorker,
+        webLogs,
+        MAX_LOGS,
+        client,
+        config,
+        botReadyAt,
+        serializeVoiceSession,
+        getSessionToken: sessionId => getSessionTokenSafe(sessionManager, sessionId),
+        buildRuntimeStatusPayload,
+        dmService,
+        tokenCoordinator
     });
 
     // ── Delegate Subsystem Routes ──
@@ -428,6 +466,7 @@ function registerRoutes({
         shadowPortalRegistered: shadowPortal.registered === true,
         stop() {
             clearInterval(pinAttemptCleanupTimer);
+            realtimeTelemetry?.closeAllStreams?.();
         }
     };
 }

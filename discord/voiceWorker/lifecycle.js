@@ -6,7 +6,19 @@
  */
 const crypto = require("node:crypto");
 const { Client: SelfClient } = require("discord.js-selfbot-v13");
-const { joinVoiceChannel, getVoiceConnection, VoiceConnectionStatus, entersState } = require("@discordjs/voice");
+const { joinVoiceChannel, getVoiceConnection, VoiceConnectionStatus, entersState, generateDependencyReport } = require("@discordjs/voice");
+
+let voiceDependencyReported = false;
+function logVoiceDependencyStatusOnce() {
+    if (voiceDependencyReported) return;
+    voiceDependencyReported = true;
+    try {
+        const report = String(generateDependencyReport?.() || "");
+        const daveMatch = report.match(/@snazzah\/davey:\s*([^\r\n]+)/i);
+        const aesGcm = /aes-256-gcm:\s*yes/i.test(report);
+        console.log(`[VOICE-ENGINE] 🔐 Voice crypto ready (davey=${daveMatch ? daveMatch[1].trim() : "not-found"}, aes-256-gcm=${aesGcm})`);
+    } catch {}
+}
 const sessionManager = require("./sessionManager");
 const { sendWebhookEvent, getDiscordGuildIconUrl } = require("../core/webhooks");
 const { sanitizeLogText } = require("../core/safeLogger");
@@ -225,7 +237,7 @@ async function notifyStartFailure(sessionId, error) {
     if (message.includes("GUILD_NOT_FOUND")) type = EVENTS.GUILD_NOT_FOUND;
     else if (message.includes("CHANNEL_NOT_FOUND")) type = EVENTS.CHANNEL_NOT_FOUND;
     else if (/Missing Permissions|VOICE_PERMISSION|403/i.test(message)) type = EVENTS.VOICE_PERMISSION_DENIED;
-    else if (/VOICE_TARGET_NOT_CONFIRMED|VOICE_CONNECTION|AbortError|aborted/i.test(message)) type = EVENTS.VOICE_CONNECTION_FAILED;
+    else if (/LOGIN_TIMEOUT|NETWORK_CONNECT_FAILED|VOICE_TARGET_NOT_CONFIRMED|VOICE_CONNECTION|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket disconnected|before secure TLS|network timeout|AbortError|aborted/i.test(message)) type = EVENTS.VOICE_CONNECTION_FAILED;
     await notifications.markTerminal(sessionId, type, {
         action: type === EVENTS.LOGIN_FAILED
             ? "รอสักครู่แล้วลองเริ่มใหม่ หากยังไม่สำเร็จให้ตรวจสอบบัญชีและ Token"
@@ -637,6 +649,10 @@ async function handleMaxReconnectReached({ sessionId, tokenHash, connection, gui
 
 async function executePassiveReconnect({ connection, sessionId, client, session, reconnectAttempts }) {
     const backoffMs = Math.min(1500 + (reconnectAttempts - 1) * 500, 3000);
+    const activeSession = sessionManager.getSession(sessionId) || session;
+    if (activeSession) {
+        activeSession._passiveReconnectStartedAt = Date.now();
+    }
 
     try {
         // Fix #1: ใช้ entersState() แทน connection.once() เพื่อป้องกัน race condition
@@ -674,10 +690,19 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
         const sess = sessionManager.getSession(sessionId) || session;
         if (sess) {
             sess.connection = null;
-            sess.urgentRecovery = true;
+            sess.reconnecting = false;
+            sess._passiveReconnectStartedAt = null;
+            if (!st.isShuttingDown && isSessionRunnable(sess)) {
+                sess.urgentRecovery = true;
+                const recoveryTimer = setTimeout(() => healthCheck().catch(() => {}), 1000);
+                recoveryTimer.unref?.();
+            }
         }
-        const recoveryTimer = setTimeout(() => healthCheck().catch(() => {}), 1000);
-        recoveryTimer.unref?.();
+    } finally {
+        const latestSess = sessionManager.getSession(sessionId) || session;
+        if (latestSess) {
+            latestSess._passiveReconnectStartedAt = null;
+        }
     }
 }
 
@@ -696,30 +721,39 @@ async function handleVoiceDisconnectionEvent({
     }
 
     const currentSession = sessionManager.getSession(sessionId) || session;
-    const preflight = await verifyTargetVoiceChannel(client, currentSession);
-    if (!preflight.ok && preflight.reason !== "CLIENT_NOT_READY") {
-        console.warn(`[WORKER] 🛑 Pre-flight failed on disconnect for ${sanitizeLogText(sessionId)}: ${preflight.reason}`);
-        await handlePreflightFailure(sessionId, tokenHash, currentSession, client, "channel_not_found");
-        return;
-    }
-
-    const recovery = await notifications.recordRecoveryAttempt(sessionId, { cause: "voice_disconnected" });
-    const reconnectAttempts = Number(recovery?.attempts || 0);
-    const hibernateCycle = Number(recovery?.hibernateCycle || 0);
-    addReconnect(sessionId);
-
-    console.log(`[WORKER] ⚠️ Voice dropped for ${sanitizeLogText(sessionId)}. Attempt ${reconnectAttempts}/${CONFIG.MAX_RECONNECT_ATTEMPTS} (Hibernate cycle ${hibernateCycle}/2)`);
-
-    if (reconnectAttempts >= CONFIG.MAX_RECONNECT_ATTEMPTS) {
-        if (hibernateCycle < 2) {
-            await handleHibernateTransition(sessionId, tokenHash, currentSession, hibernateCycle);
+    try {
+        const preflight = await verifyTargetVoiceChannel(client, currentSession);
+        if (!preflight.ok && preflight.reason !== "CLIENT_NOT_READY") {
+            console.warn(`[WORKER] 🛑 Pre-flight failed on disconnect for ${sanitizeLogText(sessionId)}: ${preflight.reason}`);
+            await handlePreflightFailure(sessionId, tokenHash, currentSession, client, "channel_not_found");
             return;
         }
-        await handleMaxReconnectReached({ sessionId, tokenHash, connection, guild, guildId });
-        return;
-    }
 
-    await executePassiveReconnect({ connection, sessionId, client, session: currentSession, reconnectAttempts });
+        const recovery = await notifications.recordRecoveryAttempt(sessionId, { cause: "voice_disconnected" });
+        const reconnectAttempts = Number(recovery?.attempts || 0);
+        const hibernateCycle = Number(recovery?.hibernateCycle || 0);
+        addReconnect(sessionId);
+
+        console.log(`[WORKER] ⚠️ Voice dropped for ${sanitizeLogText(sessionId)}. Attempt ${reconnectAttempts}/${CONFIG.MAX_RECONNECT_ATTEMPTS} (Hibernate cycle ${hibernateCycle}/2)`);
+
+        if (reconnectAttempts >= CONFIG.MAX_RECONNECT_ATTEMPTS) {
+            if (hibernateCycle < 2) {
+                await handleHibernateTransition(sessionId, tokenHash, currentSession, hibernateCycle);
+                return;
+            }
+            await handleMaxReconnectReached({ sessionId, tokenHash, connection, guild, guildId });
+            return;
+        }
+
+        await executePassiveReconnect({ connection, sessionId, client, session: currentSession, reconnectAttempts });
+    } catch (err) {
+        const latestSess = sessionManager.getSession(sessionId) || currentSession;
+        if (latestSess) {
+            latestSess.reconnecting = false;
+            latestSess._passiveReconnectStartedAt = null;
+        }
+        throw err;
+    }
 }
 
 function setupVoiceConnectionListeners({ connection, client, guild, guildId, tokenHash, sessionId, session }) {
@@ -753,7 +787,13 @@ function setupVoiceConnectionListeners({ connection, client, guild, guildId, tok
     });
 
     let disconnectHandling = false;
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    connection.on(VoiceConnectionStatus.Disconnected, async (_oldState, newState) => {
+        const closeCode = Number(newState?.closeCode || 0);
+        if (closeCode === 4017) {
+            console.warn(`[WORKER] 🔐 Voice DAVE/E2EE protocol rejection (close 4017) for ${sanitizeLogText(sessionId)}`);
+        } else if (closeCode > 0) {
+            console.log(`[WORKER] 🔌 Voice WS disconnected (code=${closeCode}) for ${sanitizeLogText(sessionId)}`);
+        }
         if (disconnectHandling) return;
         disconnectHandling = true;
         try {
@@ -764,7 +804,8 @@ function setupVoiceConnectionListeners({ connection, client, guild, guildId, tok
                 client,
                 connection,
                 guild,
-                guildId
+                guildId,
+                closeCode
             });
         } finally {
             disconnectHandling = false;
@@ -775,7 +816,7 @@ function setupVoiceConnectionListeners({ connection, client, guild, guildId, tok
 async function confirmVoiceConnectionReady(connection, client, session, sessionId) {
     try {
         await entersState(connection, VoiceConnectionStatus.Ready, CONFIG.CONNECTION_TIMEOUT);
-        const voiceInfo = await waitForTargetVoice(client, session, Math.min(CONFIG.CONNECTION_TIMEOUT, 5000), connection);
+        const voiceInfo = await waitForTargetVoice(client, session, Math.min(CONFIG.CONNECTION_TIMEOUT, 2500), connection);
         if (!voiceInfo.inTargetChannel) throw new Error("VOICE_TARGET_NOT_CONFIRMED");
     } catch (error) {
         try {
@@ -815,12 +856,14 @@ async function connectToVoice(client, guildId, channelId, tokenHash, sessionId, 
         return session.connection;
     }
 
+    logVoiceDependencyStatusOnce();
     const connection = joinVoiceChannel({
         channelId: channel.id,
         guildId: guild.id,
         adapterCreator: guild.voiceAdapterCreator,
         selfDeaf: true,
         selfMute: true,
+        daveEncryption: true,
         group: `${client.user.id}:${guild.id}`
     });
 
@@ -1319,10 +1362,19 @@ async function autoResume() {
         } catch (err) {
             failed++;
             console.error(`[WORKER] ❌ Failed to auto-resume ${id}: ${err.message}`);
+            const sess = sessionManager.getSession(id);
+            if (sess && isSessionRunnable(sess) && !isInvalidTokenError(err)) {
+                sess.reconnecting = false;
+                sess.urgentRecovery = true;
+            }
         }
     }
 
     console.log(`[WORKER] ✅ Auto-resume complete: active=${activeToResume} resumed=${resumed} failed=${failed} skipped=${skipped} total=${sessions.size}`);
+    if (failed > 0 && !st.isShuttingDown) {
+        const resumeRetryTimer = setTimeout(() => healthCheck().catch(() => {}), 15000);
+        resumeRetryTimer.unref?.();
+    }
 }
 
 function withDefaultRecoveryDeps(deps = {}) {
@@ -1423,6 +1475,7 @@ module.exports = {
         resolveHibernatePauseMs,
         cleanupStaleConnectionIfPresent,
         executePassiveReconnect,
-        setupVoiceConnectionListeners
+        setupVoiceConnectionListeners,
+        notifyStartFailure
     }
 };

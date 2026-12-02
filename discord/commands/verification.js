@@ -119,7 +119,6 @@ async function retryPersistence(operation) {
 async function resolveGuildBotMember(guild, client) {
     if (!guild) return null;
     if (guild.members?.me) return guild.members.me;
-    if (guild.me) return guild.me;
 
     const botId = client?.user?.id || guild.client?.user?.id;
     if (!botId) return null;

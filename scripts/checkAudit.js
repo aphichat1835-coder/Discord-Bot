@@ -1,20 +1,46 @@
 "use strict";
 
-const { execSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
 
-function resolveNpmBin() {
-    const candidate = path.join(path.dirname(process.execPath), process.platform === "win32" ? "npm.cmd" : "npm");
-    if (fs.existsSync(candidate)) return candidate;
-    return "npm";
+function resolveNpmBin(envPath = process.env.PATH) {
+    const npmFilename = process.platform === "win32" ? "npm.cmd" : "npm";
+    const pathDirs = String(envPath || "")
+        .split(path.delimiter)
+        .map(dir => dir.trim())
+        .filter(Boolean);
+    const candidateDirs = [
+        path.dirname(process.execPath),
+        ...pathDirs,
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin"
+    ];
+
+    const seen = new Set();
+    for (const dir of candidateDirs) {
+        if (!dir || seen.has(dir)) continue;
+        seen.add(dir);
+        const candidate = path.join(dir, npmFilename);
+        if (fs.existsSync(candidate)) return candidate;
+    }
+    return npmFilename;
 }
 
-function getAuditEnv() {
+function getAuditEnv(baseEnv = process.env) {
     const nodeDir = path.dirname(process.execPath);
-    const fixedPaths = [nodeDir, "/usr/local/bin", "/usr/bin", "/bin"];
+    const npmBin = resolveNpmBin(baseEnv.PATH);
+    const npmDir = path.isAbsolute(npmBin) ? path.dirname(npmBin) : null;
+    const fixedPaths = [...new Set([
+        nodeDir,
+        ...(npmDir ? [npmDir] : []),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin"
+    ])];
     return {
-        ...process.env,
+        ...baseEnv,
         PATH: fixedPaths.join(path.delimiter)
     };
 }
@@ -51,7 +77,11 @@ function runProductionAudit() {
     try {
         const npmBin = resolveNpmBin();
         const env = getAuditEnv();
-        execSync(`"${npmBin}" audit --omit=dev --audit-level=high`, { stdio: "inherit", env });
+        execFileSync(npmBin, ["audit", "--omit=dev", "--audit-level=high"], {
+            stdio: "inherit",
+            env,
+            shell: process.platform === "win32"
+        });
         console.log("[AUDIT-GATE] ✅ Production dependencies audit passed: 0 vulnerabilities found.");
     } catch {
         console.error("[AUDIT-GATE] ❌ Production dependencies security audit FAILED.");
@@ -63,7 +93,11 @@ function _parseAuditJsonOutput() {
     const npmBin = resolveNpmBin();
     const env = getAuditEnv();
     try {
-        const stdout = execSync(`"${npmBin}" audit --json`, { encoding: "utf8", env });
+        const stdout = execFileSync(npmBin, ["audit", "--json"], {
+            encoding: "utf8",
+            env,
+            shell: process.platform === "win32"
+        });
         return JSON.parse(stdout);
     } catch (err) {
         if (!err.stdout) {

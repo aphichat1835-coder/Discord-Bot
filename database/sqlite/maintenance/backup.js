@@ -7,6 +7,44 @@ const Database = require("better-sqlite3");
 const { getFilesystemFreeSpace, getDatabaseFootprint } = require("./quota");
 
 const DEFAULT_MAX_BACKUPS = 2;
+const inFlightBackups = new Map();
+
+function isPidRunning(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return err?.code === "EPERM";
+    }
+}
+
+function acquireBackupFileLock(backupDir) {
+    const lockPath = path.join(backupDir, ".backup.lock");
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const fd = fs.openSync(lockPath, "wx", 0o600);
+            fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+            fs.closeSync(fd);
+            return () => {
+                try { fs.unlinkSync(lockPath); } catch (_) {}
+            };
+        } catch (err) {
+            if (err?.code !== "EEXIST") throw err;
+            try {
+                const raw = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+                if (raw?.pid && !isPidRunning(Number(raw.pid))) {
+                    fs.unlinkSync(lockPath);
+                    continue;
+                }
+            } catch (_) {
+                // Corrupt or unreadable lock; avoid silently stealing if fresh
+            }
+            throw new Error("การสำรองข้อมูลกำลังดำเนินการอยู่ในโปรเซสอื่นแล้ว (Backup lock active)");
+        }
+    }
+    throw new Error("ไม่สามารถล็อกโฟลเดอร์สำรองข้อมูลได้");
+}
 
 function computeFileSha256(filePath) {
     return new Promise((resolve, reject) => {
@@ -141,55 +179,77 @@ function verifyBackupIntegrity(tempPath) {
     return { verified, quickCheckOutput };
 }
 
-async function createBackup(db, options = {}) {
-    if (!db) throw new TypeError("createBackup requires an active database");
-
+async function _executeCreateBackup(db, backupDir, options = {}) {
     const startTime = Date.now();
-    const backupDir = resolveBackupDir(options.backupDir);
     if (!fs.existsSync(backupDir)) {
         fs.mkdirSync(backupDir, { recursive: true });
     }
 
-    validateBackupSpace(db, backupDir, options);
+    const releaseLock = acquireBackupFileLock(backupDir);
+    try {
+        validateBackupSpace(db, backupDir, options);
 
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const filename = options.filename || `sqlite_backup_${timestamp}.sqlite`;
-    const targetPath = path.join(backupDir, filename);
-    const tempPath = path.join(backupDir, `${filename}.tmp`);
+        const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const uniqueSuffix = crypto.randomBytes(2).toString("hex");
+        const filename = options.filename || `sqlite_backup_${timestamp}_${uniqueSuffix}.sqlite`;
+        const targetPath = path.join(backupDir, filename);
+        const tempPath = path.join(backupDir, `${filename}.tmp`);
 
-    cleanupBackupFiles([tempPath]);
+        cleanupBackupFiles([tempPath]);
 
-    await executeNativeBackup(db, tempPath, targetPath);
+        await executeNativeBackup(db, tempPath, targetPath);
 
-    const { verified, quickCheckOutput } = verifyBackupIntegrity(tempPath);
-    if (!verified) {
-        cleanupBackupFiles([tempPath, targetPath]);
-        throw new Error(`ไฟล์สำรองข้อมูลไม่ผ่านการตรวจสอบความสมบูรณ์ (Quick Check Failed): ${JSON.stringify(quickCheckOutput)}`);
+        const { verified, quickCheckOutput } = verifyBackupIntegrity(tempPath);
+        if (!verified) {
+            cleanupBackupFiles([tempPath, targetPath]);
+            throw new Error(`ไฟล์สำรองข้อมูลไม่ผ่านการตรวจสอบความสมบูรณ์ (Quick Check Failed): ${JSON.stringify(quickCheckOutput)}`);
+        }
+
+        const sha256 = await computeFileSha256(tempPath);
+
+        // Atomically promote temporary backup to targetPath
+        fs.renameSync(tempPath, targetPath);
+
+        const stat = fs.statSync(targetPath);
+        const durationMs = Date.now() - startTime;
+
+        // Apply rotation to keep storage bounded (default: 2 sets)
+        const maxBackups = options.maxBackups || DEFAULT_MAX_BACKUPS;
+        rotateBackups(backupDir, maxBackups);
+
+        return {
+            ok: true,
+            verified: true,
+            path: targetPath,
+            filename,
+            sizeBytes: stat.size,
+            sizeMb: Number.parseFloat((stat.size / (1024 * 1024)).toFixed(2)),
+            sha256,
+            durationMs,
+            timestamp
+        };
+    } finally {
+        releaseLock();
+    }
+}
+
+async function createBackup(db, options = {}) {
+    if (!db) throw new TypeError("createBackup requires an active database");
+
+    const backupDir = resolveBackupDir(options.backupDir);
+    const lockKey = backupDir;
+    const previous = inFlightBackups.get(lockKey);
+    if (previous) {
+        return previous;
     }
 
-    const sha256 = await computeFileSha256(tempPath);
-
-    // Atomically promote temporary backup to targetPath
-    fs.renameSync(tempPath, targetPath);
-
-    const stat = fs.statSync(targetPath);
-    const durationMs = Date.now() - startTime;
-
-    // Apply rotation to keep storage bounded (default: 2 sets)
-    const maxBackups = options.maxBackups || DEFAULT_MAX_BACKUPS;
-    rotateBackups(backupDir, maxBackups);
-
-    return {
-        ok: true,
-        verified: true,
-        path: targetPath,
-        filename,
-        sizeBytes: stat.size,
-        sizeMb: Number.parseFloat((stat.size / (1024 * 1024)).toFixed(2)),
-        sha256,
-        durationMs,
-        timestamp
-    };
+    const backupPromise = _executeCreateBackup(db, backupDir, options).finally(() => {
+        if (inFlightBackups.get(lockKey) === backupPromise) {
+            inFlightBackups.delete(lockKey);
+        }
+    });
+    inFlightBackups.set(lockKey, backupPromise);
+    return backupPromise;
 }
 
 function rotateBackups(backupDir, maxToKeep = DEFAULT_MAX_BACKUPS) {

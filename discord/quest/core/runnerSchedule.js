@@ -10,9 +10,39 @@ const TRANSIENT_RETRY_DELAYS_MS = Object.freeze([
     30 * 60 * 1000
 ]);
 
+const ONE_SHOT_TRANSIENT_DELAYS_MS = Object.freeze([8_000, 15_000]);
+
 function transientRetryDelayMs(attempt = 0) {
     const index = Math.max(0, Math.min(TRANSIENT_RETRY_DELAYS_MS.length - 1, attempt));
     return TRANSIENT_RETRY_DELAYS_MS[index];
+}
+
+async function runOneShotRoundWithTransientRetry({
+    runRound,
+    isTransientError,
+    username,
+    addLog,
+    render,
+    sleep,
+    signal,
+    delaysMs = ONE_SHOT_TRANSIENT_DELAYS_MS
+}) {
+    let attempt = 0;
+    while (!signal?.aborted) {
+        try {
+            return await runRound();
+        } catch (error) {
+            if (!isTransientError(error) || attempt >= delaysMs.length || signal?.aborted) {
+                throw error;
+            }
+            const delayMs = delaysMs[attempt];
+            attempt += 1;
+            addLog?.(`🌐 ${username}: NETWORK RETRY (${attempt}/${delaysMs.length}) — อีก ${Math.round(delayMs / 1000)} วินาที`);
+            await render?.();
+            await sleep(delayMs, signal);
+        }
+    }
+    throw new Error('aborted');
 }
 
 function zonedParts(date, timeZone) {
@@ -119,7 +149,9 @@ module.exports = {
     SCHEDULE_HOURS,
     RECHECK_COUNT,
     RECHECK_INTERVAL_MS,
+    ONE_SHOT_TRANSIENT_DELAYS_MS,
     transientRetryDelayMs,
+    runOneShotRoundWithTransientRetry,
     nextDailyTime,
     addScheduleJitter,
     nextScheduledCheck,

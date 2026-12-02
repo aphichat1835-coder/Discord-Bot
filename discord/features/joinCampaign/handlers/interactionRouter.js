@@ -5,7 +5,13 @@ const emoji = require("../ui/emojis");
 const { isOwner } = require("./commandHandler");
 const { getMode } = require("../modes/modeRegistry");
 const { buildBaseSetupModal, buildStartOptionsModal, CUSTOM_IDS } = require("../ui/modals");
-const { IDS: PANEL_IDS, buildLauncherPanelPayload, buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
+const {
+    IDS: PANEL_IDS,
+    buildLauncherPanelPayload,
+    buildPanelPayload,
+    resolveMessageBannerOptions,
+    editMessageWithBannerPayload
+} = require("../ui/panelBuilder");
 const { IDS: CONFIRM_IDS, buildConfirmActionRow } = require("../ui/confirmationBuilder");
 const { handleModalSubmit } = require("./modalSubmitHandler");
 const joinCampaignService = require("../services/joinCampaignService");
@@ -89,16 +95,20 @@ async function _restoreLauncherAfterSaveFailure(interaction, repository, existin
     if ((latestPanel?.mode ?? null) !== (existingPanel?.mode ?? null)) return;
 
     const fallbackMode = getMode(existingPanel?.mode);
+    const bannerOpts = resolveMessageBannerOptions(interaction.message);
     const restorePayload = buildLauncherPanelPayload({
         mode: fallbackMode,
-        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+        ...bannerOpts
     });
     if (typeof interaction.editReply === "function") {
         await interaction.editReply(restorePayload).catch(() => {});
         return;
     }
     if (typeof interaction.message?.edit === "function") {
-        await interaction.message.edit(restorePayload).catch(() => {});
+        await editMessageWithBannerPayload(interaction.message, opts => buildLauncherPanelPayload({
+            mode: fallbackMode,
+            ...opts
+        })).catch(() => {});
     }
 }
 
@@ -132,7 +142,7 @@ async function _handleModeSelect(interaction, repository) {
 
     const payload = buildLauncherPanelPayload({
         mode,
-        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+        ...resolveMessageBannerOptions(interaction.message)
     });
     if (typeof interaction.update === "function") {
         await interaction.update(payload);
@@ -229,7 +239,7 @@ function _resolveActiveRunningPanel(repository, channelId, jobId, expectedMessag
     return _isStoredJobStillRunning(repository, targetJobId) ? { panel, targetJobId } : null;
 }
 
-function _buildRunningPanelEditPayload(client, panel, message, requestedAmount) {
+function _buildRunningPanelEditPayload(client, panel, requestedAmount, bannerOpts) {
     const mode = getMode(panel.mode);
     const targetGuild = client.guilds.cache.get(panel.targetGuildId);
     const sourceGuild = panel.sourceGuildId ? client.guilds.cache.get(panel.sourceGuildId) : null;
@@ -245,7 +255,7 @@ function _buildRunningPanelEditPayload(client, panel, message, requestedAmount) 
         },
         sourceGuildName: sourceGuild?.name || null,
         targetGuildName: targetGuild?.name || panel.targetGuildId,
-        allowAttachmentReference: hasMessageBannerAttachment(message)
+        ...bannerOpts
     });
 }
 
@@ -261,8 +271,10 @@ async function _updateMainPanelRunningState(client, repository, channelId, reque
         const latest = _resolveActiveRunningPanel(repository, channelId, initial.targetJobId, initial.panel.messageId);
         if (!latest) return;
 
-        const payload = _buildRunningPanelEditPayload(client, latest.panel, message, requestedAmount);
-        await message.edit(payload).catch(() => {});
+        await editMessageWithBannerPayload(
+            message,
+            bannerOpts => _buildRunningPanelEditPayload(client, latest.panel, requestedAmount, bannerOpts)
+        ).catch(() => {});
     } catch (_) {
         // Non-critical background message edit failure; panel refreshes on next worker update
     }

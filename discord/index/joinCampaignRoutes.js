@@ -105,6 +105,19 @@ function registerJoinCampaignRoutes({ app, express, client, checkAuth }) {
         }
     });
 
+    app.get("/api/join-campaign/snapshot", (req, res) => {
+        if (!checkAuth(req, res)) return;
+        try {
+            const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 15));
+            const status = joinCampaign.getJoinCampaignStatus();
+            const history = joinCampaign.listRecentCampaigns({ limit });
+            const metrics = joinCampaign.getCampaignMetrics();
+            res.json({ success: true, status, history, metrics });
+        } catch (e) {
+            res.status(500).json({ success: false, error: e.message });
+        }
+    });
+
     return true;
 }
 

@@ -22,6 +22,7 @@ const { PermissionFlagsBits } = require("discord.js");
 const { MessageActionRow, MessageButton, MessageEmbed } = require("../../core/discordBuilders");
 
 const { sanitizeLogText } = require("./safeLogger");
+const { sharedHttpsAgent } = require("../../core/httpPool");
 const {
     sleep,
     parseRetryAfterMs,
@@ -261,6 +262,7 @@ function requestDiscordApi(endpointPath, options = {}) {
             protocol: "https:",
             hostname: "discord.com",
             port: 443,
+            agent: sharedHttpsAgent,
             method: options.method || "GET",
             path: `/api/v10${endpointPath}`,
             headers,

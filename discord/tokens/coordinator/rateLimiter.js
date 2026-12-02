@@ -249,9 +249,12 @@ async function _acquireRateLimitSlot(coordinator, tokenHash, options = {}) {
 }
 
 function _extractHeaderRetryAfter(err) {
-    const headerVal = err?.response?.headers?.get?.('retry-after') ||
-        err?.headers?.['retry-after'] ||
-        err?.headers?.['Retry-After'];
+    const headers = err?.response?.headers || err?.headers;
+    if (!headers) return null;
+    const readHeader = (name) => (typeof headers.get === 'function'
+        ? (headers.get(name) ?? headers.get(name.toLowerCase()))
+        : (headers[name] ?? headers[name.toLowerCase()]));
+    const headerVal = readHeader('Retry-After') ?? readHeader('X-RateLimit-Reset-After');
     if (headerVal === undefined || headerVal === null) {
         return null;
     }
@@ -260,12 +263,15 @@ function _extractHeaderRetryAfter(err) {
 }
 
 function _extractBodyRetryAfter(err) {
+    if (typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0) {
+        return err.retryAfterMs / 1000;
+    }
     if (typeof err?.retryAfter === 'number' && Number.isFinite(err.retryAfter) && err.retryAfter >= 0) {
         return err.retryAfter / 1000;
     }
-    const rawSec = err?.retry_after ?? err?.rawError?.retry_after;
+    const rawSec = err?.retry_after ?? err?.data?.retry_after ?? err?.rawError?.retry_after;
     if (typeof rawSec === 'number' && Number.isFinite(rawSec) && rawSec >= 0) {
-        return rawSec >= 20 ? rawSec / 1000 : rawSec;
+        return rawSec > 100 ? rawSec / 1000 : rawSec;
     }
     return null;
 }

@@ -203,7 +203,7 @@ function checkLinkFilter(message, protConfig) {
     const blocked = urlMatches.filter(url => {
         try {
             const hostname = new URL(url).hostname.toLowerCase();
-            if (!v.allowedDomains?.length) return false;
+            if (!v.allowedDomains?.length) return v.blockAllLinks === true;
             return !v.allowedDomains.some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
         } catch {
             return false;

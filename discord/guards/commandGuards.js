@@ -159,7 +159,78 @@ function isVoicePanelControl(customId, ids, prefixes) {
         ids.BTN_STOP_ALL
     ].includes(customId) ||
         customId.startsWith(prefixes.STATUS_STOP) ||
+        customId.startsWith(prefixes.STATUS_RECONNECT) ||
         customId.startsWith(prefixes.STATUS_PAGE);
+}
+
+/**
+ * Returns true when Discord rejected an interaction because its 3-second ack token expired (10062).
+ */
+function isExpiredInteractionError(err) {
+    if (!err) return false;
+    const code = Number(err?.code ?? err?.rawError?.code);
+    if (code === 10062) return true;
+    return /Unknown interaction/i.test(String(err?.message || ""));
+}
+
+/**
+ * Builds the webhook event payload for interaction failures, routing 10062 expirations to LOG.
+ */
+function buildInteractionFailureWebhookEvent({
+    err,
+    interaction,
+    targetLabel,
+    targetFieldName = "คำสั่ง / ID",
+    errorCode,
+    title,
+    expiredCode,
+    expiredTitle,
+    dedupePrefix,
+    action,
+    extraContext = {}
+}) {
+    const expired = isExpiredInteractionError(err);
+    const context = {
+        [targetFieldName]: targetLabel,
+        "ผู้ใช้งาน": interaction?.user?.tag || interaction?.user?.id || "unknown",
+        "เซิร์ฟเวอร์": interaction?.guild?.name || interaction?.guildId || "DM",
+        "รหัส": String(err?.code ?? err?.rawError?.code ?? (err?.name || "command_error")),
+        ...extraContext
+    };
+
+    if (expired) {
+        return {
+            expired: true,
+            payload: {
+                target: "LOG",
+                severity: "WARNING",
+                category: "COMMAND",
+                code: expiredCode,
+                title: expiredTitle,
+                description: "Discord Interaction หมดอายุเกิน 3 วินาทีก่อนระบบตอบรับ (มักเกิดระหว่าง Gateway กำลังเชื่อมต่อใหม่หรือโหลดสูง)",
+                context,
+                dedupeKey: `${dedupePrefix}-expired:${targetLabel}`,
+                dedupeMs: 5 * 60 * 1000
+            }
+        };
+    }
+
+    return {
+        expired: false,
+        payload: {
+            target: "ALERT",
+            severity: "ERROR",
+            category: "COMMAND",
+            code: errorCode,
+            state: "OPEN",
+            title,
+            description: `\`\`\`\n${err?.message || "unknown"}\n\`\`\``,
+            ...(action ? { action } : {}),
+            context,
+            dedupeKey: `${dedupePrefix}-err:${targetLabel}:${err?.message || ""}`,
+            dedupeMs: 2 * 60 * 1000
+        }
+    };
 }
 
 module.exports = {
@@ -174,5 +245,7 @@ module.exports = {
     safeDefer,
     markCommandAccepted,
     sanitizeUserMessage,
-    isVoicePanelControl
+    isVoicePanelControl,
+    isExpiredInteractionError,
+    buildInteractionFailureWebhookEvent
 };

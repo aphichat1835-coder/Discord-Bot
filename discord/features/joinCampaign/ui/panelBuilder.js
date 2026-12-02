@@ -40,18 +40,59 @@ function _attachmentsContainBanner(attachments) {
     return false;
 }
 
+function _isBannerImageUrl(imageUrl) {
+    if (typeof imageUrl !== "string" || !imageUrl) return false;
+    if (imageUrl === `attachment://${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`) return true;
+    try {
+        const parsed = new URL(imageUrl);
+        return parsed.pathname.endsWith(`/${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`);
+    } catch {
+        return false;
+    }
+}
+
 function hasMessageBannerAttachment(message, fallback = true) {
     if (!message) return Boolean(fallback);
-    if (message.attachments != null) {
-        return _attachmentsContainBanner(message.attachments);
+    if (message.attachments != null && _attachmentsContainBanner(message.attachments)) {
+        return true;
     }
     if (Array.isArray(message.embeds) && message.embeds.length > 0) {
         const imageUrl = message.embeds[0]?.image?.url || message.embeds[0]?.data?.image?.url || null;
-        if (imageUrl) {
-            return imageUrl === `attachment://${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`;
+        if (_isBannerImageUrl(imageUrl)) {
+            return true;
         }
     }
+    if (message.attachments != null || Array.isArray(message.embeds)) {
+        return false;
+    }
     return Boolean(fallback);
+}
+
+/**
+ * Resolves banner attachment options for message edits/updates so Discord binds attachment:// inside the embed.
+ */
+function resolveMessageBannerOptions(message, fallback = true) {
+    const hasBanner = hasMessageBannerAttachment(message, fallback) && Boolean(getJoinPanelBannerPath());
+    return {
+        includeFiles: hasBanner,
+        allowAttachmentReference: hasBanner
+    };
+}
+
+/**
+ * Edits an existing panel message with banner attachment re-bound to the embed, falling back on 50013.
+ */
+async function editMessageWithBannerPayload(message, buildPayload, fallback = true) {
+    const initialOptions = resolveMessageBannerOptions(message, fallback);
+    try {
+        return await message.edit(buildPayload(initialOptions));
+    } catch (err) {
+        const isMissingPerm = Number(err?.code) === 50013 || /missing permissions/i.test(String(err?.message || ""));
+        if (initialOptions.includeFiles && isMissingPerm) {
+            return message.edit(buildPayload({ includeFiles: false, allowAttachmentReference: false }));
+        }
+        throw err;
+    }
 }
 
 function getJoinPanelBannerPath() {
@@ -265,7 +306,7 @@ async function syncFinishedPanelMessage({ client, panel, job, mode, readyCount, 
     if (!message) return;
 
     const cachedSource = panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null;
-    const payload = buildPanelPayload({
+    await editMessageWithBannerPayload(message, bannerOpts => buildPanelPayload({
         mode,
         panelState: {
             ...panel,
@@ -277,9 +318,8 @@ async function syncFinishedPanelMessage({ client, panel, job, mode, readyCount, 
         liveJob,
         sourceGuildName: job.sourceGuildName || cachedSource || null,
         targetGuildName,
-        allowAttachmentReference: hasMessageBannerAttachment(message)
-    });
-    await message.edit(payload).catch(() => {});
+        ...bannerOpts
+    })).catch(() => {});
 }
 
 module.exports = {
@@ -287,6 +327,8 @@ module.exports = {
     JOIN_PANEL_BANNER_ATTACHMENT_NAME,
     getJoinPanelBannerPath,
     hasMessageBannerAttachment,
+    resolveMessageBannerOptions,
+    editMessageWithBannerPayload,
     buildLauncherPanelPayload,
     buildPanelPayload,
     findPanelForJob,

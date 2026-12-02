@@ -3,10 +3,37 @@
 const { getDatabase } = require("../connection");
 const { getPolicy } = require("./cachePolicy");
 const { canWrite } = require("../maintenance/writePolicy");
+const { StatementCache } = require("../utils/statementCache");
+
+const SQL = {
+    TOUCH: "UPDATE cache_entries SET last_accessed_at = ? WHERE namespace = ? AND cache_key = ?",
+    GET: "SELECT payload_json, expires_at FROM cache_entries WHERE namespace = ? AND cache_key = ?",
+    SET: `INSERT INTO cache_entries (
+        namespace, cache_key, payload_json, content_type, version,
+        created_at, updated_at, expires_at, last_accessed_at, size_bytes
+    ) VALUES (?, ?, ?, 'application/json', ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(namespace, cache_key) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at,
+        expires_at = excluded.expires_at,
+        last_accessed_at = excluded.last_accessed_at,
+        size_bytes = excluded.size_bytes`,
+    EVICT_LRU: `DELETE FROM cache_entries
+        WHERE (namespace, cache_key) IN (
+            SELECT namespace, cache_key FROM cache_entries
+            WHERE namespace = ?
+            ORDER BY last_accessed_at ASC, created_at ASC, rowid ASC
+            LIMIT ?
+        )`,
+    COUNT_NS: "SELECT COUNT(*) AS cnt FROM cache_entries WHERE namespace = ?",
+    LIST_NS: "SELECT DISTINCT namespace FROM cache_entries",
+    DELETE: "DELETE FROM cache_entries WHERE namespace = ? AND cache_key = ?"
+};
 
 class CacheManager {
     constructor(db = null) {
         this._db = db;
+        this._stmts = new StatementCache();
         this.inFlight = new Map(); // stampede protection map
         this.touchBuffer = new Map(); // key: "namespace:cacheKey" -> timestamp
         this.touchFlushInterval = null;
@@ -15,6 +42,10 @@ class CacheManager {
 
     get db() {
         return this._db || getDatabase();
+    }
+
+    _stmt(sql) {
+        return this._stmts.prepare(this.db, sql);
     }
 
     startTouchFlusher(intervalMs = 30000) {
@@ -41,11 +72,7 @@ class CacheManager {
         this.touchBuffer.clear();
 
         try {
-            const stmt = this.db.prepare(`
-                UPDATE cache_entries
-                SET last_accessed_at = ?
-                WHERE namespace = ? AND cache_key = ?
-            `);
+            const stmt = this._stmt(SQL.TOUCH);
 
             const updateTx = this.db.transaction(() => {
                 for (const [compositeKey, ts] of entries) {
@@ -71,10 +98,7 @@ class CacheManager {
     }
 
     get(namespace, cacheKey, now = Date.now()) {
-        const row = this.db.prepare(`
-            SELECT payload_json, expires_at FROM cache_entries
-            WHERE namespace = ? AND cache_key = ?
-        `).get(namespace, cacheKey);
+        const row = this._stmt(SQL.GET).get(namespace, cacheKey);
 
         if (!row) return null;
 
@@ -105,18 +129,7 @@ class CacheManager {
         const payloadJson = JSON.stringify(value);
         const sizeBytes = Buffer.byteLength(payloadJson, "utf8");
 
-        const stmt = this.db.prepare(`
-            INSERT INTO cache_entries (
-                namespace, cache_key, payload_json, content_type, version,
-                created_at, updated_at, expires_at, last_accessed_at, size_bytes
-            ) VALUES (?, ?, ?, 'application/json', ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(namespace, cache_key) DO UPDATE SET
-                payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at,
-                expires_at = excluded.expires_at,
-                last_accessed_at = excluded.last_accessed_at,
-                size_bytes = excluded.size_bytes
-        `);
+        const stmt = this._stmt(SQL.SET);
 
         stmt.run(
             namespace,
@@ -139,16 +152,7 @@ class CacheManager {
     evictLru(namespace, count = 1) {
         if (count <= 0) return 0;
         this.flushTouches();
-        const stmt = this.db.prepare(`
-            DELETE FROM cache_entries
-            WHERE (namespace, cache_key) IN (
-                SELECT namespace, cache_key FROM cache_entries
-                WHERE namespace = ?
-                ORDER BY last_accessed_at ASC, created_at ASC, rowid ASC
-                LIMIT ?
-            )
-        `);
-        const info = stmt.run(namespace, count);
+        const info = this._stmt(SQL.EVICT_LRU).run(namespace, count);
         return info.changes;
     }
 
@@ -157,9 +161,7 @@ class CacheManager {
         const maxRows = policy.maxRows;
         if (!maxRows || maxRows <= 0) return 0;
 
-        const countRow = this.db.prepare(`
-            SELECT COUNT(*) AS cnt FROM cache_entries WHERE namespace = ?
-        `).get(namespace);
+        const countRow = this._stmt(SQL.COUNT_NS).get(namespace);
         const currentCount = countRow ? countRow.cnt : 0;
 
         if (currentCount > maxRows) {
@@ -172,9 +174,9 @@ class CacheManager {
     evictAllLru(targetRatio = 0.2) {
         let totalEvicted = 0;
         try {
-            const namespaces = this.db.prepare("SELECT DISTINCT namespace FROM cache_entries").all();
+            const namespaces = this._stmt(SQL.LIST_NS).all();
             for (const { namespace } of namespaces) {
-                const countRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM cache_entries WHERE namespace = ?").get(namespace);
+                const countRow = this._stmt(SQL.COUNT_NS).get(namespace);
                 const cnt = countRow ? countRow.cnt : 0;
                 if (cnt >= 3) {
                     const toEvict = Math.max(1, Math.floor(cnt * targetRatio));
@@ -188,11 +190,7 @@ class CacheManager {
     }
 
     delete(namespace, cacheKey) {
-        const stmt = this.db.prepare(`
-            DELETE FROM cache_entries
-            WHERE namespace = ? AND cache_key = ?
-        `);
-        const info = stmt.run(namespace, cacheKey);
+        const info = this._stmt(SQL.DELETE).run(namespace, cacheKey);
         this.touchBuffer.delete(`${namespace}:${cacheKey}`);
         return info.changes > 0;
     }

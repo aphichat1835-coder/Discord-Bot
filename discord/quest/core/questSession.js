@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { buildUserHeaders } = require('./clientProfile');
-const { fetchWithRetry } = require('../utils/httpRetry');
+const { fetchWithRetry, parseRetryAfterFromHeadersAndData } = require('../utils/httpRetry');
 const { abortableDelay, abortFailure } = require('../utils/abortableDelay');
 const tokenCoordinator = require('../../tokens/tokenCoordinator');
 
@@ -11,12 +11,17 @@ const QUEST_LIST_PATHS = ['/quests/@me', '/users/@me/quests'];
 const FATAL_FORBIDDEN_PATHS = new Set(['/users/@me', ...QUEST_LIST_PATHS]);
 
 class DiscordApiError extends Error {
-    constructor(status, path, data) {
+    constructor(status, path, data, { headers = null, retryAfterMs = null } = {}) {
         super(`Discord API ${status} at ${path}`);
         this.name = 'DiscordApiError';
         this.status = status;
         this.path = path;
         this.data = data;
+        this.headers = headers;
+        this.retryAfterMs = retryAfterMs;
+        this.retry_after = (data && typeof data.retry_after === 'number' && Number.isFinite(data.retry_after))
+            ? data.retry_after
+            : null;
         this.fatalAuth = status === 401 || (status === 403 && FATAL_FORBIDDEN_PATHS.has(path));
     }
 }
@@ -32,13 +37,61 @@ function isFatalAuthError(error) {
     return error?.fatalAuth === true || error?.code === 'TOKEN_QUARANTINED';
 }
 
+const TRANSIENT_NETWORK_CODES = new Set([
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'EAI_AGAIN',
+    'ENOTFOUND',
+    'ECONNREFUSED',
+    'EPIPE',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_SOCKET',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_BODY_TIMEOUT',
+    'ABORT_ERR'
+]);
+
+function isTransientNetworkError(error) {
+    if (!error || error.message === 'aborted' || isFatalAuthError(error)) return false;
+    if (error instanceof DiscordApiError) {
+        return error.status === 429 || error.status >= 500;
+    }
+    const status = Number(error?.status || 0);
+    if (status === 429 || status >= 500) return true;
+    const code = String(error?.code || error?.cause?.code || '').toUpperCase();
+    if (TRANSIENT_NETWORK_CODES.has(code)) return true;
+    const msg = String(error?.message || '');
+    return /ECONNRESET|ETIMEDOUT|socket disconnected|network timeout|TLS|fetch failed/i.test(msg);
+}
+
+function classifyQuestStartupFetchError(index, error, emojis = {}) {
+    const errorEmoji = emojis?.red_card || emojis?.error || '❌';
+    const warnEmoji = emojis?.warning || '⚠️';
+    if (isFatalAuthError(error) || Number(error?.status) === 401 || Number(error?.status) === 403) {
+        return {
+            line: `${errorEmoji} Token ลำดับที่ ${index + 1} ไม่ถูกต้องหรือหมดอายุ`,
+            statusText: 'Token ไม่ถูกต้อง/หมดอายุ'
+        };
+    }
+    if (isTransientNetworkError(error)) {
+        return {
+            line: `${warnEmoji} บัญชีลำดับที่ ${index + 1} เชื่อมต่อ Discord ไม่สำเร็จชั่วคราว (กรุณาลองใหม่)`,
+            statusText: 'เชื่อมต่อเครือข่ายไม่สำเร็จชั่วคราว'
+        };
+    }
+    return {
+        line: `${warnEmoji} ตรวจสอบบัญชีลำดับที่ ${index + 1} ไม่สำเร็จ: ${error?.message || 'ไม่ทราบสาเหตุ'}`,
+        statusText: `ตรวจสอบไม่สำเร็จ: ${error?.message || 'ไม่ทราบสาเหตุ'}`
+    };
+}
+
 function sleep(ms, signal) {
     return abortableDelay(ms, signal);
 }
 
 async function discordFetch(token, path, options = {}, policy = {}) {
+    const { headers = {}, ...requestOptions } = options;
     return tokenCoordinator.executeWithToken(token, 'questRunner', async () => {
-        const { headers = {}, ...requestOptions } = options;
         const method = String(requestOptions.method ?? 'GET').toUpperCase();
         const requestPolicy = method === 'POST'
             ? { ...policy, retryRateLimits: false }
@@ -54,10 +107,11 @@ async function discordFetch(token, path, options = {}, policy = {}) {
         let data;
         try { data = JSON.parse(text); } catch { data = text; }
         if (!res.ok) {
-            throw new DiscordApiError(res.status, path, data);
+            const retryAfterMs = parseRetryAfterFromHeadersAndData(res.headers, data);
+            throw new DiscordApiError(res.status, path, data, { headers: res.headers, retryAfterMs });
         }
         return data;
-    });
+    }, { signal: requestOptions.signal });
 }
 
 const VIDEO_EVENTS  = new Set(['WATCH_VIDEO', 'WATCH_VIDEO_ON_MOBILE']);
@@ -329,7 +383,10 @@ async function fetchQuests(token, signal) {
             }));
         } catch (error) {
             lastError = error;
-            if (isFatalAuthError(error)) throw error;
+            const canFallbackNotFound = error instanceof DiscordApiError && error.status === 404;
+            if (isFatalAuthError(error) || !canFallbackNotFound) {
+                throw error;
+            }
         }
     }
     throw lastError || new QuestCompatibilityError('Failed to fetch Discord quests');
@@ -645,5 +702,7 @@ module.exports = {
     restoreUserStatus,
     DiscordApiError,
     QuestCompatibilityError,
-    isFatalAuthError
+    isFatalAuthError,
+    isTransientNetworkError,
+    classifyQuestStartupFetchError
 };

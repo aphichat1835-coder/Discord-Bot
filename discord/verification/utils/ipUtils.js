@@ -28,9 +28,11 @@ const DEFAULT_IP_LOOKUP_API_BASE_URL = 'https://api.ipapi.is';
 const DEFAULT_IP_LOOKUP_FALLBACK_URL = 'https://ipapi.co/{ip}/json/';
 const DEFAULT_IP_LOOKUP_HOSTS = Object.freeze(['api.ipapi.is', 'ipapi.co', 'geoip.maxmind.com']);
 const lookupCache = new Map();
+const inFlightLookups = new Map();
 const lookupCircuit = {
     failures: 0,
     openUntil: 0,
+    halfOpenProbeInFlight: false,
     lastError: null
 };
 
@@ -1189,17 +1191,21 @@ function makeLookupCircuitOpenInfo(ip) {
 }
 
 function isLookupCircuitOpen(now = Date.now()) {
-    return lookupCircuit.openUntil > now;
+    if (lookupCircuit.openUntil <= 0) return false;
+    if (lookupCircuit.openUntil > now) return true;
+    return lookupCircuit.halfOpenProbeInFlight === true;
 }
 
 function recordLookupSuccess() {
     lookupCircuit.failures = 0;
     lookupCircuit.openUntil = 0;
+    lookupCircuit.halfOpenProbeInFlight = false;
     lookupCircuit.lastError = null;
 }
 
 function recordLookupFailure(err) {
     lookupCircuit.failures += 1;
+    lookupCircuit.halfOpenProbeInFlight = false;
     lookupCircuit.lastError = String(err?.message || err?.name || 'lookup_failed').slice(0, 200);
 
     if (lookupCircuit.failures >= IP_LOOKUP_CIRCUIT_FAIL_THRESHOLD) {
@@ -1290,6 +1296,10 @@ function getCachedLookup(ip) {
         lookupCache.delete(key);
         return null;
     }
+
+    // Refresh insertion order for true LRU eviction
+    lookupCache.delete(key);
+    lookupCache.set(key, cached);
 
     return {
         ...cached.value,
@@ -1383,17 +1393,39 @@ async function lookupIP(ip) {
         return makeLookupCircuitOpenInfo(ip);
     }
 
-    let lookup;
-    try {
-        lookup = await lookupAcrossProviders(ip);
-        recordLookupSuccess();
-    } catch (err) {
-        recordLookupFailure(err);
-        throw err;
+    const cacheKey = getCacheKey(ip);
+    const existingInFlight = inFlightLookups.get(cacheKey);
+    if (existingInFlight) {
+        return existingInFlight;
     }
 
-    setCachedLookup(ip, lookup);
-    return lookup;
+    const isHalfOpenProbe = lookupCircuit.openUntil > 0 && lookupCircuit.openUntil <= Date.now();
+    if (isHalfOpenProbe) {
+        lookupCircuit.halfOpenProbeInFlight = true;
+    }
+
+    const lookupPromise = (async () => {
+        let lookup;
+        try {
+            lookup = await lookupAcrossProviders(ip);
+            recordLookupSuccess();
+        } catch (err) {
+            recordLookupFailure(err);
+            throw err;
+        }
+        setCachedLookup(ip, lookup);
+        return lookup;
+    })().finally(() => {
+        if (inFlightLookups.get(cacheKey) === lookupPromise) {
+            inFlightLookups.delete(cacheKey);
+        }
+        if (isHalfOpenProbe) {
+            lookupCircuit.halfOpenProbeInFlight = false;
+        }
+    });
+
+    inFlightLookups.set(cacheKey, lookupPromise);
+    return lookupPromise;
 }
 
 function includesNetworkKeyword(...values) {
