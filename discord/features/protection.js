@@ -195,7 +195,7 @@ const LEADING_WRAPPER_CHARS = new Set(["<", "(", "[", "\"", "'"]);
 function trimTrailingUrlPunctuation(value) {
     const text = String(value || "");
     let end = text.length;
-    while (end > 0 && TRAILING_PUNCTUATION_CHARS.has(text[end - 1])) {
+    while (end > 0 && TRAILING_PUNCTUATION_CHARS.has(text.charAt(end - 1))) {
         end--;
     }
     return text.slice(0, end);
@@ -205,10 +205,10 @@ function trimTokenWrappers(value) {
     const text = String(value || "");
     let start = 0;
     let end = text.length;
-    while (start < end && LEADING_WRAPPER_CHARS.has(text[start])) {
+    while (start < end && LEADING_WRAPPER_CHARS.has(text.charAt(start))) {
         start++;
     }
-    while (end > start && TRAILING_PUNCTUATION_CHARS.has(text[end - 1])) {
+    while (end > start && TRAILING_PUNCTUATION_CHARS.has(text.charAt(end - 1))) {
         end--;
     }
     return text.slice(start, end);

@@ -89,9 +89,12 @@ function isValidBackupLockFilename(filePath) {
 }
 
 function resolveCanonicalBackupDir(backupDir) {
-    const resolvedDir = path.resolve(backupDir);
+    if (typeof backupDir !== "string" || !backupDir.trim() || backupDir.includes("\0")) {
+        throw new Error("Invalid backup directory");
+    }
+    const resolvedDir = path.resolve(backupDir); // nosemgrep -- backupDir validated as non-empty string without null bytes.
     try {
-        return fs.realpathSync(resolvedDir);
+        return fs.realpathSync(resolvedDir); // nosemgrep -- canonicalizes validated internal backupDir before deriving lock paths.
     } catch {
         return resolvedDir;
     }
