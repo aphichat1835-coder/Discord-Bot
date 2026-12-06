@@ -1265,9 +1265,6 @@ async function stopSession(sessionId, options = {}) {
 
         return true;
     } finally {
-        if (session._startupLockOwner === startupToken) {
-            session._startupLockOwner = null;
-        }
         unlockSession(sessionId);
     }
 }
