@@ -31,6 +31,7 @@ const DEFAULT_CONFIG = {
     linkFilter: {
         enabled: false,
         blockInvites: true,
+        blockAllLinks: false,
         allowedDomains: []
     }
 };
@@ -99,6 +100,7 @@ function normalizeProtectionConfig(value = {}) {
         linkFilter: {
             enabled: booleanValue(merged.linkFilter?.enabled, DEFAULT_CONFIG.linkFilter.enabled),
             blockInvites: booleanValue(merged.linkFilter?.blockInvites, DEFAULT_CONFIG.linkFilter.blockInvites),
+            blockAllLinks: booleanValue(merged.linkFilter?.blockAllLinks, DEFAULT_CONFIG.linkFilter.blockAllLinks),
             allowedDomains: normalizeAllowedDomains(merged.linkFilter?.allowedDomains)
         }
     };

@@ -100,7 +100,6 @@ function stopAllNaturalTimers() {
     }
 
     naturalTimers.clear();
-    naturalRunning.clear();
     console.log("[NATURAL] ⏹️ All timers stopped.");
 }
 

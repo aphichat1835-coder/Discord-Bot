@@ -92,6 +92,24 @@ async function syncAffectedPanels(interaction, deps) {
     await deps.updateAllPanels?.();
 }
 
+async function stopSessionWithBusyRetry(voiceWorker, sessionId, stopOptions) {
+    const maxAttempts = 4;
+    const retryDelayMs = 150;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const wasLockedBefore = Boolean(sessionManager.isSessionLocked?.(sessionId));
+        const stopped = await voiceWorker.stopSession(sessionId, stopOptions);
+        if (stopped) return true;
+
+        const stillExists = Boolean(sessionManager.getSession?.(sessionId));
+        const isLockedAfter = Boolean(sessionManager.isSessionLocked?.(sessionId));
+        if (!stillExists || (!wasLockedBefore && !isLockedAfter) || attempt === maxAttempts) {
+            return false;
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+    return false;
+}
+
 async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
@@ -107,14 +125,14 @@ async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
         });
     }
 
+    const voiceWorker = getVoiceWorker();
+    const stopOptions = {
+        stoppedBy: interaction.user.id,
+        notifyReason: "manual",
+        actorNotified: true
+    };
     const stopResults = await Promise.allSettled(
-        allSessions.map((s) =>
-            getVoiceWorker().stopSession(s.sessionId, {
-                stoppedBy: interaction.user.id,
-                notifyReason: "manual",
-                actorNotified: true
-            })
-        )
+        allSessions.map((s) => stopSessionWithBusyRetry(voiceWorker, s.sessionId, stopOptions))
     );
     let stopped = 0;
     let failed = 0;
@@ -486,11 +504,19 @@ function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failur
 
 const BATCH_LOGIN_CONCURRENCY = 2;
 
+const LEADING_CUSTOM_EMOJI_RE = /^<a?:[^:>\s]{1,64}:\d{1,25}>\s*/;
+const LEADING_UNICODE_EMOJI_RE = /^(?:\u26A0\uFE0F?|\u2139\uFE0F?|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?|[❌⛔🛑✅🔒⏳])\s*/u;
+
 function stripLeadingErrorDecoration(errorMessage) {
-    return String(errorMessage || "")
-        .replace(/^>\s*/, "")
-        .replace(/^(?:<a?:[^:>\s]+:\d+>|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[❌⛔🛑✅🔒⏳]|\u26A0\uFE0F?|\u2139\uFE0F?)+\s*/u, "")
-        .trim();
+    let text = String(errorMessage || "").replace(/^>\s*/, "");
+    for (let i = 0; i < 8; i++) {
+        const next = text
+            .replace(LEADING_CUSTOM_EMOJI_RE, "")
+            .replace(LEADING_UNICODE_EMOJI_RE, "");
+        if (next === text) break;
+        text = next;
+    }
+    return text.trim();
 }
 
 async function runSingleModalLoginEntry(token, index, fields, interaction, client, modalDeps, totalCount) {
@@ -525,8 +551,10 @@ async function runSingleModalLoginEntry(token, index, fields, interaction, clien
             }
         };
     } catch (err) {
-        const failedSessionId = err?.result?.sessionId || err?.sessionId || sessionId;
-        await cleanupFailedStart(failedSessionId, interaction);
+        const failedSessionId = err?.result?.sessionId || sessionId;
+        if (err?.code !== "SESSION_REPLACEMENT_FAILED") {
+            await cleanupFailedStart(failedSessionId, interaction);
+        }
         sessionManager.systemMetrics.increment("errors");
         const dynamicMax = Number(sessionManager.getCachedSetting?.("maxSessions", config?.limits?.maxSessions));
         const effectiveConfig = Number.isFinite(dynamicMax) && dynamicMax > 0 && dynamicMax !== config?.limits?.maxSessions
@@ -545,7 +573,7 @@ async function runSingleModalLoginEntry(token, index, fields, interaction, clien
 }
 
 async function executeBatchModalLogins(tokens, fields, interaction, client, modalDeps) {
-    const outcomes = Array(tokens.length);
+    const outcomeMap = new Map();
     let cursor = 0;
     let completed = 0;
     let okCount = 0;
@@ -569,16 +597,29 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
         }
         while (cursor < tokens.length) {
             const currentIdx = cursor++;
-            const entryResult = await runSingleModalLoginEntry(
-                tokens[currentIdx],
-                currentIdx,
-                fields,
-                interaction,
-                client,
-                modalDeps,
-                tokens.length
-            );
-            outcomes[currentIdx] = entryResult;
+            const currentToken = tokens.at(currentIdx);
+            let entryResult;
+            try {
+                entryResult = await runSingleModalLoginEntry(
+                    currentToken,
+                    currentIdx,
+                    fields,
+                    interaction,
+                    client,
+                    modalDeps,
+                    tokens.length
+                );
+            } catch (err) {
+                entryResult = {
+                    ok: false,
+                    failure: {
+                        index: currentIdx + 1,
+                        token: currentToken,
+                        reason: stripLeadingErrorDecoration(err?.message) || "เชื่อมต่อไม่สำเร็จ"
+                    }
+                };
+            }
+            outcomeMap.set(currentIdx, entryResult);
             completed++;
             if (entryResult?.ok) okCount++;
             else failCount++;
@@ -591,7 +632,8 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
     const successes = [];
     const failures = [];
     let lastStartedSession = null;
-    for (const outcome of outcomes) {
+    for (let i = 0; i < tokens.length; i++) {
+        const outcome = outcomeMap.get(i);
         if (!outcome) continue;
         if (outcome.ok) {
             successes.push(outcome.success);

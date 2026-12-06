@@ -285,4 +285,154 @@ test("restoreRecoveryVoiceConnection rejects missing connectToVoice dependency",
     );
 });
 
+test("Voice recovery & natural timer regression suite: epoch 0, ownership preservation, startup lock, lean readiness, natural guard", async () => {
+    const { VoiceConnectionStatus } = require("@discordjs/voice");
+    const lifecycleRecovery = require("../voiceWorker/lifecycleRecovery");
+    const { isSessionConnectionReady } = lifecycle._test;
+    const { naturalRunning } = require("../voiceWorker/state");
+    const { stopNaturalTimer, stopAllNaturalTimers } = require("../voiceWorker/natural");
+
+    // 1) epoch 0 is enforced when forceReconnect increments epoch while health recovery runs
+    const session = {
+        sessionId: "vc_epoch_0",
+        tokenHash: "hash-epoch-0",
+        serverId: "g-1",
+        voiceId: "v-1",
+        state: "active",
+        reconnecting: true,
+        _recoveryEpoch: 0,
+        client: { isReady: () => true },
+        connection: null
+    };
+    let locked = true;
+    let connectDestroyed = false;
+    let markReadyCalled = false;
+    const staleConn = {
+        state: { status: VoiceConnectionStatus.Ready },
+        joinConfig: { channelId: "v-1" },
+        destroy() {
+            connectDestroyed = true;
+            this.state.status = VoiceConnectionStatus.Destroyed;
+        }
+    };
+
+    const recoveryDeps = {
+        getSession: () => session,
+        isShuttingDown: () => false,
+        isSessionRunnable: () => true,
+        maxReconnectAttempts: 5,
+        delay: async () => {
+            session._recoveryEpoch = 1;
+            session._recoveryOwnerToken = Symbol("force");
+        },
+        randomInt: () => 1,
+        recordRecoveryAttempt: async () => ({ attempts: 1 }),
+        unlockSession: () => { locked = false; },
+        connectToVoice: async () => staleConn,
+        markReady: async () => { markReadyCalled = true; }
+    };
+    await lifecycleRecovery.recoverSessionConnection(session.sessionId, session.tokenHash, {
+        ...recoveryDeps,
+        _expectedEpoch: 0,
+        _expectedSession: session
+    });
+    assert.equal(locked, true, "Stale epoch 0 recovery must not release newer force reconnect lock");
+    assert.equal(markReadyCalled, false);
+
+    // 2) Post-connect epoch change inside restoreRecoveryVoiceConnection destroys genuinely orphaned connection
+    session._recoveryEpoch = 2;
+    const ownerTok = Symbol("owner2");
+    session._recoveryOwnerToken = ownerTok;
+    const published = await lifecycleRecovery.restoreRecoveryVoiceConnection(session.sessionId, session.tokenHash, session, {
+        getSession: () => session,
+        isShuttingDown: () => false,
+        _expectedSession: session,
+        _expectedEpoch: 2,
+        _recoveryOwnerToken: ownerTok,
+        connectToVoice: async () => {
+            session._recoveryEpoch = 3;
+            return staleConn;
+        },
+        markReady: async () => { markReadyCalled = true; },
+        startNaturalTimer: () => {},
+        startAutoDeafTimer: () => {}
+    });
+    assert.equal(published, false);
+    assert.equal(connectDestroyed, true);
+    assert.equal(markReadyCalled, false);
+
+    // 3) Stale recovery does NOT destroy a shared connection already claimed by newer forceReconnect owner
+    let sharedDestroyed = false;
+    const sharedConn = {
+        state: { status: VoiceConnectionStatus.Ready },
+        joinConfig: { channelId: "v-1" },
+        destroy() { sharedDestroyed = true; }
+    };
+    const staleOwner = Symbol("stale_owner");
+    const forceOwner = Symbol("force_owner");
+    session._recoveryEpoch = 4;
+    session._recoveryOwnerToken = staleOwner;
+    session.connection = null;
+    const staleOutcome = await lifecycleRecovery.restoreRecoveryVoiceConnection(session.sessionId, session.tokenHash, session, {
+        getSession: () => session,
+        isShuttingDown: () => false,
+        _expectedSession: session,
+        _expectedEpoch: 4,
+        _recoveryOwnerToken: staleOwner,
+        connectToVoice: async () => {
+            session._recoveryEpoch = 5;
+            session._recoveryOwnerToken = forceOwner;
+            sharedConn._recoveryOwnerToken = forceOwner;
+            return sharedConn;
+        },
+        markReady: async () => {},
+        startNaturalTimer: () => {},
+        startAutoDeafTimer: () => {}
+    });
+    assert.equal(staleOutcome, false);
+    assert.equal(sharedDestroyed, false, "Stale recovery must not destroy connection owned by active force reconnect");
+
+    // 4) forceReconnectSession rejects instead of stealing an active startSession lock
+    session._startupLockOwner = Symbol("startup");
+    const forceBlocked = await lifecycleRecovery.forceReconnectSession(session.sessionId, {
+        getSession: () => session,
+        getSessionTokenHash: () => session.tokenHash,
+        lockSession: () => false,
+        unlockSession: () => { throw new Error("Must not unlock active startSession"); }
+    });
+    assert.equal(forceBlocked.ok, false);
+    delete session._startupLockOwner;
+
+    // 5) Shared lean-cache readiness rule
+    const leanSession = {
+        serverId: "g-lean",
+        voiceId: "v-target",
+        client: {
+            user: { id: "u-lean" },
+            isReady: () => true,
+            guilds: {
+                cache: new Map([
+                    ["g-lean", {
+                        members: { me: { voice: { channelId: null } } },
+                        voiceStates: { cache: new Map() }
+                    }]
+                ])
+            }
+        },
+        connection: { state: { status: VoiceConnectionStatus.Ready }, joinConfig: { channelId: "v-target" } }
+    };
+    assert.equal(isSessionConnectionReady(leanSession, VoiceConnectionStatus.Ready), true);
+
+    leanSession.client.guilds.cache.get("g-lean").voiceStates.cache.set("u-lean", { channelId: null });
+    assert.equal(isSessionConnectionReady(leanSession, VoiceConnectionStatus.Ready), false);
+
+    // 6) stopNaturalTimer and stopAllNaturalTimers preserve in-flight naturalRunning guard
+    naturalRunning.add("vc_nat_guard");
+    stopNaturalTimer("vc_nat_guard");
+    assert.equal(naturalRunning.has("vc_nat_guard"), true);
+    stopAllNaturalTimers();
+    assert.equal(naturalRunning.has("vc_nat_guard"), true);
+    naturalRunning.delete("vc_nat_guard");
+});
+
 

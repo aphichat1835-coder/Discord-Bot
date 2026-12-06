@@ -26,7 +26,8 @@ const {
     escapeHtml,
     navBar,
     shell,
-    toastScript
+    toastScript,
+    logStreamSyncScript
 } = createViewHelpers(BASE_CSS);
 
 function serializeForScript(data) {
@@ -782,13 +783,7 @@ ${navBar("/logs")}
         countEl.textContent=String(items.length);
         if(nearBottom) term.scrollTop=term.scrollHeight;
     }
-    async function poll(){try{const r=await fetch('/api/logs');if(r.ok) render(await r.json());}catch{}}
-    if(typeof EventSource!=='undefined'){
-        const es=new EventSource('/api/events');
-        es.addEventListener('snapshot',function(ev){try{const p=JSON.parse(ev.data);if(p&&Array.isArray(p.logs)) render(p.logs);}catch{}});
-        es.onerror=function(){liveEl.textContent='● polling';es.close();dashboardInterval(poll,10000);};
-        window.addEventListener('beforeunload',function(){es.close();});
-    }else{dashboardInterval(poll,10000);}
+    ${logStreamSyncScript({ pollUrl: "/api/logs", snapshotKey: "logs", payloadLogsExpr: "j", pollMs: 10000, liveElVar: "liveEl" })}
 })();
 </script>`);
 }
@@ -912,13 +907,7 @@ ${navBar("/logs/voice")}
         tbody.replaceChildren(frag);countEl.textContent=String(items.length);
         Object.keys(s).forEach(function(k){const el=document.getElementById('v-'+k);if(el) el.textContent=String(s[k]);});
     }
-    async function poll(){try{const r=await fetch('/api/logs/voice');if(r.ok){const j=await r.json();if(j&&Array.isArray(j.logs)) render(j.logs);}}catch{}}
-    if(typeof EventSource!=='undefined'){
-        const es=new EventSource('/api/events');
-        es.addEventListener('snapshot',function(ev){try{const p=JSON.parse(ev.data);if(p&&Array.isArray(p.voiceLogs)) render(p.voiceLogs);}catch{}});
-        es.onerror=function(){es.close();dashboardInterval(poll,15000);};
-        window.addEventListener('beforeunload',function(){es.close();});
-    }else{dashboardInterval(poll,15000);}
+    ${logStreamSyncScript({ pollUrl: "/api/logs/voice", snapshotKey: "voiceLogs", payloadLogsExpr: "j&&j.logs", pollMs: 15000 })}
 })();
 </script>`);
 }

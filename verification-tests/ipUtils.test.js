@@ -369,6 +369,7 @@ describe('processIP factual network findings', () => {
 // External IP lookup config
 // ---------------------------------------------------------------------------
 describe('IP lookup config', () => {
+    const oldFetch = global.fetch;
     const oldEnabled = process.env.IP_LOOKUP_ENABLED;
     const oldBaseUrl = process.env.IP_LOOKUP_API_BASE_URL;
     const oldFallbackEnabled = process.env.IP_LOOKUP_FALLBACK_ENABLED;
@@ -376,6 +377,9 @@ describe('IP lookup config', () => {
     const oldMaxmindLicenseKey = process.env.MAXMIND_LICENSE_KEY;
 
     afterEach(() => {
+        global.fetch = oldFetch;
+        _test.resetLookupState();
+
         if (oldEnabled === undefined) delete process.env.IP_LOOKUP_ENABLED;
         else process.env.IP_LOOKUP_ENABLED = oldEnabled;
 
@@ -687,20 +691,49 @@ describe('normalizeIP regression cases', () => {
     test('lookupIP joins an active in-flight half-open probe before checking circuit admission', async () => {
         const ipUtils = require('../discord/verification/utils/ipUtils');
         const origFetch = global.fetch;
-        let releaseFetch = null;
+        const origEnabled = process.env.IP_LOOKUP_ENABLED;
+        const origBaseUrl = process.env.IP_LOOKUP_API_BASE_URL;
+        const origFallbackEnabled = process.env.IP_LOOKUP_FALLBACK_ENABLED;
+        const origConsensusEnabled = process.env.IP_LOOKUP_CONSENSUS_ENABLED;
+        const releases = [];
         let fetchCalls = 0;
 
-        global.fetch = () => {
+        process.env.IP_LOOKUP_ENABLED = 'true';
+        delete process.env.IP_LOOKUP_API_BASE_URL;
+        process.env.IP_LOOKUP_FALLBACK_ENABLED = 'true';
+        process.env.IP_LOOKUP_CONSENSUS_ENABLED = 'true';
+        _test.resetLookupState({
+            failures: 10,
+            openUntil: Date.now() - 1000,
+            halfOpenProbeInFlight: false
+        });
+
+        global.fetch = (url) => {
             fetchCalls += 1;
             return new Promise((resolve) => {
-                releaseFetch = () => resolve({
-                    ok: true,
-                    status: 200,
-                    text: async () => JSON.stringify({
-                        ip: '1.1.1.1',
-                        location: { country_code: 'AU', city: 'Sydney', latitude: -33.86, longitude: 151.2 },
-                        asn: { org: 'Cloudflare', asn: 13335 }
-                    })
+                releases.push(() => {
+                    const isIpapiCo = String(url).includes('ipapi.co');
+                    const payload = isIpapiCo
+                        ? {
+                            ip: '1.1.1.1',
+                            country_name: 'Australia',
+                            country_code: 'AU',
+                            city: 'Sydney',
+                            latitude: -33.86,
+                            longitude: 151.2,
+                            org: 'Cloudflare',
+                            asn: 'AS13335'
+                        }
+                        : {
+                            ip: '1.1.1.1',
+                            location: { country_code: 'AU', city: 'Sydney', latitude: -33.86, longitude: 151.2 },
+                            asn: { org: 'Cloudflare', asn: 13335 }
+                        };
+                    resolve({
+                        ok: true,
+                        status: 200,
+                        text: async () => JSON.stringify(payload)
+                    });
                 });
             });
         };
@@ -709,13 +742,22 @@ describe('normalizeIP regression cases', () => {
             const p1 = ipUtils.lookupIP('1.1.1.1');
             const p2 = ipUtils.lookupIP('1.1.1.1');
             await new Promise((r) => setTimeout(r, 20));
-            if (releaseFetch) releaseFetch();
+            releases.splice(0).forEach((release) => release());
             const [r1, r2] = await Promise.all([p1, p2]);
             expect(r1.status).toBe('success');
             expect(r2.status).toBe('success');
             expect(fetchCalls).toBeLessThanOrEqual(2); // single shared lookup across both callers
         } finally {
             global.fetch = origFetch;
+            if (origEnabled === undefined) delete process.env.IP_LOOKUP_ENABLED;
+            else process.env.IP_LOOKUP_ENABLED = origEnabled;
+            if (origBaseUrl === undefined) delete process.env.IP_LOOKUP_API_BASE_URL;
+            else process.env.IP_LOOKUP_API_BASE_URL = origBaseUrl;
+            if (origFallbackEnabled === undefined) delete process.env.IP_LOOKUP_FALLBACK_ENABLED;
+            else process.env.IP_LOOKUP_FALLBACK_ENABLED = origFallbackEnabled;
+            if (origConsensusEnabled === undefined) delete process.env.IP_LOOKUP_CONSENSUS_ENABLED;
+            else process.env.IP_LOOKUP_CONSENSUS_ENABLED = origConsensusEnabled;
+            _test.resetLookupState();
         }
     });
 });

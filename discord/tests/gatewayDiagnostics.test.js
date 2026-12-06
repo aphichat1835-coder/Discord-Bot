@@ -7,7 +7,7 @@ const { EventEmitter } = require("node:events");
 const { registerGatewayDiagnostics } = require("../core/gatewayDiagnostics");
 const webhooks = require("../core/webhooks");
 
-test("gateway diagnostics attach once and handle websocket lifecycle errors locally", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("gateway diagnostics attach once and handle websocket lifecycle errors locally", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const client = new EventEmitter();
     const errors = [];
     const warnings = [];
@@ -83,6 +83,20 @@ test("gateway diagnostics attach once and handle websocket lifecycle errors loca
         assert.equal(dispatched[8].code, "gateway.shard_resumed");
         assert.equal(dispatched[8].state, "RESOLVED");
         assert.notEqual(dispatched[8].dedupeKey, dispatched[4].dedupeKey);
+
+        // Failed ALERT resume delivery restores pending state so a later resume still targets ALERT
+        webhooks.sendWebhookEvent = async (event) => {
+            dispatched.push(event);
+            return event.code === "gateway.shard_resumed" && dispatched.length === 11 ? false : true;
+        };
+        client.emit("shardDisconnect", { code: 1006 }, 4);
+        client.emit("shardResume", 4, 0);
+        await new Promise((r) => setImmediate(r));
+        assert.equal(dispatched[10].target, "ALERT");
+        client.emit("shardResume", 4, 0);
+        await new Promise((r) => setImmediate(r));
+        assert.equal(dispatched[11].target, "ALERT");
+        assert.equal(dispatched[11].state, "RESOLVED");
     } finally {
         console.error = originalError;
         console.warn = originalWarn;

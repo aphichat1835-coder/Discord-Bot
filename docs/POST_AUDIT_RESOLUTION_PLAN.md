@@ -137,7 +137,7 @@ flowchart TD
 
 ### 2. Automated Test Suites (4 Suites / 204 ไฟล์ทดสอบ)
 คำสั่ง `npm test` ครอบคลุม 4 ชุดทดสอบหลัก:
-- `test:discord`: Core bot commands, moderation, interactions, embeds, panels, crash shield, token hub, admin APIs (103 ไฟล์ทดสอบ)
+- `test:discord`: Core bot commands, moderation, interactions, embeds, panels, crash shield, token hub, admin APIs (106 ไฟล์ทดสอบ)
 - `test:voice`: Voice worker, session manager, voice cache, reconnection, channel locks (21 ไฟล์ทดสอบ)
 - `test:verification`: OAuth flow, CSRF, snapshots, recovery, webhook manager, privacy deletion, direct mode, end-to-end lifecycle (52 ไฟล์ทดสอบ)
 - `test:database`: SQLite engines, write policies, emergency trim, backups, telemetry buffers, process lock, MongoDB models (28 ไฟล์ทดสอบ)

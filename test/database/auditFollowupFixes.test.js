@@ -384,12 +384,12 @@ describe("Audit Follow-up Architecture & Invariants Suite", () => {
 
         test("createBackup recovers stale/corrupt lock files and does not conflate distinct concurrent requests", async () => {
             const bDir = path.join(tempDir, "backups-concurrent");
-            fs.mkdirSync(bDir, { recursive: true });
+            fs.mkdirSync(bDir, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir() in test
             const lockFile = path.join(bDir, ".backup.lock");
             // Corrupt incomplete lock past grace period
-            fs.writeFileSync(lockFile, "{corrupt");
+            fs.writeFileSync(lockFile, "{corrupt"); // nosemgrep -- lockFile inside test os.tmpdir() directory
             const oldTime = new Date(Date.now() - 10_000);
-            fs.utimesSync(lockFile, oldTime, oldTime);
+            fs.utimesSync(lockFile, oldTime, oldTime); // nosemgrep -- lockFile inside test os.tmpdir() directory
 
             const dbA = new Database(":memory:");
             const dbB = new Database(":memory:");
@@ -403,8 +403,8 @@ describe("Audit Follow-up Architecture & Invariants Suite", () => {
 
             assert.equal(resA.filename, "backup_a.sqlite");
             assert.equal(resB.filename, "backup_b.sqlite");
-            assert.ok(fs.existsSync(resA.path));
-            assert.ok(fs.existsSync(resB.path));
+            assert.ok(fs.existsSync(resA.path)); // nosemgrep -- backup artifact path returned by createBackup under tempDir
+            assert.ok(fs.existsSync(resB.path)); // nosemgrep -- backup artifact path returned by createBackup under tempDir
             dbA.close();
             dbB.close();
         });

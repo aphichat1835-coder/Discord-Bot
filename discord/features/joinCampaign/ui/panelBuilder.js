@@ -68,14 +68,65 @@ function hasMessageBannerAttachment(message, fallback = true) {
     return Boolean(fallback);
 }
 
+function _findExistingBannerAttachment(attachments) {
+    if (!attachments) return null;
+    if (typeof attachments.find === "function") {
+        return attachments.find(att => att?.name === JOIN_PANEL_BANNER_ATTACHMENT_NAME) || null;
+    }
+    if (Array.isArray(attachments)) {
+        return attachments.find(att => att?.name === JOIN_PANEL_BANNER_ATTACHMENT_NAME) || null;
+    }
+    if (typeof attachments.values === "function") {
+        for (const att of attachments.values()) {
+            if (att?.name === JOIN_PANEL_BANNER_ATTACHMENT_NAME) return att;
+        }
+    }
+    return null;
+}
+
+function _getExistingBannerEmbedCdnUrl(message) {
+    if (!Array.isArray(message?.embeds) || message.embeds.length === 0) return null;
+    const imageUrl = message.embeds[0]?.image?.url || message.embeds[0]?.data?.image?.url || null;
+    if (typeof imageUrl !== "string" || !imageUrl.startsWith("https://")) return null;
+    return _isBannerImageUrl(imageUrl) ? imageUrl : null;
+}
+
 /**
  * Resolves banner attachment options for message edits/updates so Discord binds attachment:// inside the embed.
+ * Reuses an already-uploaded Discord attachment or CDN URL whenever available instead of re-uploading the GIF.
  */
 function resolveMessageBannerOptions(message, fallback = true) {
     const hasBanner = hasMessageBannerAttachment(message, fallback) && Boolean(getJoinPanelBannerPath());
+    if (!hasBanner) {
+        return {
+            includeFiles: false,
+            allowAttachmentReference: false
+        };
+    }
+
+    const existingAttachment = _findExistingBannerAttachment(message?.attachments);
+    if (existingAttachment?.id) {
+        return {
+            includeFiles: false,
+            allowAttachmentReference: true,
+            retainedAttachments: [existingAttachment]
+        };
+    }
+
+    const existingCdnUrl = (typeof existingAttachment?.url === "string" && existingAttachment.url.startsWith("https://"))
+        ? existingAttachment.url
+        : _getExistingBannerEmbedCdnUrl(message);
+    if (existingCdnUrl) {
+        return {
+            includeFiles: false,
+            allowAttachmentReference: false,
+            bannerImageUrl: existingCdnUrl
+        };
+    }
+
     return {
-        includeFiles: hasBanner,
-        allowAttachmentReference: hasBanner
+        includeFiles: true,
+        allowAttachmentReference: true
     };
 }
 
@@ -88,8 +139,16 @@ async function editMessageWithBannerPayload(message, buildPayload, fallback = tr
         return await message.edit(buildPayload(initialOptions));
     } catch (err) {
         const isMissingPerm = Number(err?.code) === 50013 || /missing permissions/i.test(String(err?.message || ""));
-        if (initialOptions.includeFiles && isMissingPerm) {
-            return message.edit(buildPayload({ includeFiles: false, allowAttachmentReference: false }));
+        const usedAttachmentOptions = Boolean(
+            initialOptions.includeFiles || initialOptions.retainedAttachments || initialOptions.bannerImageUrl
+        );
+        if (usedAttachmentOptions && isMissingPerm) {
+            return message.edit(buildPayload({
+                includeFiles: false,
+                allowAttachmentReference: false,
+                bannerImageUrl: null,
+                retainedAttachments: null
+            }));
         }
         throw err;
     }
@@ -107,8 +166,10 @@ function getJoinPanelBannerPath() {
     }
 }
 
-function _applyPanelImage(embed, hasAttachment) {
-    if (hasAttachment) {
+function _applyPanelImage(embed, hasAttachment, bannerImageUrl = null) {
+    if (bannerImageUrl) {
+        embed.setImage(bannerImageUrl);
+    } else if (hasAttachment) {
         embed.setImage(`attachment://${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`);
     } else if (config.system?.joinCampaignBannerUrl) {
         embed.setImage(config.system.joinCampaignBannerUrl);
@@ -148,7 +209,7 @@ function _buildStatusField({ isRunning, liveJob, panelState }) {
     };
 }
 
-function _buildLauncherEmbed({ primaryOwnerId, hasAttachment }) {
+function _buildLauncherEmbed({ primaryOwnerId, hasAttachment, bannerImageUrl = null }) {
     const embed = new EmbedBuilder()
         .setTitle(`${emoji.universe || emoji.sparkle} : Phomueangtai จัดการดึงสมาชิกเข้าเซิร์ฟเวอร์`)
         .setDescription(
@@ -159,7 +220,7 @@ function _buildLauncherEmbed({ primaryOwnerId, hasAttachment }) {
         )
         .setColor(config.system?.themeColors?.success || '#CC66FF');
 
-    _applyPanelImage(embed, hasAttachment);
+    _applyPanelImage(embed, hasAttachment, bannerImageUrl);
     return embed;
 }
 
@@ -175,13 +236,15 @@ function _buildLauncherActionRow() {
 function buildLauncherPanelPayload({
     mode,
     includeFiles = false,
-    allowAttachmentReference = true
+    allowAttachmentReference = true,
+    bannerImageUrl = null,
+    retainedAttachments = null
 } = {}) {
     const primaryOwnerId = getPrimaryOwnerId(process.env, config) || config.system?.ownerId || "661415152146710558";
     const bannerPath = getJoinPanelBannerPath();
     const hasAttachment = Boolean(bannerPath) && Boolean(includeFiles || allowAttachmentReference);
 
-    const embed = _buildLauncherEmbed({ primaryOwnerId, hasAttachment });
+    const embed = _buildLauncherEmbed({ primaryOwnerId, hasAttachment, bannerImageUrl });
     const selectRow = _buildModeSelectRow(mode, false);
     const actionRow = _buildLauncherActionRow();
 
@@ -192,17 +255,19 @@ function buildLauncherPanelPayload({
 
     if (includeFiles && hasAttachment) {
         payload.files = [new AttachmentBuilder(bannerPath, { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME })];
+    } else if (Array.isArray(retainedAttachments) && retainedAttachments.length > 0) {
+        payload.attachments = retainedAttachments;
     }
 
     return payload;
 }
 
-function _buildPanelEmbed({ mode, panelState, readyCount, liveJob, sourceGuildName, targetGuildName, isRunning, hasAttachment }) {
+function _buildPanelEmbed({ mode, panelState, readyCount, liveJob, sourceGuildName, targetGuildName, isRunning, hasAttachment, bannerImageUrl = null }) {
     const embed = new EmbedBuilder()
         .setTitle(`${emoji.checkPanel || emoji.shield || emoji.sparkle} ข้อมูลและควบคุมการดึงสมาชิก`)
         .setColor(isRunning ? (config.system?.themeColors?.warning || '#D2691E') : (config.system?.themeColors?.success || '#CC66FF'));
 
-    _applyPanelImage(embed, hasAttachment);
+    _applyPanelImage(embed, hasAttachment, bannerImageUrl);
 
     const modeFields = mode.formatPanelFields({
         panelState,
@@ -261,7 +326,9 @@ function buildPanelPayload({
     sourceGuildName = null,
     targetGuildName = null,
     includeFiles = false,
-    allowAttachmentReference = true
+    allowAttachmentReference = true,
+    bannerImageUrl = null,
+    retainedAttachments = null
 }) {
     const isRunning = Boolean(liveJob?.status === "RUNNING");
     const bannerPath = getJoinPanelBannerPath();
@@ -275,7 +342,8 @@ function buildPanelPayload({
         sourceGuildName,
         targetGuildName,
         isRunning,
-        hasAttachment
+        hasAttachment,
+        bannerImageUrl
     });
     const actionRow = _buildActionRow(isRunning);
 
@@ -286,6 +354,8 @@ function buildPanelPayload({
 
     if (includeFiles && hasAttachment) {
         payload.files = [new AttachmentBuilder(bannerPath, { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME })];
+    } else if (Array.isArray(retainedAttachments) && retainedAttachments.length > 0) {
+        payload.attachments = retainedAttachments;
     }
 
     return payload;

@@ -367,12 +367,13 @@ function isPermanentTrackerMessageError(error) {
     return TRACKER_PERMANENT_CODES.has(code);
 }
 
-async function sendVoiceTerminalDM(ownerId, type, sessionId = null) {
+async function sendVoiceTerminalDM(ownerId, type, sessionId = null, incidentScope = null) {
     if (!ownerId) return { status: "skipped", reason: "owner_missing" };
     try {
         const embed = buildTerminalAlertEmbed(type);
         const bucket = Math.floor(Date.now() / TERMINAL_DEDUPE_WINDOW_MS);
-        const scope = sessionId || "none";
+        const baseScope = sessionId || "none";
+        const scope = incidentScope ? `${baseScope}:${String(incidentScope)}` : baseScope;
         const eventKey = `voice:terminal:${ownerId}:${type}:${scope}:${bucket}`;
         return await dmService.send({
             eventKey,
@@ -652,7 +653,8 @@ async function sendVoiceEventDM(snapshot) {
     try {
         if (!snapshot?.ownerId) return { status: "skipped", reason: "owner_missing" };
         if (TERMINAL_TITLES[snapshot.type]) {
-            const alertResult = await sendVoiceTerminalDM(snapshot.ownerId, snapshot.type, snapshot.sessionId);
+            const incidentScope = snapshot.notificationEventKey || snapshot.incidentId || null;
+            const alertResult = await sendVoiceTerminalDM(snapshot.ownerId, snapshot.type, snapshot.sessionId, incidentScope);
             await syncVoiceLogDM(snapshot.ownerId, { immediate: true });
             return alertResult;
         }

@@ -380,6 +380,29 @@ function cacheDelete(cacheLike, key) {
     return false;
 }
 
+function beginDisconnectGuard(sessionId, fallbackSession) {
+    const target = sessionManager.getSession(sessionId) || fallbackSession;
+    const token = Symbol("disconnect_handler");
+    if (target) {
+        target._disconnectHandlerToken = token;
+        if (!target._passiveReconnectStartedAt) target._passiveReconnectStartedAt = Date.now();
+    }
+    return { target, token };
+}
+
+function isDisconnectGuardCurrent(sessionId, fallbackSession, token) {
+    const latest = sessionManager.getSession(sessionId) || fallbackSession;
+    return Boolean(latest && latest._disconnectHandlerToken === token);
+}
+
+function endDisconnectGuard(sessionId, fallbackSession, token, { clearReconnecting = false, preserveTimestamp = false } = {}) {
+    const latest = sessionManager.getSession(sessionId) || fallbackSession;
+    if (!latest || latest._disconnectHandlerToken !== token) return;
+    if (clearReconnecting) latest.reconnecting = false;
+    latest._disconnectHandlerToken = null;
+    if (!preserveTimestamp || clearReconnecting) latest._passiveReconnectStartedAt = null;
+}
+
 module.exports = {
     validateToken,
     sanitizeLifecycleError,
@@ -413,4 +436,7 @@ module.exports = {
     clearSelfClientReferences,
     clearManagerCache,
     cacheDelete,
+    beginDisconnectGuard,
+    isDisconnectGuardCurrent,
+    endDisconnectGuard,
 };

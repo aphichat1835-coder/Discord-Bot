@@ -398,8 +398,30 @@ async function runVerificationMaintenance(options = {}) {
     }
 }
 
+async function resumeWebhookManagerWhenSafe() {
+    while (runtimeStopPromise) {
+        await runtimeStopPromise.catch(() => {});
+    }
+    const resumed = verificationWebhookManager?.resume?.();
+    if (resumed === false) {
+        // Wait for any active drain cycle before retrying resume so admission cannot stay disabled.
+        while (verificationWebhookManager?.draining || runtimeStopPromise) {
+            if (runtimeStopPromise) {
+                await runtimeStopPromise.catch(() => {});
+            } else {
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+        }
+        if (verificationWebhookManager?.resume?.() === false) {
+            throw new Error("Verification webhook manager failed to resume after drain");
+        }
+    }
+}
+
 async function startVerificationRuntime(options = {}) {
-    if (runtimeStopPromise) await runtimeStopPromise.catch(() => {});
+    while (runtimeStopPromise) {
+        await runtimeStopPromise.catch(() => {});
+    }
     if (runtimeStartPromise) return runtimeStartPromise;
     if (maintenanceTimer) return getVerificationDiagnostics();
     const tokenManager = options.oauthTokenManager || oauthTokenManager;
@@ -409,7 +431,7 @@ async function startVerificationRuntime(options = {}) {
     startLookupCacheCleanup();
     runtimeStartPromise = (async () => {
         await maintenanceRunner();
-        verificationWebhookManager?.resume?.();
+        await resumeWebhookManagerWhenSafe();
         if (typeof verificationWebhookManager?.performStartupRecovery === "function") {
             try {
                 await verificationWebhookManager.performStartupRecovery();
@@ -477,7 +499,9 @@ async function stopVerificationRuntime(options = {}) {
     if (runtimeStopPromise) return runtimeStopPromise;
     const tokenManager = options.oauthTokenManager || oauthTokenManager;
     runtimeStopPromise = (async () => {
-        if (runtimeStartPromise) await runtimeStartPromise.catch(() => {});
+        while (runtimeStartPromise) {
+            await runtimeStartPromise.catch(() => {});
+        }
         if (maintenanceTimer) maintenanceClearInterval(maintenanceTimer);
         maintenanceTimer = null;
         maintenanceClearInterval = clearInterval;

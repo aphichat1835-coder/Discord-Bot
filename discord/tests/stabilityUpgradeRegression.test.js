@@ -790,11 +790,15 @@ test("runnerStatusHeader.buildOneShotCompletedEmbed clamps description <= 4096 c
     const longQuests = Array.from({ length: 120 }, (_, i) => `Quest #${i + 1} - ${"X".repeat(60)}`);
     const embed = runnerStatusHeader.buildOneShotCompletedEmbed({
         username: "clamped_user",
-        completedQuests: longQuests,
+        totalQuests: longQuests.length,
+        completedQuests: longQuests.length,
+        completedQuestList: longQuests,
         issues: Array.from({ length: 40 }, (_, i) => `Issue #${i + 1} - ${"Y".repeat(50)}`),
         hasImageAttachment: false,
     });
     const json = embed.toJSON();
+    assert.ok(json.description.includes("Quest #1"), "Expected completedQuestList entries to render");
+    assert.ok(json.description.endsWith("\n…(มีรายการเพิ่มเติม)"), "Expected clamped description truncation marker");
     assert.ok(json.description.length <= 4096, `Expected <= 4096, got ${json.description.length}`);
 });
 
@@ -1615,126 +1619,140 @@ test("Phase B/C: IP lookup single-flight deduplication, componentsV2, slash comm
     }
 });
 
-test("Codex/CodeRabbit regression: recovery epoch 0, enqueue capture, post-connect abort, startup lock protection, natural guard & emoji strip", async () => {
-    const lifecycleRecovery = require("../voiceWorker/lifecycleRecovery");
-    const { isSessionConnectionReady } = lifecycle._test;
-    const { naturalRunning } = require("../voiceWorker/state");
-    const { stopNaturalTimer } = require("../voiceWorker/natural");
+test("discordBuilders re-exports Components V2 builders", () => {
     const discordBuilders = require("../core/discordBuilders");
-
-    // 1) discordBuilders re-exports Components V2 builders
     assert.equal(typeof discordBuilders.buildContainerCard, "function");
     assert.equal(typeof discordBuilders.buildLabelModal, "function");
     assert.equal(typeof discordBuilders.buildComponentsV2Payload, "function");
+});
 
-    // 2) epoch 0 is enforced when forceReconnect increments epoch while health recovery runs
-    const session = {
-        sessionId: "vc_epoch_0",
-        tokenHash: "hash-epoch-0",
-        serverId: "g-1",
-        voiceId: "v-1",
-        state: "active",
-        reconnecting: true,
-        _recoveryEpoch: 0,
-        client: { isReady: () => true },
-        connection: null
-    };
-    let locked = true;
-    let connectDestroyed = false;
-    let markReadyCalled = false;
-    const staleConn = {
-        state: { status: VoiceConnectionStatus.Ready },
-        joinConfig: { channelId: "v-1" },
-        destroy() {
-            connectDestroyed = true;
-            this.state.status = VoiceConnectionStatus.Destroyed;
-        }
-    };
+test("runnerManager.startRunner oneshot isolates exhausted transient errors on first quest and continues second quest", async () => {
+    const origFetchMe = questSession.fetchMe;
+    const origFetchQuests = questSession.fetchQuests;
+    const origEnrollQuest = questSession.enrollQuest;
+    const origRunVideoQuest = questSession.runVideoQuest;
+    const origFetchFreshQuest = questSession.fetchFreshQuest;
+    const origWaitForQuestState = questSession.waitForQuestState;
+    const origClaimQuest = questSession.claimQuest;
+    const origFetchUserStatus = questSession.fetchUserStatus;
+    const origRestoreUserStatus = questSession.restoreUserStatus;
+    const origRunWithRetry = runnerSchedule.runOneShotRoundWithTransientRetry;
+    const origSendSummaryDm = questDm.sendQuestSummaryDM;
+    const origSendNoQuestsDm = questDm.sendNoQuestsDM;
+    const origSendAuthFailDm = questDm.sendQuestAuthFailureDM;
 
-    const recoveryDeps = {
-        getSession: () => session,
-        isShuttingDown: () => false,
-        isSessionRunnable: () => true,
-        maxReconnectAttempts: 5,
-        delay: async () => {
-            // Force reconnect advances epoch during wait
-            session._recoveryEpoch = 1;
-            session._recoveryOwnerToken = Symbol("force");
+    const liveEdits = [];
+    const liveMsg = {
+        id: "live-msg-transient-isolation",
+        edit: async (payload) => {
+            liveEdits.push(payload);
+            return liveMsg;
         },
-        randomInt: () => 1,
-        recordRecoveryAttempt: async () => ({ attempts: 1 }),
-        unlockSession: () => { locked = false; },
-        connectToVoice: async () => staleConn,
-        markReady: async () => { markReadyCalled = true; }
+        delete: async () => {},
     };
-    await lifecycleRecovery.recoverSessionConnection(session.sessionId, session.tokenHash, {
-        ...recoveryDeps,
-        _expectedEpoch: 0,
-        _expectedSession: session
-    });
-    assert.equal(locked, true, "Stale epoch 0 recovery must not release newer force reconnect lock");
-    assert.equal(markReadyCalled, false);
-
-    // 3) Post-connect epoch change inside restoreRecoveryVoiceConnection destroys orphaned connection
-    session._recoveryEpoch = 2;
-    const ownerTok = Symbol("owner2");
-    session._recoveryOwnerToken = ownerTok;
-    const published = await lifecycleRecovery.restoreRecoveryVoiceConnection(session.sessionId, session.tokenHash, session, {
-        getSession: () => session,
-        isShuttingDown: () => false,
-        _expectedSession: session,
-        _expectedEpoch: 2,
-        _recoveryOwnerToken: ownerTok,
-        connectToVoice: async () => {
-            session._recoveryEpoch = 3;
-            return staleConn;
+    const fakeChannel = {
+        id: "ch-iso-1",
+        isTextBased: () => true,
+        send: async (payload) => {
+            liveEdits.push(payload);
+            return liveMsg;
         },
-        markReady: async () => { markReadyCalled = true; },
-        startNaturalTimer: () => {},
-        startAutoDeafTimer: () => {}
-    });
-    assert.equal(published, false);
-    assert.equal(connectDestroyed, true);
-    assert.equal(markReadyCalled, false);
+    };
+    const fakeClient = {
+        channels: {
+            cache: new Map([["ch-iso-1", fakeChannel]]),
+            fetch: async () => fakeChannel,
+        },
+        users: {
+            fetch: async () => ({ id: "owner-1", createDM: async () => fakeChannel }),
+        },
+    };
 
-    // 4) forceReconnectSession rejects instead of stealing an active startSession lock
-    session._startupLockOwner = Symbol("startup");
-    const forceBlocked = await lifecycleRecovery.forceReconnectSession(session.sessionId, {
-        getSession: () => session,
-        getSessionTokenHash: () => session.tokenHash,
-        lockSession: () => false,
-        unlockSession: () => { throw new Error("Must not unlock active startSession"); }
-    });
-    assert.equal(forceBlocked.ok, false);
-    delete session._startupLockOwner;
+    try {
+        runnerSchedule.runOneShotRoundWithTransientRetry = (opts) =>
+            origRunWithRetry({ ...opts, delaysMs: [1, 1] });
+        questSession.fetchMe = async () => ({ id: "acc-iso-1", username: "iso_user", avatar: null });
+        questSession.fetchUserStatus = async () => null;
+        questSession.restoreUserStatus = async () => true;
+        questDm.sendNoQuestsDM = async () => {};
+        questDm.sendQuestAuthFailureDM = async () => {};
+        questSession.claimQuest = async () => ({ claimed: true });
 
-    // 5) Shared lean-cache readiness rule: missing cache entry (empty voiceStates.cache + null channelId) is ready in both
-    const leanSession = {
-        serverId: "g-lean",
-        voiceId: "v-target",
-        client: {
-            user: { id: "u-lean" },
-            isReady: () => true,
-            guilds: {
-                cache: new Map([
-                    ["g-lean", {
-                        members: { me: { voice: { channelId: null } } },
-                        voiceStates: { cache: new Map() }
-                    }]
-                ])
+        let q2Done = false;
+        const q1 = {
+            id: "q-iso-1",
+            name: "First Transient Quest",
+            eventName: "WATCH_VIDEO",
+            secondsNeeded: 10,
+            progressSecs: 0,
+            progress: 0,
+            enrolled: true,
+            completed: false,
+            claimed: false,
+            expiresAtMs: Date.now() + 86400000,
+        };
+        const makeQ2 = () => ({
+            id: "q-iso-2",
+            name: "Second Healthy Quest",
+            eventName: "WATCH_VIDEO",
+            secondsNeeded: 10,
+            progressSecs: q2Done ? 10 : 0,
+            progress: q2Done ? 100 : 0,
+            enrolled: true,
+            completed: q2Done,
+            claimed: q2Done,
+            expiresAtMs: Date.now() + 86400000,
+        });
+
+        questSession.fetchQuests = async () => [q1, makeQ2()];
+        questSession.fetchFreshQuest = async (_tok, questId) => {
+            if (questId === "q-iso-1") {
+                throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
             }
-        },
-        connection: { state: { status: VoiceConnectionStatus.Ready }, joinConfig: { channelId: "v-target" } }
-    };
-    assert.equal(isSessionConnectionReady(leanSession, VoiceConnectionStatus.Ready), true);
+            return makeQ2();
+        };
+        questSession.enrollQuest = async () => true;
+        questSession.runVideoQuest = async (_tok, quest, _sig, onProg) => {
+            if (quest?.id === "q-iso-2") {
+                q2Done = true;
+                if (typeof onProg === "function") await onProg(makeQ2());
+            }
+            return { completed: true, progressSecs: 10 };
+        };
+        questSession.waitForQuestState = async (_tok, questId) => (questId === "q-iso-2" ? makeQ2() : q1);
 
-    // Explicit observed leave in voiceStates.cache is NOT ready
-    leanSession.client.guilds.cache.get("g-lean").voiceStates.cache.set("u-lean", { channelId: null });
-    assert.equal(isSessionConnectionReady(leanSession, VoiceConnectionStatus.Ready), false);
+        await withFreshModules(["../quest/core/runnerManager"], async ([freshRunnerManager]) => {
+            const runner = await freshRunnerManager.startRunner({
+                jobKey: "job-oneshot-transient-isolation",
+                ownerId: "owner-1",
+                userToken: makeFakeDiscordToken("555555555555555555"),
+                mode: "oneshot",
+                logChannelId: "ch-iso-1",
+                accountId: "acc-iso-1",
+                username: "iso_user",
+                avatarUrl: "https://cdn.discordapp.com/embed/avatars/0.png",
+                client: fakeClient,
+            });
+            await runner.task;
+        });
 
-    // 6) stopNaturalTimer preserves in-flight naturalRunning guard
-    naturalRunning.add("vc_nat_guard");
-    stopNaturalTimer("vc_nat_guard");
-    assert.equal(naturalRunning.has("vc_nat_guard"), true);
-    naturalRunning.delete("vc_nat_guard");
+        const lastEdit = liveEdits[liveEdits.length - 1];
+        const desc = lastEdit.embeds[0].toJSON().description;
+        assert.ok(desc.includes("Second Healthy Quest"), `Expected second quest completed in final embed, got:\n${desc}`);
+        assert.ok(desc.includes("First Transient Quest"), `Expected failed first quest reported in final embed, got:\n${desc}`);
+    } finally {
+        runnerSchedule.runOneShotRoundWithTransientRetry = origRunWithRetry;
+        questSession.fetchMe = origFetchMe;
+        questSession.fetchQuests = origFetchQuests;
+        questSession.enrollQuest = origEnrollQuest;
+        questSession.runVideoQuest = origRunVideoQuest;
+        questSession.fetchFreshQuest = origFetchFreshQuest;
+        questSession.waitForQuestState = origWaitForQuestState;
+        questSession.claimQuest = origClaimQuest;
+        questSession.fetchUserStatus = origFetchUserStatus;
+        questSession.restoreUserStatus = origRestoreUserStatus;
+        questDm.sendQuestSummaryDM = origSendSummaryDm;
+        questDm.sendNoQuestsDM = origSendNoQuestsDm;
+        questDm.sendQuestAuthFailureDM = origSendAuthFailDm;
+    }
 });

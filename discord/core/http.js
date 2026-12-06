@@ -19,8 +19,11 @@ function buildContentSecurityPolicy(nonce = null) {
     return `default-src 'self'; img-src 'self' data: https://cdn.discordapp.com; style-src 'self' 'unsafe-inline'; ${scriptDirective}; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`;
 }
 
+const SCRIPT_OPEN_TAG_RE = /<script\b/i;
+const HTML_OR_SCRIPT_TAG_RE = /<(?:html|script)\b/i;
+
 function injectHtmlScriptNonces(html, nonce) {
-    if (!nonce || typeof html !== "string" || !html.includes("<script")) return html;
+    if (!nonce || typeof html !== "string" || !SCRIPT_OPEN_TAG_RE.test(html)) return html;
     return html.replace(/<script(?![^>]*\bnonce=)([^>]*)>/gi, `<script nonce="${nonce}"$1>`);
 }
 
@@ -42,7 +45,7 @@ function applySecurityHeaders(req, res, next) {
     if (typeof res.send === "function") {
         const originalSend = res.send.bind(res);
         res.send = function nonceInjectedSend(body) {
-            if (typeof body === "string" && (body.includes("<html") || body.includes("<script"))) {
+            if (typeof body === "string" && HTML_OR_SCRIPT_TAG_RE.test(body)) {
                 res.setHeader("Content-Security-Policy", buildContentSecurityPolicy(nonce));
                 return originalSend(injectHtmlScriptNonces(body, nonce));
             }
@@ -53,7 +56,7 @@ function applySecurityHeaders(req, res, next) {
 }
 
 function applySensitiveResponseHeaders(req, res, next) {
-    const requestPath = String(req.path || req.originalUrl || "").split("?", 1)[0];
+    const requestPath = String(req.path || req.originalUrl || "").split("?", 1)[0].toLowerCase();
     const sensitive = requestPath === "/api" ||
         requestPath.startsWith("/api/") ||
         requestPath === "/auth" ||
@@ -84,7 +87,7 @@ function buildStoppingReadinessPayload(options = {}) {
 
 function applyReadinessShutdownGuard(req, res, next) {
     if (global.__APP_SHUTTING_DOWN !== true) return next();
-    const requestPath = String(req.path || req.originalUrl || "").split("?", 1)[0];
+    const requestPath = String(req.path || req.originalUrl || "").split("?", 1)[0].toLowerCase();
     if (READINESS_PATHS.has(requestPath)) {
         return res.status(503).json(buildStoppingReadinessPayload());
     }

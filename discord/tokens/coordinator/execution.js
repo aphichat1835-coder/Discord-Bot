@@ -80,16 +80,31 @@ function _abortableSleep(ms, signal) {
     });
 }
 
+const INLINE_429_RETRY_BUDGET_MS = 60500;
+const MAX_429_ADMISSION_BACKOFF_MS = 600000;
+
 async function _handle429Retry(coordinator, hash, subsystem, operation, options, firstErr) {
-    const rawWaitMs = coordinator._parse429WaitMs(firstErr);
-    const waitMs = Number.isFinite(rawWaitMs) && rawWaitMs >= 0
-        ? Math.max(300, Math.min(Math.floor(rawWaitMs), 60000))
+    const rawWaitMs = coordinator._parse429WaitMs(firstErr, { maxWaitMs: MAX_429_ADMISSION_BACKOFF_MS });
+    const backoffWaitMs = Number.isFinite(rawWaitMs) && rawWaitMs >= 0
+        ? Math.max(300, Math.min(Math.floor(rawWaitMs), MAX_429_ADMISSION_BACKOFF_MS))
         : 2500;
-    coordinator.applyTokenBackoff(hash, waitMs, { subsystem, reason: '429_rate_limit', source: 'rest_api' });
-    await _abortableSleep(waitMs, options?.signal);
+    coordinator.applyTokenBackoff(hash, backoffWaitMs, { subsystem, reason: '429_rate_limit', source: 'rest_api' });
+    if (backoffWaitMs > INLINE_429_RETRY_BUDGET_MS) {
+        _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, firstErr);
+        coordinator.emit('token:error', { tokenHash: hash, subsystem, error: firstErr });
+        throw firstErr;
+    }
+    await _abortableSleep(backoffWaitMs, options?.signal);
     try {
         return await _executeTokenAttempt(coordinator, hash, operation, options);
     } catch (retryErr) {
+        if (coordinator._is429Error(retryErr)) {
+            const rawRetryWaitMs = coordinator._parse429WaitMs(retryErr, { maxWaitMs: MAX_429_ADMISSION_BACKOFF_MS });
+            const retryBackoffMs = Number.isFinite(rawRetryWaitMs) && rawRetryWaitMs >= 0
+                ? Math.max(300, Math.min(Math.floor(rawRetryWaitMs), MAX_429_ADMISSION_BACKOFF_MS))
+                : 2500;
+            coordinator.applyTokenBackoff(hash, retryBackoffMs, { subsystem, reason: '429_rate_limit', source: 'rest_api' });
+        }
         _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, retryErr);
         coordinator.emit('token:error', { tokenHash: hash, subsystem, error: retryErr });
         throw retryErr;

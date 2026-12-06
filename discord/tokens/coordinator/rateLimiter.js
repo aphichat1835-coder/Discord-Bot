@@ -248,18 +248,29 @@ async function _acquireRateLimitSlot(coordinator, tokenHash, options = {}) {
     });
 }
 
-function _extractHeaderRetryAfter(err) {
+function _readPlainOrHeadersMap(headers, name) {
+    if (typeof headers.get === 'function') {
+        return headers.get(name) ?? headers.get(name.toLowerCase());
+    }
+    const lowerTarget = String(name).toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+        if (String(key).toLowerCase() === lowerTarget) {
+            return value;
+        }
+    }
+    return undefined;
+}
+
+function _extractHeaderRetryAfter(err, maxSec = 60) {
     const headers = err?.response?.headers || err?.headers;
     if (!headers) return null;
-    const readHeader = (name) => (typeof headers.get === 'function'
-        ? (headers.get(name) ?? headers.get(name.toLowerCase()))
-        : (headers[name] ?? headers[name.toLowerCase()]));
-    const headerVal = readHeader('Retry-After') ?? readHeader('X-RateLimit-Reset-After');
+    const headerVal = _readPlainOrHeadersMap(headers, 'Retry-After')
+        ?? _readPlainOrHeadersMap(headers, 'X-RateLimit-Reset-After');
     if (headerVal === undefined || headerVal === null) {
         return null;
     }
     const parsed = Number.parseFloat(String(headerVal).trim());
-    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 60) : null;
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, maxSec) : null;
 }
 
 function _extractBodyRetryAfter(err) {
@@ -276,12 +287,13 @@ function _extractBodyRetryAfter(err) {
     return null;
 }
 
-function _parse429WaitMs(err) {
-    const headerWait = _extractHeaderRetryAfter(err);
+function _parse429WaitMs(err, { maxWaitMs = 60000 } = {}) {
+    const capMs = Number.isFinite(maxWaitMs) && maxWaitMs > 0 ? maxWaitMs : 60000;
+    const headerWait = _extractHeaderRetryAfter(err, Math.ceil(capMs / 1000));
     const bodyWait = headerWait === null ? _extractBodyRetryAfter(err) : null;
     const waitSec = headerWait ?? bodyWait ?? 2.5;
     const calculatedMs = Math.max(300, Math.ceil(waitSec * 1000) + 100);
-    return Math.min(calculatedMs, 60000);
+    return Math.min(calculatedMs, capMs);
 }
 
 function _is429Error(err) {

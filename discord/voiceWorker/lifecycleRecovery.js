@@ -182,6 +182,8 @@ async function resolveRecoveryClient(sessionId, session, tokenHash, deps = {}) {
     return session.client?.isReady?.() === true;
 }
 
+const activeConnectionOwners = new WeakMap();
+
 async function restoreRecoveryVoiceConnection(sessionId, tokenHash, session, deps = {}) {
     const connect = deps.connectToVoice;
     if (typeof connect !== "function") {
@@ -200,12 +202,27 @@ async function restoreRecoveryVoiceConnection(sessionId, tokenHash, session, dep
         shuttingDown()
         || !isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)
     ) {
-        if (conn) {
+        const latestSession = getSession(sessionId);
+        const connOwnerToken = conn && (activeConnectionOwners.get(conn) || conn._recoveryOwnerToken);
+        const ownedByCurrentSession = Boolean(latestSession && latestSession.connection === conn);
+        const ownedByNewerRecovery = Boolean(
+            latestSession
+            && connOwnerToken
+            && latestSession._recoveryOwnerToken
+            && connOwnerToken === latestSession._recoveryOwnerToken
+            && connOwnerToken !== expectedOwnerToken
+        );
+        if (conn && !ownedByCurrentSession && !ownedByNewerRecovery) {
             try { destroyConnectionObject(conn); } catch {}
         }
         return false;
     }
-    if (conn) session.connection = conn;
+    if (conn) {
+        if (expectedOwnerToken) {
+            activeConnectionOwners.set(conn, expectedOwnerToken);
+        }
+        session.connection = conn;
+    }
 
     console.log(`[HEARTBEAT] 💖 Restored connection for ${sanitizeLogText(sessionId)}.`);
     const voiceInfo = inspectVoice(session.client, session);
@@ -486,7 +503,7 @@ function syncSessionClientFromPool(sessionId, session, tokenHash, deps = {}) {
 }
 
 function clearStaleReconnectingFlag(sessionId, session, now, locked) {
-    if (!session?.reconnecting || locked) return false;
+    if (!session?.reconnecting || locked || session._disconnectHandlerToken) return false;
     const passiveStartedAt = Number(session._passiveReconnectStartedAt || 0);
     const refTimestamp = passiveStartedAt || Number(session.recoveryState?.lastAttemptAt || session.recoveryState?.openedAt || 0);
     if (!refTimestamp || (now - refTimestamp) < STALE_RECONNECT_GRACE_MS) {
@@ -532,26 +549,22 @@ function processSessionHealthCheck(sessionId, session, now, deps = {}) {
     return false;
 }
 
-async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
-    const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
-    const session = getSession(sessionId);
-    if (!session) return { ok: false, error: "ไม่พบ Session ในระบบ" };
-
+function _acquireForceReconnectLock(sessionId, session, deps = {}) {
     const lock = deps.lockSession || lockSession;
     const unlock = deps.unlockSession || unlockSession;
-    if (!lock(sessionId)) {
-        if (session._startupLockOwner || session.loginGeneration) {
-            return { ok: false, error: "Session กำลังเริ่มเชื่อมต่ออยู่ กรุณารอสักครู่แล้วลองใหม่" };
-        }
-        // Override any stale recovery lock only to re-acquire exclusivity under the new epoch.
-        unlock(sessionId);
-        if (!lock(sessionId)) {
-            return { ok: false, error: "ไม่สามารถล็อก Session สำหรับเชื่อมใหม่ได้ในขณะนี้" };
-        }
+    if (lock(sessionId)) return { ok: true };
+    if (session._startupLockOwner || session.loginGeneration) {
+        return { ok: false, error: "Session กำลังเริ่มเชื่อมต่ออยู่ กรุณารอสักครู่แล้วลองใหม่" };
     }
+    // Override any stale recovery lock only to re-acquire exclusivity under the new epoch.
+    unlock(sessionId);
+    if (!lock(sessionId)) {
+        return { ok: false, error: "ไม่สามารถล็อก Session สำหรับเชื่อมใหม่ได้ในขณะนี้" };
+    }
+    return { ok: true };
+}
 
-    const nextEpoch = Number(session._recoveryEpoch || 0) + 1;
-    const forceOwnerToken = Symbol("force_reconnect");
+function _prepareSessionForForceReconnect(sessionId, session, nextEpoch, forceOwnerToken) {
     session._recoveryEpoch = nextEpoch;
     session._recoveryOwnerToken = forceOwnerToken;
     clearHibernateTimer(sessionId);
@@ -571,6 +584,7 @@ async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
     session.reconnecting = true;
     session._passiveReconnectStartedAt = null;
     session._passiveReconnectToken = null;
+    session._disconnectHandlerToken = null;
     session.urgentRecovery = false;
     session.lastActivity = Date.now();
 
@@ -578,6 +592,19 @@ async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
         try { session.connection.destroy(); } catch {}
         session.connection = null;
     }
+}
+
+async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
+    const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
+    const session = getSession(sessionId);
+    if (!session) return { ok: false, error: "ไม่พบ Session ในระบบ" };
+
+    const lockResult = _acquireForceReconnectLock(sessionId, session, deps);
+    if (!lockResult.ok) return lockResult;
+
+    const nextEpoch = Number(session._recoveryEpoch || 0) + 1;
+    const forceOwnerToken = Symbol("force_reconnect");
+    _prepareSessionForForceReconnect(sessionId, session, nextEpoch, forceOwnerToken);
 
     console.log(`[WORKER] 🚀 Force reconnect triggered for ${sanitizeLogText(sessionId)}`);
 

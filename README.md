@@ -345,7 +345,7 @@ npm audit --audit-level=high
 Automated test suites (4 suites / 204 test files):
 
 ```bash
-npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (103 files)
+npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (106 files)
 npm run test:voice         # Voice worker, session manager, and voice cache tests (21 files)
 npm run test:verification  # Single-process verification runtime and OAuth contracts (52 files)
 npm run test:database      # SQLite and MongoDB persistence, audit, and recovery tests (28 files)

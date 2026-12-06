@@ -4,6 +4,20 @@ const zlib = require("node:zlib");
 
 const COMPRESSIBLE_CONTENT_TYPE = /^(?:text\/|application\/(?:json|javascript|xml|xhtml\+xml))/i;
 
+function isValidQString(val) {
+    if (!val || val.length > 5) return false;
+    const dotIdx = val.indexOf(".");
+    if (dotIdx < 0) return val === "0" || val === "1";
+    const intPart = val.slice(0, dotIdx);
+    const fracPart = val.slice(dotIdx + 1);
+    if ((intPart !== "0" && intPart !== "1") || fracPart.length < 1 || fracPart.length > 3) return false;
+    for (let i = 0; i < fracPart.length; i++) {
+        const code = fracPart.codePointAt(i);
+        if (code < 48 || code > 57) return false;
+    }
+    return intPart === "0" || fracPart === "0" || fracPart === "00" || fracPart === "000";
+}
+
 function parseQualityValue(params) {
     for (const param of params) {
         const eqIdx = param.indexOf("=");
@@ -11,7 +25,7 @@ function parseQualityValue(params) {
         const key = param.slice(0, eqIdx).trim().toLowerCase();
         if (key !== "q") continue;
         const val = param.slice(eqIdx + 1).trim();
-        if (!/^(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$/.test(val)) return -1;
+        if (!isValidQString(val)) return -1;
         return Number(val);
     }
     return 1;

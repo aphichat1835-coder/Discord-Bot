@@ -35,14 +35,19 @@ async function runOneShotRoundWithTransientRetry({
             if (!isTransientError(error) || attempt >= delaysMs.length || signal?.aborted) {
                 throw error;
             }
-            const delayMs = delaysMs[attempt];
+            const delayMs = delaysMs.at(attempt);
             attempt += 1;
             addLog?.(`🌐 ${username}: NETWORK RETRY (${attempt}/${delaysMs.length}) — อีก ${Math.round(delayMs / 1000)} วินาที`);
-            await render?.();
+            try {
+                await render?.();
+            } catch {
+                // Best-effort log render before retry wait
+            }
             await sleep(delayMs, signal);
         }
     }
-    throw new Error('aborted');
+    const abortErr = new Error('aborted');
+    return Promise.reject(abortErr);
 }
 
 function zonedParts(date, timeZone) {

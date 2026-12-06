@@ -50,6 +50,9 @@ const {
     waitForTokenLoginCooldown,
     debugVoiceSession,
     disposeSelfClient,
+    beginDisconnectGuard,
+    isDisconnectGuardCurrent,
+    endDisconnectGuard,
 } = require("./session");
 const {
     buildSelfClientOptions,
@@ -720,9 +723,12 @@ async function handleVoiceDisconnectionEvent({
         return;
     }
 
-    const currentSession = sessionManager.getSession(sessionId) || session;
+    const { target: currentSession, token: disconnectToken } = beginDisconnectGuard(sessionId, session);
+    let delegatedToPassive = false;
+
     try {
         const preflight = await verifyTargetVoiceChannel(client, currentSession);
+        if (!isDisconnectGuardCurrent(sessionId, currentSession, disconnectToken)) return;
         if (!preflight.ok && preflight.reason !== "CLIENT_NOT_READY") {
             console.warn(`[WORKER] 🛑 Pre-flight failed on disconnect for ${sanitizeLogText(sessionId)}: ${preflight.reason}`);
             await handlePreflightFailure(sessionId, tokenHash, currentSession, client, "channel_not_found");
@@ -730,6 +736,7 @@ async function handleVoiceDisconnectionEvent({
         }
 
         const recovery = await notifications.recordRecoveryAttempt(sessionId, { cause: "voice_disconnected" });
+        if (!isDisconnectGuardCurrent(sessionId, currentSession, disconnectToken)) return;
         const reconnectAttempts = Number(recovery?.attempts || 0);
         const hibernateCycle = Number(recovery?.hibernateCycle || 0);
         addReconnect(sessionId);
@@ -745,14 +752,13 @@ async function handleVoiceDisconnectionEvent({
             return;
         }
 
+        delegatedToPassive = true;
         await executePassiveReconnect({ connection, sessionId, client, session: currentSession, reconnectAttempts });
     } catch (err) {
-        const latestSess = sessionManager.getSession(sessionId) || currentSession;
-        if (latestSess) {
-            latestSess.reconnecting = false;
-            latestSess._passiveReconnectStartedAt = null;
-        }
+        endDisconnectGuard(sessionId, currentSession, disconnectToken, { clearReconnecting: true });
         throw err;
+    } finally {
+        endDisconnectGuard(sessionId, currentSession, disconnectToken, { preserveTimestamp: delegatedToPassive });
     }
 }
 
@@ -875,6 +881,9 @@ async function connectToVoice(client, guildId, channelId, tokenHash, sessionId, 
         daveEncryption: true,
         group: `${client.user.id}:${guild.id}`
     });
+    if (connection && deps?._recoveryOwnerToken) {
+        connection._recoveryOwnerToken = deps._recoveryOwnerToken;
+    }
 
     connection.setMaxListeners(20);
     debugVoiceJoinState("afterJoinRequested", sessionId, session, client, guild, connection);

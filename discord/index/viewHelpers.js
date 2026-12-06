@@ -155,6 +155,12 @@ function csrfFetchScript() {
 </script>`;
 }
 
+function logStreamSyncScript({ pollUrl, snapshotKey, payloadLogsExpr, pollMs, liveElVar = null }) {
+    const setLive = liveElVar ? `${liveElVar}.textContent='● live';` : "";
+    const setPoll = liveElVar ? `${liveElVar}.textContent='● polling';` : "";
+    return `let pollStarted=false;let sseReconnectAttempts=0;function redirectToLogin(){window.location.href='/auth/pin?next='+encodeURIComponent(location.pathname+location.search);}async function poll(){try{const r=await fetch('${pollUrl}');if(r.status===401){redirectToLogin();return false;}if(r.ok){const j=await r.json();const items=${payloadLogsExpr};if(Array.isArray(items)) render(items);return true;}}catch{}return false;}function startPollFallback(){if(pollStarted) return;pollStarted=true;${setPoll}dashboardInterval(poll,${pollMs});}if(typeof EventSource!=='undefined'){let activeEs=null;function connectSse(){const es=new EventSource('/api/events');activeEs=es;es.addEventListener('snapshot',function(ev){sseReconnectAttempts=0;${setLive}try{const p=JSON.parse(ev.data);if(p&&Array.isArray(p.${snapshotKey})) render(p.${snapshotKey});}catch{}});es.onerror=async function(){es.close();if(sseReconnectAttempts<3){sseReconnectAttempts++;const ok=await poll();if(ok){setTimeout(connectSse,3000*sseReconnectAttempts);return;}}startPollFallback();};}connectSse();window.addEventListener('beforeunload',function(){if(activeEs) activeEs.close();});}else{startPollFallback();}`;
+}
+
 function createViewHelpers(baseCss) {
     function shell(title, body) {
         return `<!DOCTYPE html><html lang="th"><head>
@@ -172,7 +178,8 @@ ${dashboardUxScript()}<main id="main-content" tabindex="-1">${body}</main>${csrf
         navBar,
         shell,
         csrfFetchScript,
-        toastScript
+        toastScript,
+        logStreamSyncScript
     };
 }
 

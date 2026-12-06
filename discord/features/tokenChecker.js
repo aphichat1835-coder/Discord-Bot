@@ -117,7 +117,7 @@ async function _fetchDiscordResponse(endpointKey, headers, timeoutMs) {
         if (!res?.ok) {
             const data = res?.status === 429 ? await res.json().catch(() => null) : null;
             const retryAfterMs = res?.status === 429
-                ? parseRetryAfterFromHeadersAndData(res.headers, data)
+                ? parseRetryAfterFromHeadersAndData(res.headers, data, { maxDelayMs: 600000 })
                 : null;
             return { ok: false, status: res?.status, retryAfterMs, headers: res?.headers || null, json: async () => null };
         }

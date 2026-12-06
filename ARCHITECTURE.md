@@ -115,7 +115,7 @@ continuation payloads when one Discord message cannot hold the full event.
 │   ├── voiceWorker/              isolated Self-Client voice worker + sessionManager.js + runtime persistence
 │   ├── systemProvider.js & /     owner-locked provider & subsystem (digest-verified, do not edit without approval)
 │   ├── verification/             OAuth callback, owner guild workspace, models/, routes/, services/, utils/, views/
-│   └── tests/                    Node built-in tests (103 non-voice Discord test files + 21 voice/session test files)
+│   └── tests/                    Node built-in tests (106 non-voice*.test.js + 18 voice*.test.js; test:voice covers 21 voice/session files)
 ├── database/
 │   ├── index.js                  shared database lifecycle facade
 │   ├── mongo/                    MongoDB connection, models/, shared schemas
@@ -173,8 +173,8 @@ it does not restore the retired Enterprise Audit subsystem.
 Voice and verification notifications share the DM service
 under `discord/dm/`. Every delivered payload disables mentions; Verification
 uses its own concise server-first Embed while Voice retains its
-existing presentation. `DmNotification` is a
-30-day MongoDB outbox with a unique event key, bounded retry schedule, delivery
+existing presentation. `DmNotification` delegates to SQLite WAL
+(`dm_notifications` via `DmNotificationRepository`) as a 30-day outbox with a unique event key, bounded retry schedule, delivery
 state, and priority ordering. Closed DMs and unknown users are terminal;
 transient delivery failures remain retryable across process restarts.
 
@@ -591,7 +591,7 @@ npm audit --audit-level=high
 ```
 
 Individual test suites:
-- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (103 test files).
+- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (106 test files).
 - `npm run test:voice`: Voice worker, session manager, and voice cache tests (21 test files).
 - `npm run test:verification`: Single-process verification runtime and OAuth contracts (52 test files).
 - `npm run test:database`: SQLite and MongoDB persistence, telemetry, and recovery tests (28 test files).

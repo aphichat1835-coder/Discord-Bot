@@ -45,7 +45,7 @@ All **25 tables** are defined across **14 migrations (`001`–`014`)** in `datab
 | `quest_logs` | Quests | Quest execution records, run state, and metadata. | `idx_quest_logs_created_at`, `idx_quest_logs_status` |
 | `quest_accounts` | Quests | Per-account run details within a quest execution. | Foreign key to `quest_logs(id)` ON DELETE CASCADE |
 | `quest_details` | Quests | Step-by-step progress tracking for quest accounts. | Foreign key to `quest_accounts(id)` ON DELETE CASCADE |
-| `scheduled_runners` | Quests | Schedules for automated Auto Daily quest execution (`014` normalizes legacy channels to `'dm'`). | `UNIQUE (owner_id, account_id)` / status indexes |
+| `scheduled_runners` | Quests | Schedules for automated Auto Daily quest execution (`014` normalizes legacy channels to `'dm'`). | `idx_scheduled_runners_owner_account`, `idx_scheduled_runners_next_check` |
 | `dm_notifications` | Notification Queue | Queue worker for DM dispatch with atomic leasing (`discord/dm/model.js` acts as SQLite facade). | `idx_dm_notifications_queue`, `idx_dm_notifications_recipient`, `idx_dm_notifications_expires_at`, `UNIQUE (event_key)` |
 | `verification_recovery`| Verification Recovery | Multi-stage verification session recovery state (`VerificationRecovery.js` acts as SQLite facade). | `idx_verification_recovery_status_updated`, `idx_verification_recovery_guild_user`, `UNIQUE (request_id)` |
 | `voice_session_runtime`| Voice Runtime | Offloads 60s heartbeats and active runtime state from Atlas. | `PRIMARY KEY (session_id)`, `idx_voice_session_runtime_server_owner`, `idx_voice_session_runtime_heartbeat` |

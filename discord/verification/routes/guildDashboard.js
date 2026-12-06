@@ -95,9 +95,7 @@ function serializeConfig(doc) {
 
 async function buildStats(guildId) {
     const filter = baseFilter(guildId);
-    const useSingleAggregate = typeof VerifyLog.aggregate === "function"
-        && !VerifyLog.countDocuments?._isMockFunction
-        && !VerifyLog.countDocuments?.mock;
+    const useSingleAggregate = typeof VerifyLog.aggregate === "function";
 
     if (useSingleAggregate) {
         const lookupFailedCond = { $in: ["$ipInfo.lookupStatus", ["lookup_failed", "ip_unknown"]] };

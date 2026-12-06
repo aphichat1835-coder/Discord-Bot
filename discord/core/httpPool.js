@@ -33,6 +33,19 @@ function initHttpPools() {
     }
 }
 
+function readHeaderCaseInsensitive(headers, name) {
+    if (typeof headers.get === 'function') {
+        return headers.get(name) ?? headers.get(name.toLowerCase());
+    }
+    const lowerTarget = String(name).toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+        if (String(key).toLowerCase() === lowerTarget) {
+            return value;
+        }
+    }
+    return undefined;
+}
+
 class RouteRateLimitTracker {
     constructor(maxEntries = 1000) {
         this.maxEntries = maxEntries;
@@ -58,12 +71,9 @@ class RouteRateLimitTracker {
 
     recordHeaders(scope, routeKey, headers, now = Date.now()) {
         if (!routeKey || !headers) return;
-        const readHeader = (name) => (typeof headers.get === 'function'
-            ? (headers.get(name) ?? headers.get(name.toLowerCase()))
-            : (headers[name] ?? headers[name.toLowerCase()]));
-
-        const remainingRaw = readHeader('X-RateLimit-Remaining');
-        const resetAfterRaw = readHeader('X-RateLimit-Reset-After') ?? readHeader('Retry-After');
+        const remainingRaw = readHeaderCaseInsensitive(headers, 'X-RateLimit-Remaining');
+        const resetAfterRaw = readHeaderCaseInsensitive(headers, 'X-RateLimit-Reset-After')
+            ?? readHeaderCaseInsensitive(headers, 'Retry-After');
         if (remainingRaw === undefined || remainingRaw === null || resetAfterRaw === undefined || resetAfterRaw === null) {
             return;
         }

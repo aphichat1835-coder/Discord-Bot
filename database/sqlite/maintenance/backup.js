@@ -22,15 +22,46 @@ function isPidRunning(pid) {
     }
 }
 
-function isPidReusedOnLinux(pid, lockCreatedAt) {
-    if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return false;
-    if (!Number.isFinite(lockCreatedAt)) return false;
+function readLinuxBootId() {
+    if (process.platform !== "linux") return null;
     try {
-        const procStat = fs.statSync(`/proc/${pid}`); // nosemgrep -- pid is a validated positive integer.
-        return procStat.ctimeMs > lockCreatedAt + 2000;
+        return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null;
     } catch {
-        return false;
+        return null;
     }
+}
+
+function readLinuxProcessStartTicks(pid) {
+    if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
+    try {
+        const statText = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); // nosemgrep -- pid is a validated positive integer.
+        const rparen = statText.lastIndexOf(")");
+        if (rparen === -1) return null;
+        const fieldsAfterComm = statText.slice(rparen + 2).trim().split(/\s+/);
+        // Field 22 in /proc/<pid>/stat (1-based) is starttime; after pid(1) and comm(2), index 19 is field 22.
+        const startTicks = fieldsAfterComm.at(19);
+        return startTicks && /^\d+$/.test(startTicks) ? startTicks : null;
+    } catch {
+        return null;
+    }
+}
+
+function isPidReusedOnLinux(raw, pid) {
+    if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return false;
+    if (!raw || typeof raw !== "object") return false;
+    if (raw.linuxBootId) {
+        const currentBootId = readLinuxBootId();
+        if (currentBootId && currentBootId !== raw.linuxBootId) {
+            return true;
+        }
+    }
+    if (raw.linuxStartTicks) {
+        const currentStartTicks = readLinuxProcessStartTicks(pid);
+        if (currentStartTicks && currentStartTicks !== String(raw.linuxStartTicks)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function isBackupLockStale(raw, stat, { incompleteLockGraceMs, lockMaxAgeMs, now = Date.now() }) {
@@ -44,23 +75,29 @@ function isBackupLockStale(raw, stat, { incompleteLockGraceMs, lockMaxAgeMs, now
     if (ownerPid === process.pid && raw.instanceId && raw.instanceId !== PROCESS_INSTANCE_ID) {
         return true;
     }
-    const createdAt = Number(raw.createdAt);
-    if (Number.isFinite(createdAt)) {
-        if ((now - createdAt) >= lockMaxAgeMs) return true;
-        if (ownerPid !== process.pid && isPidReusedOnLinux(ownerPid, createdAt)) return true;
+    if (ownerPid !== process.pid && isPidReusedOnLinux(raw, ownerPid)) {
+        return true;
     }
+    // Live owner confirmed; do not expire a running backup purely on elapsed lockMaxAgeMs.
+    void lockMaxAgeMs;
     return false;
 }
 
 function tryWriteNewBackupLock(lockPath) {
+    if (path.basename(lockPath) !== ".backup.lock") {
+        throw new Error("Invalid backup lock path");
+    }
     let fd = null;
     try {
         fd = fs.openSync(lockPath, "wx", 0o600); // nosemgrep -- lockPath is resolved strictly to .backup.lock inside validated backupDir.
-        fs.writeFileSync(fd, JSON.stringify({
+        const payload = JSON.stringify({
             pid: process.pid,
             instanceId: PROCESS_INSTANCE_ID,
-            createdAt: Date.now()
-        }));
+            createdAt: Date.now(),
+            linuxBootId: readLinuxBootId(),
+            linuxStartTicks: readLinuxProcessStartTicks(process.pid)
+        });
+        fs.writeFileSync(fd, payload); // nosemgrep -- writes to exclusive descriptor opened above.
         fs.closeSync(fd);
         fd = null;
     } catch (err) {
@@ -315,17 +352,8 @@ async function createBackup(db, options = {}) {
     const lockKey = backupDir;
     const requestedFilename = options.filename ? String(options.filename) : null;
     const maxBackups = options.maxBackups || DEFAULT_MAX_BACKUPS;
-    const previous = inFlightBackups.get(lockKey);
-    if (previous) {
-        if (
-            previous.db === db
-            && previous.requestedFilename === requestedFilename
-            && previous.maxBackups === maxBackups
-        ) {
-            return previous.promise;
-        }
-        await previous.promise.catch(() => {});
-        return createBackup(db, options);
+    while (inFlightBackups.has(lockKey)) {
+        await inFlightBackups.get(lockKey).promise.catch(() => {});
     }
 
     const backupPromise = _executeCreateBackup(db, backupDir, options).finally(() => {

@@ -38,9 +38,9 @@ async function upsertScheduledRunner({
     token,
     nextCheckAt = null
 }) {
-    const encrypted = encryptToken(token, ownerId, accountId);
-    const existing = await findScheduledRunner(ownerId, accountId).catch(() => null);
+    const existing = await findScheduledRunner(ownerId, accountId);
     if (existing?._id) {
+        const encrypted = encryptToken(token, ownerId, accountId);
         const updated = await updateScheduledRunner(String(existing._id), {
             guildId,
             channelId,
@@ -54,7 +54,10 @@ async function upsertScheduledRunner({
             lastError: null,
             nextCheckAt
         });
-        return { record: updated || existing, createdNew: false };
+        if (!updated) {
+            throw new Error('Failed to update existing scheduled runner');
+        }
+        return { record: updated, createdNew: false, previousRecord: existing };
     }
     const created = await createScheduledRunner({
         ownerId,
@@ -65,7 +68,7 @@ async function upsertScheduledRunner({
         token,
         nextCheckAt
     });
-    return { record: created, createdNew: true };
+    return { record: created, createdNew: true, previousRecord: null };
 }
 
 async function getScheduledRunner(id) {
@@ -88,6 +91,23 @@ async function listScheduledRunners(ownerId = null) {
 
 async function updateScheduledRunner(id, updates = {}) {
     return getScheduledRunnerRepository().updateById(id, updates);
+}
+
+async function restoreScheduledRunnerRecord(id, previousRecord) {
+    if (!id || !previousRecord) return null;
+    return updateScheduledRunner(id, {
+        guildId: previousRecord.guildId ?? null,
+        channelId: previousRecord.channelId,
+        username: previousRecord.username ?? '',
+        token_ciphertext: previousRecord.token_ciphertext,
+        token_iv: previousRecord.token_iv,
+        token_tag: previousRecord.token_tag,
+        token_salt: previousRecord.token_salt,
+        mode: previousRecord.mode || 'scheduled',
+        enabled: previousRecord.enabled,
+        lastError: previousRecord.lastError ?? null,
+        nextCheckAt: previousRecord.nextCheckAt ?? null
+    });
 }
 
 async function deleteScheduledRunner(id, ownerId = null) {
@@ -116,6 +136,7 @@ module.exports = {
     findAnyScheduledRunner,
     listScheduledRunners,
     updateScheduledRunner,
+    restoreScheduledRunnerRecord,
     deleteScheduledRunner,
     deleteAllScheduledRunners,
     decryptRunnerRecordToken

@@ -270,10 +270,10 @@ function formatStructured(level, event, fields = {}) {
     const cleanedFields = safeFields(fields);
     if (String(process.env.LOG_FORMAT || '').trim().toLowerCase() === 'json') {
         return JSON.stringify({
+            ...cleanedFields,
             ts: new Date().toISOString(),
             level: cleanLevel,
-            event: cleanEvent,
-            ...cleanedFields
+            event: cleanEvent
         });
     }
     return `[${cleanLevel}] ${cleanEvent} ${JSON.stringify(cleanedFields)}`;

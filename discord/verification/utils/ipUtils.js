@@ -1203,6 +1203,22 @@ function recordLookupSuccess() {
     lookupCircuit.lastError = null;
 }
 
+function resetLookupState({
+    failures = 0,
+    openUntil = 0,
+    halfOpenProbeInFlight = false,
+    lastError = null,
+    clearCache = true,
+    clearInFlight = true
+} = {}) {
+    lookupCircuit.failures = failures;
+    lookupCircuit.openUntil = openUntil;
+    lookupCircuit.halfOpenProbeInFlight = halfOpenProbeInFlight;
+    lookupCircuit.lastError = lastError;
+    if (clearCache) lookupCache.clear();
+    if (clearInFlight) inFlightLookups.clear();
+}
+
 function recordLookupFailure(err) {
     lookupCircuit.failures += 1;
     lookupCircuit.halfOpenProbeInFlight = false;
@@ -1795,6 +1811,7 @@ module.exports = {
         sanitizedLookupMessage,
         resolveResponseMaxBytes,
         readLimitedResponseText,
+        resetLookupState,
         makeUnknownIpInfo,
         normalizeIpapiIsResponse,
         normalizeIpapiCoResponse,

@@ -168,7 +168,7 @@ function registerRealtimeAndMetricsRoutes({
             return;
         }
 
-        for (const entry of [...sseClients.values()]) {
+        for (const entry of Array.from(sseClients.values())) {
             writeSseChunk(entry, payload, { isSnapshot: true });
         }
         stopSseTimersIfIdle();
@@ -181,7 +181,7 @@ function registerRealtimeAndMetricsRoutes({
         }
         if (!sseKeepaliveTimer) {
             sseKeepaliveTimer = setInterval(() => {
-                for (const entry of [...sseClients.values()]) {
+                for (const entry of Array.from(sseClients.values())) {
                     writeSseChunk(entry, ": keepalive\n\n", { isSnapshot: false });
                 }
                 stopSseTimersIfIdle();
@@ -190,8 +190,25 @@ function registerRealtimeAndMetricsRoutes({
         }
     }
 
-    function resolveStreamExpiryMs(req) {
+    function extractCookieFromSetHeader(setCookieHeader, cookieName) {
+        const list = Array.isArray(setCookieHeader) ? setCookieHeader : (setCookieHeader ? [setCookieHeader] : []);
+        const prefix = `${cookieName}=`;
+        for (const item of list) {
+            const firstPart = String(item || "").split(";")[0].trim();
+            if (firstPart.startsWith(prefix)) {
+                return firstPart.slice(prefix.length);
+            }
+        }
+        return null;
+    }
+
+    function resolveStreamExpiryMs(req, res) {
         if (req.authenticatedByServerSecret) return Infinity;
+        const refreshedCookie = extractCookieFromSetHeader(res?.getHeader?.("Set-Cookie"), auth.COOKIE_NAME);
+        if (refreshedCookie) {
+            const refreshedExpiry = auth.getTokenExpiryMs(refreshedCookie);
+            if (refreshedExpiry > 0) return refreshedExpiry;
+        }
         const cookies = auth.parseCookies(req);
         const sessionCookie = cookies[auth.COOKIE_NAME];
         if (!sessionCookie) return Infinity;
@@ -211,7 +228,7 @@ function registerRealtimeAndMetricsRoutes({
             return res.status(429).json({ success: false, error: "Too many active event streams" });
         }
 
-        const expiresAt = resolveStreamExpiryMs(req);
+        const expiresAt = resolveStreamExpiryMs(req, res);
         if (Number.isFinite(expiresAt) && Date.now() >= expiresAt) {
             return res.status(401).json({ success: false, error: "Unauthorized" });
         }
@@ -230,12 +247,18 @@ function registerRealtimeAndMetricsRoutes({
             pendingSnapshot: null,
             expiryTimer: null
         };
-        if (Number.isFinite(expiresAt)) {
-            const ttlMs = Math.max(1, Math.min(2147483647, expiresAt - Date.now()));
-            entry.expiryTimer = setTimeout(() => {
+        function scheduleExpiryCheck() {
+            const remainingMs = entry.expiresAt - Date.now();
+            if (remainingMs <= 0) {
                 removeSseClient(res, { endStream: true });
-            }, ttlMs);
+                return;
+            }
+            const ttlMs = Math.max(1, Math.min(2147483647, remainingMs));
+            entry.expiryTimer = setTimeout(scheduleExpiryCheck, ttlMs);
             entry.expiryTimer.unref?.();
+        }
+        if (Number.isFinite(expiresAt)) {
+            scheduleExpiryCheck();
         }
 
         sseClients.set(res, entry);
@@ -256,7 +279,7 @@ function registerRealtimeAndMetricsRoutes({
 
     return {
         closeAllStreams() {
-            for (const res of [...sseClients.keys()]) {
+            for (const res of Array.from(sseClients.keys())) {
                 removeSseClient(res, { endStream: true });
             }
             stopSseTimersIfIdle();

@@ -70,6 +70,7 @@ const {
     upsertScheduledRunner,
     listScheduledRunners,
     updateScheduledRunner,
+    restoreScheduledRunnerRecord,
     deleteScheduledRunner,
     decryptRunnerRecordToken
 } = require('./scheduledRunnerStore');
@@ -897,9 +898,13 @@ async function startRunner({
         return { attempted: true, progressed: true, supportedCount: supportedRemaining };
     }
 
+    let activeOneShotQuest = null;
+
     async function runQuestRound() {
+        activeOneShotQuest = null;
         const selection = await prepareQuestRound(await fetchQuests(userToken, signal));
         if (selection.outcome) return selection.outcome;
+        activeOneShotQuest = selection.initialQuest || null;
 
         const refreshed = await refreshRoundQuest(selection);
         if (refreshed.outcome) return refreshed.outcome;
@@ -1056,15 +1061,21 @@ async function startRunner({
     async function executeOneShotModeLoop() {
         let noProgressRounds = 0;
         while (!signal.aborted) {
-            const outcome = await runOneShotRoundWithTransientRetry({
-                runRound: runRoundSafely,
-                isTransientError: isTransientNetworkError,
-                username,
-                addLog,
-                render,
-                sleep,
-                signal
-            });
+            let outcome;
+            try {
+                outcome = await runOneShotRoundWithTransientRetry({
+                    runRound: runRoundSafely, isTransientError: isTransientNetworkError,
+                    username, addLog, render, sleep, signal
+                });
+            } catch (roundErr) {
+                if (signal.aborted || roundErr?.message === 'aborted' || isFatalAuthError(roundErr)) throw roundErr;
+                const targetQuest = activeOneShotQuest || getNextRunnableOneShotQuest(oneShotSession);
+                if (!targetQuest) throw roundErr;
+                // Isolate exhausted transient errors to the failing quest so remaining selected quests still run.
+                outcome = await reportOneShotFailure(targetQuest, `เชื่อมต่อขัดข้องชั่วคราวหลังลองซ้ำไม่สำเร็จ: ${roundErr.message}`);
+            } finally {
+                activeOneShotQuest = null;
+            }
             if (signal.aborted || isOneShotSessionComplete(oneShotSession) || outcome.supportedCount === 0) break;
             noProgressRounds = outcome.progressed ? 0 : noProgressRounds + 1;
             if (noProgressRounds >= 3) break;
@@ -1103,20 +1114,25 @@ async function startRunner({
         }
     }
 
+    async function deliverTerminalLiveEdit(buildEmbedFn) {
+        if (!liveMsg) return false;
+        try {
+            await deliverQuestLogPayload((p) => liveMsg.edit(p), buildEmbedFn, { existingMessage: liveMsg });
+            return true;
+        } catch {
+            liveMsg = null;
+            return false;
+        }
+    }
+
     async function handleAbortError() {
         runnerStatus = 'stopped';
         errorType = 'RUNNER_ABORTED';
         addLog(`🛑 ${username}: RUNNER STOPPED`);
-        if (liveMsg) {
-            await deliverQuestLogPayload(
-                (p) => liveMsg.edit(p),
-                (lineOpts) => buildQuestStoppedEmbed({
-                    username, accountId, ownerId, avatarUrl, ...lineOpts,
-                    reason: 'ผู้ใช้สั่งหยุดการทำงานของ Quest แล้ว', jobKey
-                }),
-                { existingMessage: liveMsg }
-            ).catch(() => {});
-        }
+        return deliverTerminalLiveEdit((lineOpts) => buildQuestStoppedEmbed({
+            username, accountId, ownerId, avatarUrl, ...lineOpts,
+            reason: 'ผู้ใช้สั่งหยุดการทำงานของ Quest แล้ว', jobKey
+        }));
     }
 
     async function handleAuthError(err) {
@@ -1125,22 +1141,13 @@ async function startRunner({
         const authReason = err?.code === 'TOKEN_QUARANTINED' ? 'Token quarantined' : 'Token invalid';
         addLog(`🔒 ${username}: AUTH FAILED (${authReason})`);
         persistSchedule({ lastError: `Fatal auth failure (${authReason.toLowerCase()})` });
-        if (liveMsg) {
-            await deliverQuestLogPayload(
-                (p) => liveMsg.edit(p),
-                (lineOpts) => buildQuestAuthFailureEmbed({ username, accountId, ownerId, avatarUrl, ...lineOpts, jobKey }),
-                { existingMessage: liveMsg }
-            ).catch(() => {});
-        }
+        const editedLiveMsg = await deliverTerminalLiveEdit((lineOpts) => buildQuestAuthFailureEmbed({
+            username, accountId, ownerId, avatarUrl, ...lineOpts, jobKey
+        }));
         if (!dmDisabled) {
-            await sendQuestAuthFailureDM({
-                ownerId,
-                accountId,
-                username,
-                avatarUrl,
-                jobKey
-            }).catch(() => {});
+            await sendQuestAuthFailureDM({ ownerId, accountId, username, avatarUrl, jobKey }).catch(() => {});
         }
+        return editedLiveMsg;
     }
 
     async function handleRateLimitError() {
@@ -1174,13 +1181,10 @@ async function startRunner({
     }
 
     async function handleRunnerFatalError(err) {
-        const hadLiveMsg = Boolean(liveMsg);
-        if (err.message === 'aborted') {
-            await handleAbortError();
-            if (hadLiveMsg) return;
+        if ((signal.aborted && !isFatalAuthError(err)) || err?.message === 'aborted') {
+            if (await handleAbortError()) return;
         } else if (isFatalAuthError(err)) {
-            await handleAuthError(err);
-            if (hadLiveMsg) return;
+            if (await handleAuthError(err)) return;
         } else if (err?.status === 429 || err?.code === 429 || String(err?.message).includes('429')) {
             await handleRateLimitError();
         } else {
@@ -1355,6 +1359,7 @@ async function startUserQuestSession({
 
                     let scheduleId = null;
                     let createdSchedule = false;
+                    let previousSchedule = null;
                     if (mode === 'scheduled') {
                         const upserted = await upsertScheduledRunner({
                             ownerId: invokerId, guildId, channelId: logChannelId || 'dm',
@@ -1362,6 +1367,7 @@ async function startUserQuestSession({
                         });
                         scheduleId = String(upserted.record._id);
                         createdSchedule = upserted.createdNew;
+                        previousSchedule = upserted.previousRecord || null;
                     }
 
                     const jobKey = mode === 'scheduled' ? `scheduled:${scheduleId}` : `${invokerId}:oneshot:${startIndex++}`;
@@ -1372,6 +1378,7 @@ async function startUserQuestSession({
                         });
                     } catch (startErr) {
                         if (createdSchedule && scheduleId) await deleteScheduledRunner(scheduleId, invokerId).catch(() => {});
+                        else if (!createdSchedule && scheduleId && previousSchedule) await restoreScheduledRunnerRecord(scheduleId, previousSchedule).catch(() => {});
                         throw startErr;
                     }
 

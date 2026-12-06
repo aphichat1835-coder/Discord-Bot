@@ -27,7 +27,8 @@ async function waitForRetry(ms, signal, waitFn) {
     return wait(ms, signal);
 }
 
-function parseRetryAfterFromHeadersAndData(headers, body) {
+function parseRetryAfterFromHeadersAndData(headers, body, { maxDelayMs = MAX_RETRY_DELAY_MS } = {}) {
+    const capMs = Number.isFinite(maxDelayMs) && maxDelayMs > 0 ? maxDelayMs : MAX_RETRY_DELAY_MS;
     const header = headers?.get?.('retry-after')
         ?? headers?.get?.('x-ratelimit-reset-after')
         ?? headers?.['retry-after']
@@ -36,12 +37,12 @@ function parseRetryAfterFromHeadersAndData(headers, body) {
         ?? headers?.['X-RateLimit-Reset-After'];
     const headerSeconds = Number.parseFloat(header);
     if (Number.isFinite(headerSeconds) && headerSeconds >= 0) {
-        return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(headerSeconds * 1000));
+        return Math.min(capMs, Math.ceil(headerSeconds * 1000));
     }
 
     const seconds = Number(body?.retry_after);
     if (Number.isFinite(seconds) && seconds >= 0) {
-        return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(seconds * 1000));
+        return Math.min(capMs, Math.ceil(seconds * 1000));
     }
     return null;
 }

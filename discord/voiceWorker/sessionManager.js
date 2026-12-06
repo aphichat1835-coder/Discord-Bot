@@ -927,16 +927,29 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
         }
     );
 
-    const sessionData = await withCreateSessionAdmissionLock(async () => {
-        for (const [oldId, oldSession] of Array.from(sessions)) {
-            if (
-                isSameTokenGuildSession(oldSession, tokenHash, serverId) &&
-                oldSession.state === "failed" &&
-                oldSession.stoppedReason === "max_reconnect_attempts"
-            ) {
-                await deleteSession(oldId);
-            }
+    const staleFailedIds = [];
+    for (const [oldId, oldSession] of Array.from(sessions)) {
+        if (
+            isSameTokenGuildSession(oldSession, tokenHash, serverId) &&
+            oldSession.state === "failed" &&
+            oldSession.stoppedReason === "max_reconnect_attempts"
+        ) {
+            staleFailedIds.push(oldId);
         }
+    }
+    for (const oldId of staleFailedIds) {
+        const oldSession = sessions.get(oldId);
+        if (
+            oldSession &&
+            isSameTokenGuildSession(oldSession, tokenHash, serverId) &&
+            oldSession.state === "failed" &&
+            oldSession.stoppedReason === "max_reconnect_attempts"
+        ) {
+            await deleteSession(oldId);
+        }
+    }
+
+    const sessionData = await withCreateSessionAdmissionLock(async () => {
 
         /*
          * Defensive invariant:

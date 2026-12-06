@@ -13,16 +13,18 @@ function parseArgs() {
     let liveMode = false;
 
     for (let i = 0; i < args.length; i++) {
-        if ((args[i] === "--db" || args[i] === "-d") && args[i + 1]) {
-            customDb = args[i + 1];
+        const flag = args.at(i);
+        const nextValue = args.at(i + 1);
+        if ((flag === "--db" || flag === "-d") && nextValue) {
+            customDb = nextValue;
             i++;
-        } else if ((args[i] === "--dest" || args[i] === "-o") && args[i + 1]) {
-            customDest = args[i + 1];
+        } else if ((flag === "--dest" || flag === "-o") && nextValue) {
+            customDest = nextValue;
             i++;
-        } else if (args[i] === "--keep" && args[i + 1]) {
-            maxBackups = Number.parseInt(args[i + 1], 10) || 5;
+        } else if (flag === "--keep" && nextValue) {
+            maxBackups = Number.parseInt(nextValue, 10) || 5;
             i++;
-        } else if (args[i] === "--live") {
+        } else if (flag === "--live") {
             liveMode = true;
         }
     }

@@ -4,6 +4,21 @@ const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
 
+function isUsableNpmCandidate(candidate) {
+    try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename -- candidate joins fixed PATH directory and fixed npm binary filename
+        const stat = fs.statSync(candidate); // nosemgrep -- resolves npm binary from PATH directories using fixed filename
+        if (!stat.isFile()) return false;
+        if (process.platform !== "win32") {
+            // eslint-disable-next-line security/detect-non-literal-fs-filename -- candidate joins fixed PATH directory and fixed npm binary filename
+            fs.accessSync(candidate, fs.constants.X_OK); // nosemgrep -- checks execute permission on fixed-filename npm candidate
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 function resolveNpmBin(envPath = process.env.PATH) {
     const npmFilename = process.platform === "win32" ? "npm.cmd" : "npm";
     const pathDirs = String(envPath || "")
@@ -23,7 +38,7 @@ function resolveNpmBin(envPath = process.env.PATH) {
         if (!dir || seen.has(dir)) continue;
         seen.add(dir);
         const candidate = path.join(dir, npmFilename);
-        if (fs.existsSync(candidate)) return candidate;
+        if (isUsableNpmCandidate(candidate)) return candidate;
     }
     return npmFilename;
 }
@@ -75,7 +90,7 @@ const ALLOWED_DEV_EXCEPTIONS = [
 function buildWindowsAuditArgs(npmBin, args) {
     const quotedBin = `"${String(npmBin).replaceAll('"', '\\"')}"`;
     const quotedArgs = args.map(arg => `"${String(arg).replaceAll('"', '\\"')}"`).join(" ");
-    return ["/d", "/s", "/c", `${quotedBin} ${quotedArgs}`];
+    return ["/d", "/s", "/c", `"${quotedBin} ${quotedArgs}"`];
 }
 
 function execNpmAudit(args, { stdio, encoding } = {}) {
@@ -204,6 +219,7 @@ if (require.main === module) { // NOSONAR -- Node.js CommonJS entry point patter
 
 module.exports = {
     resolveNpmBin,
+    _isUsableNpmCandidate: isUsableNpmCandidate,
     getAuditEnv,
     buildWindowsAuditArgs,
     execNpmAudit,

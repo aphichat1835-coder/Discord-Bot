@@ -332,8 +332,8 @@ class TokenCoordinator extends EventEmitter {
         return rateLimiter._acquireRateLimitSlot(this, tokenHash, options);
     }
 
-    _parse429WaitMs(err) {
-        return rateLimiter._parse429WaitMs(err);
+    _parse429WaitMs(err, options) {
+        return rateLimiter._parse429WaitMs(err, options);
     }
 
     _is429Error(err) {
