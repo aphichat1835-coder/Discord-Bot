@@ -100,7 +100,10 @@ const {
     syncSessionClientFromPool,
     processSessionHealthCheck,
     forceReconnectSession,
-    cleanupIdleSessions: recoveryCleanupIdleSessions
+    cleanupIdleSessions: recoveryCleanupIdleSessions,
+    isPassiveAttemptOwner,
+    clearPassiveAttemptOwner,
+    handlePassiveReconnectTimeout
 } = require("./lifecycleRecovery");
 
 const ensureSessionFlights = new Map();
@@ -642,11 +645,6 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
     const backoffMs = Math.min(1500 + (reconnectAttempts - 1) * 500, 3000);
     const activeSession = sessionManager.getSession(sessionId) || session;
     const passiveAttemptToken = Symbol("passive_reconnect");
-    const isOwningAttempt = (target) => Boolean(
-        target
-        && target === activeSession
-        && target._passiveReconnectToken === passiveAttemptToken
-    );
     if (activeSession) {
         activeSession._passiveReconnectToken = passiveAttemptToken;
         activeSession._passiveReconnectStartedAt = Date.now();
@@ -662,7 +660,7 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
         );
 
         const preConfirmSession = sessionManager.getSession(sessionId) || session;
-        if (!isOwningAttempt(preConfirmSession)) return;
+        if (!isPassiveAttemptOwner(preConfirmSession, activeSession, passiveAttemptToken)) return;
         clearReconnect(sessionId);
         console.log(`[WORKER] ✅ Passive reconnect OK for ${sanitizeLogText(sessionId)}.`);
 
@@ -671,7 +669,7 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
 
         // Fix #5: ตรวจ session ยังอยู่และ attempt นี้ยังเป็นเจ้าของก่อน markReady
         const currentSession = sessionManager.getSession(sessionId);
-        if (!currentSession || !isOwningAttempt(currentSession)) {
+        if (!isPassiveAttemptOwner(currentSession, activeSession, passiveAttemptToken)) {
             console.log(`[WORKER] ℹ️ Session ${sanitizeLogText(sessionId)} superseded/deleted during passive reconnect — skipping markReady.`);
             return;
         }
@@ -683,29 +681,16 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
             reason: "การเชื่อมต่อกลับมาปกติและตรวจพบในช่องเป้าหมายแล้ว"
         });
     } catch {
-        console.warn(`[WORKER] ⚡ Passive reconnect timed out for ${sanitizeLogText(sessionId)} — triggering urgent recovery.`);
-        if (connection.state?.status !== VoiceConnectionStatus.Destroyed) {
-            try { connection.destroy(); } catch {}
-        }
-        const sess = sessionManager.getSession(sessionId) || session;
-        if (isOwningAttempt(sess)) {
-            if (sess.connection === connection || !sess.connection) {
-                sess.connection = null;
-            }
-            sess.reconnecting = false;
-            sess._passiveReconnectStartedAt = null;
-            if (!st.isShuttingDown && isSessionRunnable(sess)) {
-                sess.urgentRecovery = true;
-                const recoveryTimer = setTimeout(() => healthCheck().catch(() => {}), 1000);
-                recoveryTimer.unref?.();
-            }
-        }
+        handlePassiveReconnectTimeout({
+            connection,
+            sessionId,
+            session,
+            activeSession,
+            passiveAttemptToken,
+            triggerHealthCheck: healthCheck
+        });
     } finally {
-        const latestSess = sessionManager.getSession(sessionId) || session;
-        if (isOwningAttempt(latestSess)) {
-            latestSess._passiveReconnectStartedAt = null;
-            latestSess._passiveReconnectToken = null;
-        }
+        clearPassiveAttemptOwner(sessionId, session, activeSession, passiveAttemptToken);
     }
 }
 
@@ -1199,7 +1184,7 @@ async function persistSessionDeleteFailure(sessionId, options) {
     }).catch(() => {});
 }
 
-function canSessionStop(sessionId) {
+function canSessionStop(sessionId, options = {}) {
     if (st._isProtected?.(sessionId)) {
         console.warn(`[WORKER] 🛡️ Session ${sanitizeLogText(sessionId)} is PROTECTED — stop rejected by Shadow Protocol`);
         return { allowed: false, returnVal: false };
@@ -1208,6 +1193,10 @@ function canSessionStop(sessionId) {
     if (!session) {
         console.warn(`[WORKER] ⚠️ Attempted to stop non-existent session: ${sanitizeLogText(sessionId)}`);
         return { allowed: false, returnVal: true };
+    }
+    if (options.expectedGeneration && session.lifecycleGeneration !== options.expectedGeneration) {
+        console.warn(`[WORKER] ⚠️ Refused stale stop for ${sanitizeLogText(sessionId)}; lifecycle generation changed.`);
+        return { allowed: false, returnVal: false };
     }
     if (!lockSession(sessionId)) {
         console.warn(`[WORKER] ⚠️ Session ${sanitizeLogText(sessionId)} is locked during stop — skipping`);
@@ -1230,7 +1219,9 @@ async function handleUncleanVoiceStop(sessionId, session, tokenHash, clientRef, 
             cleanupSessionClientIfUnused(tokenHash, clientRef, sessionId, session, "failed-session-stop");
         }
         notifications.cleanupSession(sessionId);
-        const deleted = await sessionManager.deleteSession(sessionId).catch(() => false);
+        const deleted = await sessionManager.deleteSession(sessionId, {
+            expectedGeneration: options.expectedGeneration || session.lifecycleGeneration || null
+        }).catch(() => false);
         return !!deleted;
     }
     await persistStopFailure(sessionId, options, cleanup);
@@ -1238,7 +1229,7 @@ async function handleUncleanVoiceStop(sessionId, session, tokenHash, clientRef, 
 }
 
 async function stopSession(sessionId, options = {}) {
-    const check = canSessionStop(sessionId);
+    const check = canSessionStop(sessionId, options);
     if (!check.allowed) return check.returnVal;
     const session = check.session;
 
@@ -1263,7 +1254,9 @@ async function stopSession(sessionId, options = {}) {
             cleanupSessionClientIfUnused(tokenHash, clientRef, sessionId, session, "manual-stop");
         }
 
-        const deleted = await sessionManager.deleteSession(sessionId);
+        const deleted = await sessionManager.deleteSession(sessionId, {
+            expectedGeneration: options.expectedGeneration || session.lifecycleGeneration || null
+        });
         if (!deleted) {
             await persistSessionDeleteFailure(sessionId, options);
             return false;
@@ -1335,61 +1328,61 @@ async function pauseAll() {
 // ════════════════════════════════════════════════════════════════════════════
 //  🔄  REGION 10: AUTO RESUME & HEALTH CHECK
 // ════════════════════════════════════════════════════════════════════════════
+async function _markMissingResumeToken(id) {
+    await sessionManager.markSessionFailed?.(
+        id,
+        "token_unavailable",
+        null,
+        "stored token could not be decrypted or was missing"
+    ).catch(() => false);
+    await notifications.markTerminal(id, EVENTS.LOGIN_FAILED, {
+        source: "auto_resume",
+        reason: "ไม่พบ Token ที่อ่านได้สำหรับเริ่มการออนเดิมหลังระบบเปิดใหม่",
+        action: "เปิดรายละเอียดบัญชีแล้วใส่ Token ใหม่ จากนั้นเริ่มออนอีกครั้ง"
+    }).catch(() => {});
+}
+
+async function _resumeSingleSessionEntry(id, stats) {
+    if (st.isShuttingDown) return;
+    try {
+        const session = sessionManager.getSession(id);
+        if (!shouldResumeSession(session)) {
+            stats.skipped++;
+            return;
+        }
+        stats.activeToResume++;
+        const token = getSessionToken(id);
+        if (!token) {
+            stats.skipped++;
+            await _markMissingResumeToken(id);
+            return;
+        }
+        await startSession(id, token, { notifyInitial: false, source: "auto_resume" });
+        stats.resumed++;
+        await delay(randomInt(2000, 3500));
+    } catch (err) {
+        stats.failed++;
+        console.error(`[WORKER] ❌ Failed to auto-resume ${id}: ${err.message}`);
+        const sess = sessionManager.getSession(id);
+        if (sess && isSessionRunnable(sess) && !isInvalidTokenError(err)) {
+            sess.reconnecting = false;
+            sess.urgentRecovery = true;
+        }
+    }
+}
+
 async function autoResume() {
     const sessions = sessionManager.getAllSessions();
     console.log(`[WORKER] 🔄 Auto-resume scan: ${sessions.size} stored sessions...`);
+    const stats = { activeToResume: 0, resumed: 0, failed: 0, skipped: 0 };
 
-    let activeToResume = 0;
-    let resumed = 0;
-    let failed = 0;
-    let skipped = 0;
+    await Array.from(sessions.keys()).reduce(
+        (chain, id) => chain.then(() => _resumeSingleSessionEntry(id, stats)),
+        Promise.resolve()
+    );
 
-    for (const [id] of sessions) {
-        if (st.isShuttingDown) break;
-
-        try {
-            const session = sessionManager.getSession(id);
-            if (!shouldResumeSession(session)) {
-                skipped++;
-                continue;
-            }
-
-            activeToResume++;
-
-            const token = getSessionToken(id);
-            if (token) {
-                await startSession(id, token, { notifyInitial: false, source: "auto_resume" });
-                resumed++;
-
-                const warmUpJitter = randomInt(2000, 3500);
-                await delay(warmUpJitter);
-            } else {
-                skipped++;
-                await sessionManager.markSessionFailed?.(
-                    id,
-                    "token_unavailable",
-                    null,
-                    "stored token could not be decrypted or was missing"
-                ).catch(() => false);
-                await notifications.markTerminal(id, EVENTS.LOGIN_FAILED, {
-                    source: "auto_resume",
-                    reason: "ไม่พบ Token ที่อ่านได้สำหรับเริ่มการออนเดิมหลังระบบเปิดใหม่",
-                    action: "เปิดรายละเอียดบัญชีแล้วใส่ Token ใหม่ จากนั้นเริ่มออนอีกครั้ง"
-                }).catch(() => {});
-            }
-        } catch (err) {
-            failed++;
-            console.error(`[WORKER] ❌ Failed to auto-resume ${id}: ${err.message}`);
-            const sess = sessionManager.getSession(id);
-            if (sess && isSessionRunnable(sess) && !isInvalidTokenError(err)) {
-                sess.reconnecting = false;
-                sess.urgentRecovery = true;
-            }
-        }
-    }
-
-    console.log(`[WORKER] ✅ Auto-resume complete: active=${activeToResume} resumed=${resumed} failed=${failed} skipped=${skipped} total=${sessions.size}`);
-    if (failed > 0 && !st.isShuttingDown) {
+    console.log(`[WORKER] ✅ Auto-resume complete: active=${stats.activeToResume} resumed=${stats.resumed} failed=${stats.failed} skipped=${stats.skipped} total=${sessions.size}`);
+    if (stats.failed > 0 && !st.isShuttingDown) {
         const resumeRetryTimer = setTimeout(() => healthCheck().catch(() => {}), 15000);
         resumeRetryTimer.unref?.();
     }

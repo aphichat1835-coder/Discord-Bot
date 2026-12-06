@@ -1069,6 +1069,7 @@ async function startRunner({
                 });
             } catch (roundErr) {
                 if (signal.aborted || roundErr?.message === 'aborted' || isFatalAuthError(roundErr)) throw roundErr;
+                if (!isTransientNetworkError(roundErr)) throw roundErr;
                 const targetQuest = activeOneShotQuest || getNextRunnableOneShotQuest(oneShotSession);
                 if (!targetQuest) throw roundErr;
                 // Isolate exhausted transient errors to the failing quest so remaining selected quests still run.
@@ -1119,8 +1120,10 @@ async function startRunner({
         try {
             await deliverQuestLogPayload((p) => liveMsg.edit(p), buildEmbedFn, { existingMessage: liveMsg });
             return true;
-        } catch {
-            liveMsg = null;
+        } catch (err) {
+            if (isPermanentLiveMessageError(err)) {
+                liveMsg = null;
+            }
             return false;
         }
     }
@@ -1278,6 +1281,94 @@ async function restoreScheduledRunners(client) {
     return { restored, failed };
 }
 
+function _createInitialQuestLogRecord({ invokerId, invokerTag, guildId, channelId, tokens }) {
+    try {
+        getQuestLogRepository().create({
+            invokerId,
+            invokerTag,
+            guildId,
+            channelId,
+            totalTokens: tokens.length,
+            overallStatus: 'in_progress',
+            accounts: tokens.map((t) => ({
+                maskedToken: maskToken(t),
+                encryptedToken: encryptToken(t, invokerId).packed,
+                status: 'pending'
+            }))
+        });
+    } catch (_err) {
+        // Ignored: Best-effort audit logging into QuestLogRepository
+    }
+}
+
+async function _runAdmittedAccountStart(ctx, me) {
+    const { token, index, invokerId, guildId, channelId, logChannelId, client, mode, results, accountSummaries, allocStartIndex } = ctx;
+    const accountId = me.id;
+    const username = me.username;
+    const globalName = me.global_name || null;
+    const avatarUrl = resolveDiscordAvatarUrl(me);
+
+    await withAccountAdmissionLock(accountId, async () => {
+        if (findAnyJobByAccount(accountId)) {
+            results.push({ started: false, line: `${config.emojis?.warning || '⚠️'} **${username}** : Token นี้ กำลังทำงานอยู่เเล้วในระบบ` });
+            accountSummaries.push({ index: index + 1, started: false, accountId, username, globalName, avatarUrl, statusText: 'กำลังทำงานอยู่แล้วในระบบ', token });
+            return;
+        }
+        let scheduleId = null;
+        let createdSchedule = false;
+        let previousSchedule = null;
+        if (mode === 'scheduled') {
+            const upserted = await upsertScheduledRunner({ ownerId: invokerId, guildId, channelId: logChannelId || 'dm', accountId, username, token });
+            scheduleId = String(upserted.record._id);
+            createdSchedule = upserted.createdNew;
+            previousSchedule = upserted.previousRecord || null;
+        }
+        const jobKey = mode === 'scheduled' ? `scheduled:${scheduleId}` : `${invokerId}:oneshot:${allocStartIndex()}`;
+        try {
+            await startRunner({ jobKey, ownerId: invokerId, userToken: token, channelId, logChannelId, client, mode, scheduleId, accountId, username, avatarUrl });
+        } catch (startErr) {
+            if (createdSchedule && scheduleId) await deleteScheduledRunner(scheduleId, invokerId).catch(() => {});
+            else if (!createdSchedule && scheduleId && previousSchedule) await restoreScheduledRunnerRecord(scheduleId, previousSchedule).catch(() => {});
+            throw startErr;
+        }
+        results.push({
+            started: true,
+            username,
+            line: mode === 'scheduled'
+                ? `🤖 เริ่มระบบอัตโนมัติรายวัน: **${username}**\n   ตรวจทันที และตรวจประจำเวลา **00:00 / 08:00 / 16:00 น.**`
+                : `${config.emojis?.check_alt || config.emojis?.success || '✅'} เริ่ม Quest auto : **${username}**`
+        });
+        accountSummaries.push({ index: index + 1, started: true, accountId, username, globalName, avatarUrl, statusText: 'เริ่มทำแล้ว ✅', token });
+    });
+}
+
+async function _processQuestSessionToken(ctx, token, index) {
+    const { total, onProgress, results, accountSummaries } = ctx;
+    if (!validateTokenFormat(token)) {
+        results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} Token ลำดับที่ ${index + 1} รูปแบบไม่ถูกต้อง` });
+        accountSummaries.push({ index: index + 1, started: false, statusText: 'รูปแบบ Token ไม่ถูกต้อง', token });
+        if (typeof onProgress === 'function') await onProgress(index + 1, total).catch(() => {});
+        return;
+    }
+    let me;
+    try {
+        me = await fetchMe(token);
+    } catch (authErr) {
+        const errInfo = classifyQuestStartupFetchError(index, authErr, config.emojis);
+        results.push({ started: false, line: errInfo.line });
+        accountSummaries.push({ index: index + 1, started: false, statusText: errInfo.statusText, token });
+        if (typeof onProgress === 'function') await onProgress(index + 1, total).catch(() => {});
+        return;
+    }
+    try {
+        await _runAdmittedAccountStart({ ...ctx, token, index }, me);
+    } catch (err) {
+        results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} บัญชีลำดับที่ ${index + 1} ไม่สำเร็จ: ${err.message}` });
+        accountSummaries.push({ index: index + 1, started: false, statusText: `ล้มเหลว: ${err.message}`, token });
+    }
+    if (typeof onProgress === 'function') await onProgress(index + 1, total).catch(() => {});
+}
+
 // Compatibility wrapper for user quest session batch
 async function startUserQuestSession({
     client,
@@ -1299,106 +1390,16 @@ async function startUserQuestSession({
         const results = [];
         const accountSummaries = [];
         let startIndex = Date.now();
+        _createInitialQuestLogRecord({ invokerId, invokerTag, guildId, channelId, tokens });
 
-        // Create QuestLog in SQLite
-        try {
-            getQuestLogRepository().create({
-                invokerId,
-                invokerTag,
-                guildId,
-                channelId,
-                totalTokens: tokens.length,
-                overallStatus: 'in_progress',
-                accounts: tokens.map((t) => {
-                    const encrypted = encryptToken(t, invokerId);
-                    return {
-                        maskedToken: maskToken(t),
-                        encryptedToken: encrypted.packed,
-                        status: 'pending'
-                    };
-                })
-            });
-        } catch (_err) {
-            // Ignored: Best-effort audit logging into QuestLogRepository
-        }
-
-        for (let i = 0; i < tokens.length; i++) {
-            const token = tokens[i];
-            if (!validateTokenFormat(token)) {
-                results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} Token ลำดับที่ ${i + 1} รูปแบบไม่ถูกต้อง` });
-                accountSummaries.push({ index: i + 1, started: false, statusText: 'รูปแบบ Token ไม่ถูกต้อง', token });
-                if (typeof onProgress === 'function') await onProgress(i + 1, tokens.length).catch(() => {});
-                continue;
-            }
-            try {
-                let me;
-                try {
-                    me = await fetchMe(token);
-                } catch (authErr) {
-                    const errInfo = classifyQuestStartupFetchError(i, authErr, config.emojis);
-                    results.push({ started: false, line: errInfo.line });
-                    accountSummaries.push({ index: i + 1, started: false, statusText: errInfo.statusText, token });
-                    if (typeof onProgress === 'function') await onProgress(i + 1, tokens.length).catch(() => {});
-                    continue;
-                }
-
-                const accountId = me.id;
-                const username = me.username;
-                const globalName = me.global_name || null;
-                const avatarUrl = resolveDiscordAvatarUrl(me);
-
-                await withAccountAdmissionLock(accountId, async () => {
-                    if (findAnyJobByAccount(accountId)) {
-                        results.push({ started: false, line: `${config.emojis?.warning || '⚠️'} **${username}** : Token นี้ กำลังทำงานอยู่เเล้วในระบบ` });
-                        accountSummaries.push({
-                            index: i + 1, started: false, accountId, username, globalName, avatarUrl,
-                            statusText: 'กำลังทำงานอยู่แล้วในระบบ', token
-                        });
-                        return;
-                    }
-
-                    let scheduleId = null;
-                    let createdSchedule = false;
-                    let previousSchedule = null;
-                    if (mode === 'scheduled') {
-                        const upserted = await upsertScheduledRunner({
-                            ownerId: invokerId, guildId, channelId: logChannelId || 'dm',
-                            accountId, username, token
-                        });
-                        scheduleId = String(upserted.record._id);
-                        createdSchedule = upserted.createdNew;
-                        previousSchedule = upserted.previousRecord || null;
-                    }
-
-                    const jobKey = mode === 'scheduled' ? `scheduled:${scheduleId}` : `${invokerId}:oneshot:${startIndex++}`;
-                    try {
-                        await startRunner({
-                            jobKey, ownerId: invokerId, userToken: token, channelId, logChannelId,
-                            client, mode, scheduleId, accountId, username, avatarUrl
-                        });
-                    } catch (startErr) {
-                        if (createdSchedule && scheduleId) await deleteScheduledRunner(scheduleId, invokerId).catch(() => {});
-                        else if (!createdSchedule && scheduleId && previousSchedule) await restoreScheduledRunnerRecord(scheduleId, previousSchedule).catch(() => {});
-                        throw startErr;
-                    }
-
-                    results.push({
-                        started: true, username,
-                        line: mode === 'scheduled'
-                            ? `🤖 เริ่มระบบอัตโนมัติรายวัน: **${username}**\n   ตรวจทันที และตรวจประจำเวลา **00:00 / 08:00 / 16:00 น.**`
-                            : `${config.emojis?.check_alt || config.emojis?.success || '✅'} เริ่ม Quest auto : **${username}**`
-                    });
-                    accountSummaries.push({
-                        index: i + 1, started: true, accountId, username, globalName, avatarUrl,
-                        statusText: 'เริ่มทำแล้ว ✅', token
-                    });
-                });
-            } catch (err) {
-                results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} บัญชีลำดับที่ ${i + 1} ไม่สำเร็จ: ${err.message}` });
-                accountSummaries.push({ index: i + 1, started: false, statusText: `ล้มเหลว: ${err.message}`, token });
-            }
-            if (typeof onProgress === 'function') await onProgress(i + 1, tokens.length).catch(() => {});
-        }
+        const tokenCtx = {
+            invokerId, guildId, channelId, logChannelId, client, mode, onProgress,
+            total: tokens.length, results, accountSummaries, allocStartIndex: () => startIndex++
+        };
+        await tokens.reduce(
+            (chain, token, idx) => chain.then(() => _processQuestSessionToken(tokenCtx, token, idx)),
+            Promise.resolve()
+        );
 
         dispatchQuestSessionStartedLog({
             client,

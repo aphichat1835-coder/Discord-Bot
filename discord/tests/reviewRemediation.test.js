@@ -14,6 +14,7 @@ const execution = require("../tokens/coordinator/execution");
 const { SESSION_ERROR_KEYS, getSessionErrorMessage } = require("../sessions/sessionErrors");
 const { registerRealtimeAndMetricsRoutes } = require("../index/telemetryEndpoints");
 const auth = require("../index/auth");
+const { createViewHelpers } = require("../index/viewHelpers");
 const checkAudit = require("../../scripts/checkAudit");
 const {
     ONE_SHOT_QUEST_STATUS,
@@ -158,6 +159,71 @@ test("telemetryEndpoints: SSE closes stream when session cookie authorization ex
         else process.env.API_SECRET = prevSecret;
         if (prevMaxAge === undefined) delete process.env.DASHBOARD_SESSION_MAX_AGE_MS;
         else process.env.DASHBOARD_SESSION_MAX_AGE_MS = prevMaxAge;
+    }
+});
+
+test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry and log stream script handles 401 and reconnect", () => {
+    const prevPin = process.env.DASHBOARD_PIN;
+    const prevSecret = process.env.API_SECRET;
+    process.env.DASHBOARD_PIN = "test-pin-1234";
+    process.env.API_SECRET = "test-secret-1234567890";
+    const routes = new Map();
+    const fakeApp = { get: (routePath, fn) => routes.set(routePath, fn) };
+    const oldToken = auth.makeToken({ expiresAt: Date.now() + 5000 });
+    const freshToken = auth.makeToken({ expiresAt: Date.now() + 3600_000 });
+
+    const handle = registerRealtimeAndMetricsRoutes({
+        app: fakeApp,
+        checkAuth: (_req, res) => {
+            res.setHeader("Set-Cookie", [`${auth.COOKIE_NAME}=${encodeURIComponent(freshToken)}; Path=/; HttpOnly`]);
+            return true;
+        },
+        sessionManager: { getAllSessions: () => new Map(), systemMetrics: {} },
+        voiceWorker: { getVoiceLogs: () => [] },
+        webLogs: [],
+        MAX_LOGS: 20,
+        client: { guilds: { cache: new Map() } },
+        config: {},
+        botReadyAt: Date.now(),
+        serializeVoiceSession: (s) => s,
+        getSessionToken: () => null,
+        buildRuntimeStatusPayload: () => ({ ok: true })
+    });
+
+    try {
+        const handler = routes.get("/api/events");
+        const req = new EventEmitter();
+        req.headers = { cookie: `${auth.COOKIE_NAME}=${encodeURIComponent(oldToken)}` };
+        const res = new EventEmitter();
+        res.writableEnded = false;
+        res.destroyed = false;
+        res.headers = new Map();
+        res.setHeader = (k, v) => res.headers.set(k.toLowerCase(), v);
+        res.getHeader = (k) => res.headers.get(k.toLowerCase());
+        res.flushHeaders = () => {};
+        res.write = () => true;
+        res.end = () => { res.writableEnded = true; };
+
+        handler(req, res);
+        assert.equal(res.writableEnded, false);
+        req.emit("close");
+
+        const helpers = createViewHelpers("");
+        const script = helpers.logStreamSyncScript({
+            pollUrl: "/api/logs",
+            snapshotKey: "logs",
+            payloadLogsExpr: "j",
+            pollMs: 10000,
+            liveElVar: "liveEl"
+        });
+        assert.ok(script.includes("r.status===401"));
+        assert.ok(script.includes("sseReconnectAttempts<3"));
+    } finally {
+        handle.closeAllStreams();
+        if (prevPin === undefined) delete process.env.DASHBOARD_PIN;
+        else process.env.DASHBOARD_PIN = prevPin;
+        if (prevSecret === undefined) delete process.env.API_SECRET;
+        else process.env.API_SECRET = prevSecret;
     }
 });
 
@@ -390,4 +456,205 @@ test("telemetryEndpoints: SSE 24.86d capped expiry timer rechecks remaining vali
         if (prevMaxAge === undefined) delete process.env.DASHBOARD_SESSION_MAX_AGE_MS;
         else process.env.DASHBOARD_SESSION_MAX_AGE_MS = prevMaxAge;
     }
+});
+
+test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry and log stream script handles 401 and reconnect", () => {
+    const prevPin = process.env.DASHBOARD_PIN;
+    const prevSecret = process.env.API_SECRET;
+    process.env.DASHBOARD_PIN = "test-pin-1234";
+    process.env.API_SECRET = "test-secret-1234567890";
+    const routes = new Map();
+    const fakeApp = { get: (routePath, fn) => routes.set(routePath, fn) };
+    const oldToken = auth.makeToken({ expiresAt: Date.now() + 5000 });
+    const freshToken = auth.makeToken({ expiresAt: Date.now() + 3600_000 });
+
+    const handle = registerRealtimeAndMetricsRoutes({
+        app: fakeApp,
+        checkAuth: (_req, res) => {
+            res.setHeader("Set-Cookie", [`${auth.COOKIE_NAME}=${encodeURIComponent(freshToken)}; Path=/; HttpOnly`]);
+            return true;
+        },
+        sessionManager: { getAllSessions: () => new Map(), systemMetrics: {} },
+        voiceWorker: { getVoiceLogs: () => [] },
+        webLogs: [],
+        MAX_LOGS: 20,
+        client: { guilds: { cache: new Map() } },
+        config: {},
+        botReadyAt: Date.now(),
+        serializeVoiceSession: (s) => s,
+        getSessionToken: () => null,
+        buildRuntimeStatusPayload: () => ({ ok: true })
+    });
+
+    try {
+        const handler = routes.get("/api/events");
+        const req = new EventEmitter();
+        req.headers = { cookie: `${auth.COOKIE_NAME}=${encodeURIComponent(oldToken)}` };
+        const res = new EventEmitter();
+        res.writableEnded = false;
+        res.destroyed = false;
+        res.headers = new Map();
+        res.setHeader = (k, v) => res.headers.set(k.toLowerCase(), v);
+        res.getHeader = (k) => res.headers.get(k.toLowerCase());
+        res.flushHeaders = () => {};
+        res.write = () => true;
+        res.end = () => { res.writableEnded = true; };
+
+        handler(req, res);
+        assert.equal(res.writableEnded, false);
+        req.emit("close");
+
+        const helpers = createViewHelpers("");
+        const script = helpers.logStreamSyncScript({
+            pollUrl: "/api/logs",
+            snapshotKey: "logs",
+            payloadLogsExpr: "j",
+            pollMs: 10000,
+            liveElVar: "liveEl"
+        });
+        assert.ok(script.includes("r.status===401"));
+        assert.ok(script.includes("sseReconnectAttempts<3"));
+    } finally {
+        handle.closeAllStreams();
+        if (prevPin === undefined) delete process.env.DASHBOARD_PIN;
+        else process.env.DASHBOARD_PIN = prevPin;
+        if (prevSecret === undefined) delete process.env.API_SECRET;
+        else process.env.API_SECRET = prevSecret;
+    }
+});
+
+test("http: nonceInjectedSend leaves explicitly non-HTML responses untouched even with <script text", () => {
+    const jsonPayload = JSON.stringify({ logs: [{ msg: "log with <script>alert(1)</script> text" }] });
+    const jsonHeaders = new Map([["content-type", "application/json; charset=utf-8"]]);
+    const jsonRes = {
+        locals: {},
+        get: (name) => jsonHeaders.get(String(name).toLowerCase()),
+        setHeader: (k, v) => jsonHeaders.set(String(k).toLowerCase(), v),
+        send: (b) => b
+    };
+    applySecurityHeaders({ secure: false, headers: {} }, jsonRes, () => {});
+    const sentJson = jsonRes.send(jsonPayload);
+    assert.equal(sentJson, jsonPayload);
+    assert.doesNotThrow(() => JSON.parse(sentJson));
+
+    const htmlHeaders = new Map([["content-type", "text/html; charset=utf-8"]]);
+    const htmlRes = {
+        locals: {},
+        get: (name) => htmlHeaders.get(String(name).toLowerCase()),
+        setHeader: (k, v) => htmlHeaders.set(String(k).toLowerCase(), v),
+        send: (b) => b
+    };
+    applySecurityHeaders({ secure: false, headers: {} }, htmlRes, () => {});
+    const sentHtml = htmlRes.send("<html><script>1</script></html>");
+    assert.ok(sentHtml.includes(`nonce="${htmlRes.locals.cspNonce}"`));
+});
+
+test("viewHelpers: logStreamSyncScript enters recovery status on SSE error, restores live on snapshot, and aborts stalled poll", async () => {
+    const vm = require("node:vm");
+    const helpers = createViewHelpers("");
+    const script = helpers.logStreamSyncScript({
+        pollUrl: "/api/logs",
+        snapshotKey: "logs",
+        payloadLogsExpr: "j",
+        pollMs: 10000,
+        liveElVar: "liveEl"
+    });
+
+    const liveEl = { textContent: "● live" };
+    const rendered = [];
+    const createdSources = [];
+    const intervals = [];
+    const timeouts = [];
+    let abortSignals = [];
+    let pollMode = "ok";
+
+    class FakeEventSource {
+        constructor(url) {
+            this.url = url;
+            this.listeners = new Map();
+            this.closed = false;
+            createdSources.push(this);
+        }
+        addEventListener(type, fn) {
+            this.listeners.set(type, fn);
+        }
+        emit(type, ev) {
+            this.listeners.get(type)?.(ev);
+        }
+        close() {
+            this.closed = true;
+        }
+    }
+
+    const context = {
+        EventSource: FakeEventSource,
+        AbortController,
+        Promise,
+        Error,
+        Array,
+        JSON,
+        encodeURIComponent,
+        location: { pathname: "/logs", search: "" },
+        window: { location: { href: "" }, addEventListener: () => {} },
+        liveEl,
+        render: (items) => rendered.push(items),
+        dashboardInterval: (fn, ms) => intervals.push({ fn, ms }),
+        fetch: (_url, opts) => {
+            if (opts?.signal) abortSignals.push(opts.signal);
+            if (pollMode === "ok") {
+                return Promise.resolve({
+                    status: 200,
+                    ok: true,
+                    json: () => Promise.resolve([{ msg: "polled" }])
+                });
+            }
+            if (pollMode === "stall_json") {
+                return Promise.resolve({
+                    status: 200,
+                    ok: true,
+                    json: () => new Promise(() => {})
+                });
+            }
+            return new Promise(() => {});
+        },
+        setTimeout: (fn, ms) => {
+            const id = timeouts.length + 1;
+            timeouts.push({ id, fn, ms, cleared: false });
+            return id;
+        },
+        clearTimeout: (id) => {
+            const entry = timeouts.find((t) => t.id === id);
+            if (entry) entry.cleared = true;
+        }
+    };
+
+    vm.runInNewContext(script, context);
+    assert.equal(createdSources.length, 1);
+
+    // 1. Trigger SSE error -> enters recovery status immediately before poll finishes, then schedules reconnect
+    const firstEs = createdSources[0];
+    const errPromise = firstEs.onerror();
+    assert.equal(firstEs.closed, true);
+    assert.equal(liveEl.textContent, "● reconnecting");
+    await errPromise;
+    assert.equal(rendered.length, 1);
+
+    // Trigger scheduled SSE reconnect and receive snapshot -> restores "● live"
+    const reconnectTimer = timeouts.find((t) => t.ms === 3000 && !t.cleared);
+    assert.ok(reconnectTimer);
+    reconnectTimer.fn();
+    assert.equal(createdSources.length, 2);
+    createdSources[1].emit("snapshot", { data: JSON.stringify({ logs: [{ msg: "live" }] }) });
+    assert.equal(liveEl.textContent, "● live");
+
+    // 2. Stalled response.json() hits poll deadline, aborts AbortController, and starts polling fallback
+    pollMode = "stall_json";
+    const secondErrPromise = createdSources[1].onerror();
+    const deadlineTimer = timeouts.filter((t) => !t.cleared).at(-1);
+    assert.ok(deadlineTimer && deadlineTimer.ms >= 2000 && deadlineTimer.ms <= 5000);
+    deadlineTimer.fn();
+    await secondErrPromise;
+    assert.equal(abortSignals.at(-1)?.aborted, true);
+    assert.equal(liveEl.textContent, "● polling");
+    assert.equal(intervals.length, 1);
 });

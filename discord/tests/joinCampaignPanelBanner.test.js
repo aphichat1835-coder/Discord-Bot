@@ -248,3 +248,53 @@ test("Launcher mode select retries update without banner file on 50013 Missing P
         if (repoDesc) Object.defineProperty(database.repositories, "joinCampaign", repoDesc);
     }
 });
+
+test("resolveMessageBannerOptions reuses existing Discord attachment id or CDN URL without re-uploading GIF and falls back on 50013", async () => {
+    const mode = getMode("ALL_TO_TARGET");
+    const att = { id: "att-persisted-1", name: JOIN_PANEL_BANNER_ATTACHMENT_NAME };
+    const optsFromId = resolveMessageBannerOptions({ attachments: new Map([["att-persisted-1", att]]) });
+    assert.equal(optsFromId.includeFiles, false);
+    assert.equal(optsFromId.allowAttachmentReference, true);
+    assert.deepEqual(optsFromId.retainedAttachments, [att]);
+
+    const launcherWithId = require("../features/joinCampaign/ui/panelBuilder").buildLauncherPanelPayload({
+        mode,
+        ...optsFromId
+    });
+    assert.equal(launcherWithId.files, undefined);
+    assert.deepEqual(launcherWithId.attachments, [att]);
+
+    const cdnUrl = `https://cdn.discordapp.com/attachments/1/2/${JOIN_PANEL_BANNER_ATTACHMENT_NAME}?ex=1`;
+    const optsFromCdn = resolveMessageBannerOptions({
+        attachments: new Map(),
+        embeds: [{ image: { url: cdnUrl } }]
+    });
+    assert.equal(optsFromCdn.includeFiles, false);
+    assert.equal(optsFromCdn.bannerImageUrl, cdnUrl);
+    const panelWithCdn = buildPanelPayload({ mode, readyCount: 3, targetGuildName: "Target", ...optsFromCdn });
+    assert.equal(panelWithCdn.files, undefined);
+    assert.equal(panelWithCdn.embeds[0].toJSON().image?.url, cdnUrl);
+
+    const editCalls = [];
+    const restrictedMsg = {
+        attachments: [att],
+        edit: async payload => {
+            editCalls.push(payload);
+            if (payload.attachments) {
+                const err = new Error("Missing Permissions");
+                err.code = 50013;
+                throw err;
+            }
+            return restrictedMsg;
+        }
+    };
+    await editMessageWithBannerPayload(restrictedMsg, bannerOpts => buildPanelPayload({
+        mode,
+        readyCount: 3,
+        targetGuildName: "Target",
+        ...bannerOpts
+    }));
+    assert.equal(editCalls.length, 2);
+    assert.equal(editCalls[1].attachments, undefined);
+    assert.equal(editCalls[1].embeds[0].toJSON().image, undefined);
+});

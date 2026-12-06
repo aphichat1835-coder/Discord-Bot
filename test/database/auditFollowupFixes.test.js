@@ -12,7 +12,7 @@ const { getCacheManager } = require("../../database/sqlite/cache/cacheManager");
 const { runEmergencyTrim } = require("../../database/sqlite/maintenance/emergencyTrim");
 const { sanitizeDetails } = require("../../database/sqlite/repositories/history/bufferPolicy");
 const { VoiceEventRepository } = require("../../database/sqlite/repositories/history/VoiceEventRepository");
-const { createBackup, listBackups } = require("../../database/sqlite/maintenance/backup");
+const { createBackup, listBackups, _test: backupTest } = require("../../database/sqlite/maintenance/backup");
 const { prunePreRestoreBackups, restoreDatabase } = require("../../scripts/db/restoreSqlite");
 const databaseService = require("../../database/services/databaseService");
 const dmService = require("../../discord/dm/service");
@@ -407,6 +407,94 @@ describe("Audit Follow-up Architecture & Invariants Suite", () => {
             assert.ok(fs.existsSync(resB.path)); // nosemgrep -- backup artifact path returned by createBackup under tempDir
             dbA.close();
             dbB.close();
+        });
+
+        test("backup lock preserves live owners past lockMaxAgeMs, detects Linux PID reuse, and serializes overlapping manual backups cleanly", async () => {
+            assert.equal(backupTest.isBackupLockStale({ pid: process.pid, createdAt: Date.now() - 3_600_000 }, null, {
+                incompleteLockGraceMs: 5000,
+                lockMaxAgeMs: 1000,
+                now: Date.now()
+            }), false);
+            assert.equal(backupTest.isBackupLockStale({ pid: -1, createdAt: Date.now() }, null, {
+                incompleteLockGraceMs: 5000,
+                lockMaxAgeMs: 1000,
+                now: Date.now()
+            }), true);
+
+            if (process.platform === "linux") {
+                const bootId = backupTest.readLinuxBootId();
+                const startTicks = backupTest.readLinuxProcessStartTicks(process.pid);
+                if (bootId) {
+                    assert.equal(backupTest.isPidReusedOnLinux({ linuxBootId: `${bootId}-different` }, process.pid), true);
+                }
+                if (startTicks) {
+                    assert.equal(backupTest.isPidReusedOnLinux({ linuxBootId: bootId, linuxStartTicks: `${startTicks}9` }, process.pid), true);
+                    assert.equal(backupTest.isPidReusedOnLinux({ linuxBootId: bootId, linuxStartTicks: startTicks }, process.pid), false);
+                }
+            }
+
+            const bDirSame = path.join(tempDir, "backups-sequential-same");
+            fs.mkdirSync(bDirSame, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const dbSame = new Database(":memory:");
+            runMigrations(dbSame);
+            const [firstRes, secondRes] = await Promise.all([
+                createBackup(dbSame, { backupDir: bDirSame, maxBackups: 5, skipSpaceCheck: true }),
+                createBackup(dbSame, { backupDir: bDirSame, maxBackups: 5, skipSpaceCheck: true })
+            ]);
+            assert.equal(firstRes.ok, true);
+            assert.equal(secondRes.ok, true);
+            assert.notEqual(firstRes.path, secondRes.path);
+            dbSame.close();
+        });
+
+        test("backup lock retries acquisition on ENOENT during inspection and refuses to unlink a replacement lock", () => {
+            const bDirRace = path.join(tempDir, "backups-lock-race");
+            fs.mkdirSync(bDirRace, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const lockFile = path.join(bDirRace, ".backup.lock");
+
+            // 1. Disappearing lock during inspection (ENOENT) triggers retry and acquires cleanly
+            const missingObserved = backupTest.inspectBackupLock(lockFile, { incompleteLockGraceMs: 5000 });
+            assert.equal(missingObserved.missing, true);
+            const enoentResult = backupTest.recoverObservedStaleBackupLock(
+                lockFile,
+                missingObserved,
+                { incompleteLockGraceMs: 5000 },
+                () => fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, instanceId: "fresh-1" })) // nosemgrep -- lockFile inside os.tmpdir()
+            );
+            assert.equal(enoentResult.acquired, true);
+            assert.equal(fs.existsSync(lockFile), true); // nosemgrep -- lockFile inside os.tmpdir()
+            fs.unlinkSync(lockFile); // nosemgrep -- lockFile inside os.tmpdir()
+
+            // 2. Stale observation superseded by a live replacement lock must NOT unlink the replacement
+            fs.writeFileSync(lockFile, JSON.stringify({ // nosemgrep -- lockFile inside os.tmpdir()
+                pid: -1,
+                instanceId: "stale-owner-1",
+                createdAt: Date.now() - 60_000
+            }));
+            const staleObserved = backupTest.inspectBackupLock(lockFile, { incompleteLockGraceMs: 5000 });
+            assert.equal(staleObserved.stale, true);
+
+            // Simulate Process A replacing the stale lock with its own live lock before Process B clears it
+            fs.writeFileSync(lockFile, JSON.stringify({ // nosemgrep -- lockFile inside os.tmpdir()
+                pid: process.pid,
+                instanceId: "live-replacement-2",
+                createdAt: Date.now()
+            }));
+
+            const recoveryAfterReplace = backupTest.recoverObservedStaleBackupLock(
+                lockFile,
+                staleObserved,
+                { incompleteLockGraceMs: 5000 },
+                () => {
+                    throw new Error("Should not attempt lock creation over live replacement");
+                }
+            );
+            assert.equal(recoveryAfterReplace.acquired, false);
+            assert.equal(recoveryAfterReplace.retry, false);
+            assert.equal(fs.existsSync(lockFile), true); // nosemgrep -- lockFile inside os.tmpdir()
+            const surviving = JSON.parse(fs.readFileSync(lockFile, "utf8")); // nosemgrep -- lockFile inside os.tmpdir()
+            assert.equal(surviving.instanceId, "live-replacement-2");
+            fs.unlinkSync(lockFile); // nosemgrep -- lockFile inside os.tmpdir()
         });
     });
 });

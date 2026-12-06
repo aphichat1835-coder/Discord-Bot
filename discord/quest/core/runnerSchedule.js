@@ -27,8 +27,10 @@ async function runOneShotRoundWithTransientRetry({
     signal,
     delaysMs = ONE_SHOT_TRANSIENT_DELAYS_MS
 }) {
-    let attempt = 0;
-    while (!signal?.aborted) {
+    async function executeAttempt(attempt) {
+        if (signal?.aborted) {
+            throw new Error('aborted');
+        }
         try {
             return await runRound();
         } catch (error) {
@@ -36,18 +38,18 @@ async function runOneShotRoundWithTransientRetry({
                 throw error;
             }
             const delayMs = delaysMs.at(attempt);
-            attempt += 1;
-            addLog?.(`🌐 ${username}: NETWORK RETRY (${attempt}/${delaysMs.length}) — อีก ${Math.round(delayMs / 1000)} วินาที`);
+            const nextAttempt = attempt + 1;
+            addLog?.(`🌐 ${username}: NETWORK RETRY (${nextAttempt}/${delaysMs.length}) — อีก ${Math.round(delayMs / 1000)} วินาที`);
             try {
                 await render?.();
             } catch {
                 // Best-effort log render before retry wait
             }
             await sleep(delayMs, signal);
+            return executeAttempt(nextAttempt);
         }
     }
-    const abortErr = new Error('aborted');
-    return Promise.reject(abortErr);
+    return executeAttempt(0);
 }
 
 function zonedParts(date, timeZone) {

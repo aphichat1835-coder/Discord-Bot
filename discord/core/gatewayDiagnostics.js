@@ -28,6 +28,7 @@ function registerGatewayDiagnostics(client, options = {}) {
     const context = safeLabel(options.context, "runtime");
     const prefix = `[GATEWAY] client=${clientName} context=${context}`;
     const openShardAlerts = new Map();
+    const latestShardIncidents = new Map();
     let shardIncidentSeq = 0;
 
     function markShardAlertOpen(sId) {
@@ -37,7 +38,15 @@ function registerGatewayDiagnostics(client, options = {}) {
                 const oldest = openShardAlerts.keys().next().value;
                 if (oldest !== undefined) openShardAlerts.delete(oldest);
             }
-            openShardAlerts.set(key, { openedAt: Date.now(), incidentId: ++shardIncidentSeq });
+            const incidentId = ++shardIncidentSeq;
+            if (latestShardIncidents.has(key)) {
+                latestShardIncidents.delete(key);
+            } else if (latestShardIncidents.size >= OPEN_ALERT_SHARDS_MAX) {
+                const oldest = latestShardIncidents.keys().next().value;
+                if (oldest !== undefined) latestShardIncidents.delete(oldest);
+            }
+            latestShardIncidents.set(key, incidentId);
+            openShardAlerts.set(key, { openedAt: Date.now(), incidentId });
         }
     }
 
@@ -51,6 +60,7 @@ function registerGatewayDiagnostics(client, options = {}) {
     function restoreShardAlertOpen(sId, entry) {
         if (!entry) return;
         const key = `${clientName}:${sId}`;
+        if (latestShardIncidents.get(key) !== entry.incidentId) return;
         if (!openShardAlerts.has(key)) {
             openShardAlerts.set(key, entry);
         }

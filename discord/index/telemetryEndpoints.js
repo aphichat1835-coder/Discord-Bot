@@ -3,6 +3,16 @@
 const auth = require("./auth");
 const MAX_SSE_CLIENTS = 20;
 
+const ESCAPED_PROM_QUOTE = String.raw`\"`;
+
+function formatPromLabelPairs(labelObj) {
+    if (!labelObj) return "";
+    const pairs = Object.entries(labelObj)
+        .map(([k, v]) => `${k}="${String(v).replaceAll('"', ESCAPED_PROM_QUOTE)}"`)
+        .join(",");
+    return `{${pairs}}`;
+}
+
 function formatPrometheusMetric(name, help, type, value, labels = null) {
     const lines = [
         `# HELP ${name} ${help}`,
@@ -10,18 +20,33 @@ function formatPrometheusMetric(name, help, type, value, labels = null) {
     ];
     if (Array.isArray(value)) {
         for (const item of value) {
-            const labelStr = item.labels
-                ? `{${Object.entries(item.labels).map(([k, v]) => `${k}="${String(v).replaceAll('"', '\\"')}"`).join(",")}}`
-                : "";
-            lines.push(`${name}${labelStr} ${Number(item.value) || 0}`);
+            lines.push(`${name}${formatPromLabelPairs(item.labels)} ${Number(item.value) || 0}`);
         }
     } else {
-        const labelStr = labels
-            ? `{${Object.entries(labels).map(([k, v]) => `${k}="${String(v).replaceAll('"', '\\"')}"`).join(",")}}`
-            : "";
-        lines.push(`${name}${labelStr} ${Number(value) || 0}`);
+        lines.push(`${name}${formatPromLabelPairs(labels)} ${Number(value) || 0}`);
     }
     return lines.join("\n");
+}
+
+function isClientAuthorizationExpired(entry, now = Date.now()) {
+    return Number.isFinite(entry.expiresAt) && now >= entry.expiresAt;
+}
+
+function extractCookieFromSetHeader(setCookieHeader, cookieName) {
+    let list = [];
+    if (Array.isArray(setCookieHeader)) {
+        list = setCookieHeader;
+    } else if (setCookieHeader) {
+        list = [setCookieHeader];
+    }
+    const prefix = `${cookieName}=`;
+    for (const item of list) {
+        const firstPart = String(item || "").split(";")[0].trim();
+        if (firstPart.startsWith(prefix)) {
+            return firstPart.slice(prefix.length);
+        }
+    }
+    return null;
 }
 
 function buildPrometheusMetricsText({ sessionManager, client, dmService, tokenCoordinator }) {
@@ -92,10 +117,6 @@ function registerRealtimeAndMetricsRoutes({
             try { res.end(); } catch {}
         }
         stopSseTimersIfIdle();
-    }
-
-    function isClientAuthorizationExpired(entry, now = Date.now()) {
-        return Number.isFinite(entry.expiresAt) && now >= entry.expiresAt;
     }
 
     function attachDrainListener(entry) {
@@ -188,18 +209,6 @@ function registerRealtimeAndMetricsRoutes({
             }, 15000);
             sseKeepaliveTimer.unref?.();
         }
-    }
-
-    function extractCookieFromSetHeader(setCookieHeader, cookieName) {
-        const list = Array.isArray(setCookieHeader) ? setCookieHeader : (setCookieHeader ? [setCookieHeader] : []);
-        const prefix = `${cookieName}=`;
-        for (const item of list) {
-            const firstPart = String(item || "").split(";")[0].trim();
-            if (firstPart.startsWith(prefix)) {
-                return firstPart.slice(prefix.length);
-            }
-        }
-        return null;
     }
 
     function resolveStreamExpiryMs(req, res) {

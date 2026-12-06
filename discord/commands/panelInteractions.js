@@ -92,22 +92,36 @@ async function syncAffectedPanels(interaction, deps) {
     await deps.updateAllPanels?.();
 }
 
-async function stopSessionWithBusyRetry(voiceWorker, sessionId, stopOptions) {
+async function stopSessionWithBusyRetry(voiceWorker, sessionId, stopOptions = {}) {
     const maxAttempts = 4;
     const retryDelayMs = 150;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const expectedGeneration = stopOptions.expectedGeneration ?? sessionManager.getSession?.(sessionId)?.lifecycleGeneration ?? null;
+    const attemptStopOptions = expectedGeneration && !stopOptions.expectedGeneration
+        ? { ...stopOptions, expectedGeneration }
+        : stopOptions;
+    async function attemptStop(attempt) {
+        const currentBefore = sessionManager.getSession?.(sessionId);
+        if (expectedGeneration && (!currentBefore || currentBefore.lifecycleGeneration !== expectedGeneration)) {
+            return false;
+        }
         const wasLockedBefore = Boolean(sessionManager.isSessionLocked?.(sessionId));
-        const stopped = await voiceWorker.stopSession(sessionId, stopOptions);
+        const stopped = await voiceWorker.stopSession(sessionId, attemptStopOptions);
         if (stopped) return true;
 
-        const stillExists = Boolean(sessionManager.getSession?.(sessionId));
+        const currentAfter = sessionManager.getSession?.(sessionId);
         const isLockedAfter = Boolean(sessionManager.isSessionLocked?.(sessionId));
-        if (!stillExists || (!wasLockedBefore && !isLockedAfter) || attempt === maxAttempts) {
+        if (
+            !currentAfter
+            || (expectedGeneration && currentAfter.lifecycleGeneration !== expectedGeneration)
+            || (!wasLockedBefore && !isLockedAfter)
+            || attempt >= maxAttempts
+        ) {
             return false;
         }
         await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        return attemptStop(attempt + 1);
     }
-    return false;
+    return attemptStop(1);
 }
 
 async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
@@ -132,7 +146,13 @@ async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
         actorNotified: true
     };
     const stopResults = await Promise.allSettled(
-        allSessions.map((s) => stopSessionWithBusyRetry(voiceWorker, s.sessionId, stopOptions))
+        allSessions.map((s) => {
+            const expectedGeneration = s.lifecycleGeneration ?? sessionManager.getSession?.(s.sessionId)?.lifecycleGeneration ?? null;
+            const sessionStopOptions = expectedGeneration
+                ? { ...stopOptions, expectedGeneration }
+                : stopOptions;
+            return stopSessionWithBusyRetry(voiceWorker, s.sessionId, sessionStopOptions);
+        })
     );
     let stopped = 0;
     let failed = 0;
@@ -504,15 +524,21 @@ function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failur
 
 const BATCH_LOGIN_CONCURRENCY = 2;
 
-const LEADING_CUSTOM_EMOJI_RE = /^<a?:[^:>\s]{1,64}:\d{1,25}>\s*/;
-const LEADING_UNICODE_EMOJI_RE = /^(?:\u26A0\uFE0F?|\u2139\uFE0F?|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?|[❌⛔🛑✅🔒⏳])\s*/u;
+const LEADING_CUSTOM_EMOJI_RE = /^<a?:[^:>\s]{1,64}:\d{1,25}>/;
+const LEADING_UNICODE_EMOJI_RE = /^[\u2139\u23F3\u2600-\u27BF\u{1F300}-\u{1FAFF}]/u;
 
 function stripLeadingErrorDecoration(errorMessage) {
-    let text = String(errorMessage || "").replace(/^>\s*/, "");
+    let text = String(errorMessage || "").trimStart();
+    if (text.startsWith(">")) text = text.slice(1).trimStart();
     for (let i = 0; i < 8; i++) {
-        const next = text
-            .replace(LEADING_CUSTOM_EMOJI_RE, "")
-            .replace(LEADING_UNICODE_EMOJI_RE, "");
+        let next = text.replace(LEADING_CUSTOM_EMOJI_RE, "");
+        if (next === text) {
+            next = text.replace(LEADING_UNICODE_EMOJI_RE, "");
+            if (next !== text && next.startsWith("\uFE0F")) {
+                next = next.slice(1);
+            }
+        }
+        next = next.trimStart();
         if (next === text) break;
         text = next;
     }
@@ -591,39 +617,47 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
         }).catch(() => {});
     }
 
-    async function runWorker(workerIdx) {
-        if (workerIdx > 0 && tokens.length > 1) {
-            await new Promise(resolve => setTimeout(resolve, 150 * workerIdx));
+    async function runNextBatchEntry() {
+        if (cursor >= tokens.length) return;
+        const currentIdx = cursor++;
+        const currentToken = tokens.at(currentIdx);
+        let entryResult;
+        try {
+            entryResult = await runSingleModalLoginEntry(
+                currentToken,
+                currentIdx,
+                fields,
+                interaction,
+                client,
+                modalDeps,
+                tokens.length
+            );
+        } catch (err) {
+            entryResult = {
+                ok: false,
+                failure: {
+                    index: currentIdx + 1,
+                    token: currentToken,
+                    reason: stripLeadingErrorDecoration(err?.message) || "เชื่อมต่อไม่สำเร็จ"
+                }
+            };
         }
-        while (cursor < tokens.length) {
-            const currentIdx = cursor++;
-            const currentToken = tokens.at(currentIdx);
-            let entryResult;
-            try {
-                entryResult = await runSingleModalLoginEntry(
-                    currentToken,
-                    currentIdx,
-                    fields,
-                    interaction,
-                    client,
-                    modalDeps,
-                    tokens.length
-                );
-            } catch (err) {
-                entryResult = {
-                    ok: false,
-                    failure: {
-                        index: currentIdx + 1,
-                        token: currentToken,
-                        reason: stripLeadingErrorDecoration(err?.message) || "เชื่อมต่อไม่สำเร็จ"
-                    }
-                };
+        outcomeMap.set(currentIdx, entryResult);
+        completed++;
+        if (entryResult?.ok) okCount++;
+        else failCount++;
+        maybeReportBatchProgress();
+        return runNextBatchEntry();
+    }
+
+    async function runWorker(workerIdx) {
+        try {
+            if (workerIdx > 0 && tokens.length > 1) {
+                await new Promise(resolve => setTimeout(resolve, 150 * workerIdx));
             }
-            outcomeMap.set(currentIdx, entryResult);
-            completed++;
-            if (entryResult?.ok) okCount++;
-            else failCount++;
-            maybeReportBatchProgress();
+            await runNextBatchEntry();
+        } catch (workerErr) {
+            console.warn("[PANEL] Batch login worker encountered unexpected error:", workerErr?.message || workerErr);
         }
     }
 

@@ -87,9 +87,11 @@ const ALLOWED_DEV_EXCEPTIONS = [
     }
 ];
 
+const ESCAPED_QUOTE = String.raw`\"`;
+
 function buildWindowsAuditArgs(npmBin, args) {
-    const quotedBin = `"${String(npmBin).replaceAll('"', '\\"')}"`;
-    const quotedArgs = args.map(arg => `"${String(arg).replaceAll('"', '\\"')}"`).join(" ");
+    const quotedBin = `"${String(npmBin).replaceAll('"', ESCAPED_QUOTE)}"`;
+    const quotedArgs = args.map(arg => `"${String(arg).replaceAll('"', ESCAPED_QUOTE)}"`).join(" ");
     return ["/d", "/s", "/c", `"${quotedBin} ${quotedArgs}"`];
 }
 

@@ -215,7 +215,7 @@ function logVoiceDependencyStatusOnce() {
     voiceDependencyReported = true;
     try {
         const report = String(generateDependencyReport?.() || "");
-        const daveMatch = report.match(/@snazzah\/davey:\s*([^\r\n]+)/i);
+        const daveMatch = /@snazzah\/davey:\s*([^\r\n]+)/i.exec(report);
         const daveVersion = daveMatch ? daveMatch[1].trim() : "not-found";
         const daveReady = Boolean(daveMatch && !/not\s*found/i.test(daveVersion));
         const aesGcm = /aes-256-gcm:\s*yes/i.test(report);

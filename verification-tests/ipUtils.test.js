@@ -695,6 +695,8 @@ describe('normalizeIP regression cases', () => {
         const origBaseUrl = process.env.IP_LOOKUP_API_BASE_URL;
         const origFallbackEnabled = process.env.IP_LOOKUP_FALLBACK_ENABLED;
         const origConsensusEnabled = process.env.IP_LOOKUP_CONSENSUS_ENABLED;
+        const origMaxmindAccountId = process.env.MAXMIND_ACCOUNT_ID;
+        const origMaxmindLicenseKey = process.env.MAXMIND_LICENSE_KEY;
         const releases = [];
         let fetchCalls = 0;
 
@@ -702,6 +704,8 @@ describe('normalizeIP regression cases', () => {
         delete process.env.IP_LOOKUP_API_BASE_URL;
         process.env.IP_LOOKUP_FALLBACK_ENABLED = 'true';
         process.env.IP_LOOKUP_CONSENSUS_ENABLED = 'true';
+        delete process.env.MAXMIND_ACCOUNT_ID;
+        delete process.env.MAXMIND_LICENSE_KEY;
         _test.resetLookupState({
             failures: 10,
             openUntil: Date.now() - 1000,
@@ -757,6 +761,10 @@ describe('normalizeIP regression cases', () => {
             else process.env.IP_LOOKUP_FALLBACK_ENABLED = origFallbackEnabled;
             if (origConsensusEnabled === undefined) delete process.env.IP_LOOKUP_CONSENSUS_ENABLED;
             else process.env.IP_LOOKUP_CONSENSUS_ENABLED = origConsensusEnabled;
+            if (origMaxmindAccountId === undefined) delete process.env.MAXMIND_ACCOUNT_ID;
+            else process.env.MAXMIND_ACCOUNT_ID = origMaxmindAccountId;
+            if (origMaxmindLicenseKey === undefined) delete process.env.MAXMIND_LICENSE_KEY;
+            else process.env.MAXMIND_LICENSE_KEY = origMaxmindLicenseKey;
             _test.resetLookupState();
         }
     });

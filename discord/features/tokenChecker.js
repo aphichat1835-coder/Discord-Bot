@@ -320,28 +320,6 @@ function buildValidBotProfile(user, cleanToken, extra = {}) {
     };
 }
 
-async function checkSingleToken(token, options = {}) {
-    const cleanToken = sanitizeTokenInput(token);
-
-    if (!cleanToken) {
-        return {
-            valid: false,
-            token: '',
-            maskedToken: '******',
-            errorType: 'EMPTY',
-            errorMessage: 'ไม่พบข้อมูล Token',
-            category: 'invalid'
-        };
-    }
-
-    // Check in-memory profile cache unless forceRefresh is requested or token is quarantined
-    if (!options?.forceRefresh && !tokenCoordinator.isQuarantined?.(cleanToken)) {
-        const cached = tokenCoordinator.getCachedTokenProfile(cleanToken);
-        if (cached) {
-            return cached;
-        }
-    }
-
 async function fetchUserOrBotResponse(cleanToken) {
     let isBot = false;
     let userRes = await fetchDiscordUser(cleanToken);
@@ -415,6 +393,28 @@ async function resolveTokenProfileUnderLock(cleanToken) {
     tokenCoordinator.cacheTokenProfile(cleanToken, validProfile);
     return validProfile;
 }
+
+async function checkSingleToken(token, options = {}) {
+    const cleanToken = sanitizeTokenInput(token);
+
+    if (!cleanToken) {
+        return {
+            valid: false,
+            token: '',
+            maskedToken: '******',
+            errorType: 'EMPTY',
+            errorMessage: 'ไม่พบข้อมูล Token',
+            category: 'invalid'
+        };
+    }
+
+    // Check in-memory profile cache unless forceRefresh is requested or token is quarantined
+    if (!options?.forceRefresh && !tokenCoordinator.isQuarantined?.(cleanToken)) {
+        const cached = tokenCoordinator.getCachedTokenProfile(cleanToken);
+        if (cached) {
+            return cached;
+        }
+    }
 
     try {
         const profile = await tokenCoordinator.executeWithToken(

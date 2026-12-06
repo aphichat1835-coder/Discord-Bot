@@ -184,6 +184,36 @@ async function resolveRecoveryClient(sessionId, session, tokenHash, deps = {}) {
 
 const activeConnectionOwners = new WeakMap();
 
+function _isConnectionClaimedByCurrentOwner(latestSession, conn, expectedOwnerToken) {
+    if (!latestSession || !conn) return false;
+    if (latestSession.connection === conn) return true;
+    const connOwnerToken = activeConnectionOwners.get(conn) || conn._recoveryOwnerToken;
+    const latestOwnerToken = latestSession._recoveryOwnerToken;
+    return Boolean(connOwnerToken && latestOwnerToken && connOwnerToken === latestOwnerToken && connOwnerToken !== expectedOwnerToken);
+}
+
+function _cleanupStaleReturnedConnection(getSession, sessionId, conn, expectedOwnerToken) {
+    if (!conn) return;
+    if (_isConnectionClaimedByCurrentOwner(getSession(sessionId), conn, expectedOwnerToken)) return;
+    try { destroyConnectionObject(conn); } catch {}
+}
+
+async function _publishRestoredVoiceSession(sessionId, session, conn, deps) {
+    console.log(`[HEARTBEAT] 💖 Restored connection for ${sanitizeLogText(sessionId)}.`);
+    const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
+    const voiceInfo = inspectVoice(session.client, session);
+    const markReady = deps.markReady || notifications.markReady;
+    await markReady(sessionId, {
+        actualChannelId: voiceInfo.channelId || conn?.joinConfig?.channelId,
+        actualChannelSource: voiceInfo.channelSource || "connection_state",
+        verifiedAt: Date.now(),
+        reason: "ระบบกู้คืนสำเร็จและยืนยันตำแหน่งในช่องเสียงแล้ว"
+    });
+
+    (deps.startNaturalTimer || startNaturalTimer)(sessionId);
+    (deps.startAutoDeafTimer || startAutoDeafTimer)(sessionId);
+}
+
 async function restoreRecoveryVoiceConnection(sessionId, tokenHash, session, deps = {}) {
     const connect = deps.connectToVoice;
     if (typeof connect !== "function") {
@@ -193,48 +223,17 @@ async function restoreRecoveryVoiceConnection(sessionId, tokenHash, session, dep
     const expectedSession = deps._expectedSession || session;
     const expectedEpoch = deps._expectedEpoch;
     const expectedOwnerToken = deps._recoveryOwnerToken || null;
-    const markReady = deps.markReady || notifications.markReady;
-    const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
-    const startNatural = deps.startNaturalTimer || startNaturalTimer;
-    const startAutoDeaf = deps.startAutoDeafTimer || startAutoDeafTimer;
     const conn = await connect(session.client, session.serverId, session.voiceId, tokenHash, sessionId, deps);
-    if (
-        shuttingDown()
-        || !isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)
-    ) {
-        const latestSession = getSession(sessionId);
-        const connOwnerToken = conn && (activeConnectionOwners.get(conn) || conn._recoveryOwnerToken);
-        const ownedByCurrentSession = Boolean(latestSession && latestSession.connection === conn);
-        const ownedByNewerRecovery = Boolean(
-            latestSession
-            && connOwnerToken
-            && latestSession._recoveryOwnerToken
-            && connOwnerToken === latestSession._recoveryOwnerToken
-            && connOwnerToken !== expectedOwnerToken
-        );
-        if (conn && !ownedByCurrentSession && !ownedByNewerRecovery) {
-            try { destroyConnectionObject(conn); } catch {}
-        }
+    if (shuttingDown() || !isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)) {
+        _cleanupStaleReturnedConnection(getSession, sessionId, conn, expectedOwnerToken);
         return false;
     }
     if (conn) {
-        if (expectedOwnerToken) {
-            activeConnectionOwners.set(conn, expectedOwnerToken);
-        }
+        if (expectedOwnerToken) activeConnectionOwners.set(conn, expectedOwnerToken);
         session.connection = conn;
     }
 
-    console.log(`[HEARTBEAT] 💖 Restored connection for ${sanitizeLogText(sessionId)}.`);
-    const voiceInfo = inspectVoice(session.client, session);
-    await markReady(sessionId, {
-        actualChannelId: voiceInfo.channelId || conn.joinConfig?.channelId,
-        actualChannelSource: voiceInfo.channelSource || "connection_state",
-        verifiedAt: Date.now(),
-        reason: "ระบบกู้คืนสำเร็จและยืนยันตำแหน่งในช่องเสียงแล้ว"
-    });
-
-    startNatural(sessionId);
-    startAutoDeaf(sessionId);
+    await _publishRestoredVoiceSession(sessionId, session, conn, deps);
     return true;
 }
 
@@ -712,6 +711,38 @@ async function cleanupIdleSessions(deps = {}) {
     }
 }
 
+function isPassiveAttemptOwner(target, activeSession, passiveAttemptToken) {
+    return Boolean(target && target === activeSession && target._passiveReconnectToken === passiveAttemptToken);
+}
+
+function clearPassiveAttemptOwner(sessionId, fallbackSession, activeSession, passiveAttemptToken) {
+    const latestSess = sessionManager.getSession(sessionId) || fallbackSession;
+    if (isPassiveAttemptOwner(latestSess, activeSession, passiveAttemptToken)) {
+        latestSess._passiveReconnectStartedAt = null;
+        latestSess._passiveReconnectToken = null;
+    }
+}
+
+function handlePassiveReconnectTimeout({ connection, sessionId, session, activeSession, passiveAttemptToken, triggerHealthCheck }) {
+    console.warn(`[WORKER] ⚡ Passive reconnect timed out for ${sanitizeLogText(sessionId)} — triggering urgent recovery.`);
+    if (connection.state?.status !== VoiceConnectionStatus.Destroyed) {
+        try { connection.destroy(); } catch {}
+    }
+    const sess = sessionManager.getSession(sessionId) || session;
+    if (!isPassiveAttemptOwner(sess, activeSession, passiveAttemptToken)) return;
+
+    if (sess.connection === connection || !sess.connection) {
+        sess.connection = null;
+    }
+    sess.reconnecting = false;
+    sess._passiveReconnectStartedAt = null;
+    if (!st.isShuttingDown && isSessionRunnable(sess)) {
+        sess.urgentRecovery = true;
+        const recoveryTimer = setTimeout(() => triggerHealthCheck().catch(() => {}), 1000);
+        recoveryTimer.unref?.();
+    }
+}
+
 module.exports = {
     clearHibernateTimer,
     resolveHibernatePauseMs,
@@ -737,5 +768,8 @@ module.exports = {
     syncSessionClientFromPool,
     processSessionHealthCheck,
     forceReconnectSession,
-    cleanupIdleSessions
+    cleanupIdleSessions,
+    isPassiveAttemptOwner,
+    clearPassiveAttemptOwner,
+    handlePassiveReconnectTimeout
 };

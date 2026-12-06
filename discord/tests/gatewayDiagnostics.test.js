@@ -97,6 +97,37 @@ test("gateway diagnostics attach once and handle websocket lifecycle errors loca
         await new Promise((r) => setImmediate(r));
         assert.equal(dispatched[11].target, "ALERT");
         assert.equal(dispatched[11].state, "RESOLVED");
+
+        // Superseded incident A failing delivery after incident B was already consumed must NOT restore A
+        let rejectIncidentA;
+        let incidentAResolveIdx = 0;
+        webhooks.sendWebhookEvent = (event) => {
+            dispatched.push(event);
+            if (event.code === "gateway.shard_resumed" && event.target === "ALERT") {
+                incidentAResolveIdx++;
+                if (incidentAResolveIdx === 1) {
+                    return new Promise((_, reject) => { rejectIncidentA = reject; });
+                }
+                return Promise.resolve(true);
+            }
+            return Promise.resolve(true);
+        };
+        client.emit("shardDisconnect", { code: 1006 }, 5);
+        client.emit("shardResume", 5, 0); // Incident A consumed, delivery pending
+        client.emit("shardDisconnect", { code: 1006 }, 5);
+        client.emit("shardResume", 5, 0); // Incident B created, consumed, and resolved
+        rejectIncidentA(new Error("transient webhook failure for A"));
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+
+        // Next clean reconnect on shard 5 without disconnect must route to LOG (not stale A's ALERT)
+        client.emit("shardReconnecting", 5);
+        client.emit("shardResume", 5, 0);
+        await new Promise((r) => setImmediate(r));
+        const lastResume = dispatched[dispatched.length - 1];
+        assert.equal(lastResume.code, "gateway.shard_resumed");
+        assert.equal(lastResume.target, "LOG");
+        assert.equal(lastResume.state, undefined);
     } finally {
         console.error = originalError;
         console.warn = originalWarn;

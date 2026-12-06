@@ -187,6 +187,71 @@ function checkAntiSpam(member, msgHistory, protConfig) {
 }
 
 const INVITE_REGEX = /discord(?:app)?\.(?:com\/invite|gg)\/[a-z0-9-]+/i;
+const DISCORD_MENTION_OR_EMOJI_RE = /^<(?:@!?|@&|#|a?:[a-zA-Z0-9_]+:)\d+>$/;
+const VALID_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/i;
+
+function parseUrlHostname(rawUrl) {
+    try {
+        return new URL(rawUrl).hostname.toLowerCase();
+    } catch {
+        const trimmed = String(rawUrl || "").replace(/[)\]>"'.,;!?]+$/g, "");
+        if (!trimmed || trimmed === rawUrl) return null;
+        try {
+            return new URL(trimmed).hostname.toLowerCase();
+        } catch {
+            return null;
+        }
+    }
+}
+
+function parseBareDomainToken(rawToken) {
+    if (!rawToken || DISCORD_MENTION_OR_EMOJI_RE.test(rawToken)) return null;
+    const cleaned = rawToken.replace(/^[<(["']+/, "").replace(/[>)\]"'.,;!?]+$/g, "");
+    if (!cleaned || cleaned.length > 2048) return null;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) return null;
+
+    const pathSepIdx = cleaned.search(/[/?#]/);
+    const hostPort = pathSepIdx === -1 ? cleaned : cleaned.slice(0, pathSepIdx);
+    if (!hostPort || hostPort.includes("@")) return null;
+
+    let hostOnly = hostPort;
+    const colonIdx = hostPort.indexOf(":");
+    if (colonIdx !== -1) {
+        const portPart = hostPort.slice(colonIdx + 1);
+        if (!/^\d{1,5}$/.test(portPart)) return null;
+        const portNum = Number(portPart);
+        if (portNum < 1 || portNum > 65535) return null;
+        hostOnly = hostPort.slice(0, colonIdx);
+    }
+
+    const hostname = normalizeDomain(hostOnly);
+    if (!hostname) return null;
+    const tld = hostname.slice(hostname.lastIndexOf(".") + 1);
+    if (!VALID_TLD_RE.test(tld)) return null;
+    return { candidate: cleaned, hostname };
+}
+
+function extractLinkCandidates(content, { includeBareDomains = false } = {}) {
+    const candidates = [];
+    const seen = new Set();
+    const schemeMatches = content.match(/https?:\/\/[^\s<>]+/gi) || [];
+    for (const rawUrl of schemeMatches) {
+        const hostname = parseUrlHostname(rawUrl);
+        if (!hostname || seen.has(rawUrl)) continue;
+        seen.add(rawUrl);
+        candidates.push({ raw: rawUrl, hostname });
+    }
+
+    if (!includeBareDomains) return candidates;
+
+    for (const token of content.split(/\s+/)) {
+        const parsed = parseBareDomainToken(token);
+        if (!parsed || seen.has(parsed.candidate)) continue;
+        seen.add(parsed.candidate);
+        candidates.push({ raw: parsed.candidate, hostname: parsed.hostname });
+    }
+    return candidates;
+}
 
 function checkLinkFilter(message, protConfig) {
     const v = protConfig?.linkFilter;
@@ -201,16 +266,13 @@ function checkLinkFilter(message, protConfig) {
             evidence: [`Channel: ${message.channel?.id}`, `User: ${message.author?.tag || message.author?.id}`]
         };
     }
-    const urlMatches = content.match(/https?:\/\/[^\s]+/gi) || [];
-    const blocked = urlMatches.filter(url => {
-        try {
-            const hostname = new URL(url).hostname.toLowerCase();
+    const candidates = extractLinkCandidates(content, { includeBareDomains: v.blockAllLinks === true });
+    const blocked = candidates
+        .filter(({ hostname }) => {
             if (!v.allowedDomains?.length) return v.blockAllLinks === true;
             return !v.allowedDomains.some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
-        } catch {
-            return false;
-        }
-    });
+        })
+        .map(({ raw }) => raw);
     if (blocked.length > 0) {
         return {
             shouldDelete: true,

@@ -355,6 +355,40 @@ test("Phase 3: sendVoiceTerminalDM deduplicates identical terminal alerts inside
         assert.equal(second.status, "skipped");
         assert.equal(second.reason, "duplicate");
         assert.equal(sends, 1);
+
+        // Incident-scoped terminal delivery: two incidents of the same type for one session in the same bucket both deliver,
+        // while a repeat of either incident is suppressed.
+        const inc1First = await voiceDm.sendVoiceEventDM({
+            ownerId: "owner-term",
+            type: "RECOVERY_EXHAUSTED",
+            sessionId: "vc_inc_scope",
+            incidentId: "inc-alpha"
+        });
+        const inc2First = await voiceDm.sendVoiceEventDM({
+            ownerId: "owner-term",
+            type: "RECOVERY_EXHAUSTED",
+            sessionId: "vc_inc_scope",
+            incidentId: "inc-beta"
+        });
+        const inc1Repeat = await voiceDm.sendVoiceEventDM({
+            ownerId: "owner-term",
+            type: "RECOVERY_EXHAUSTED",
+            sessionId: "vc_inc_scope",
+            incidentId: "inc-alpha"
+        });
+        const inc2Repeat = await voiceDm.sendVoiceEventDM({
+            ownerId: "owner-term",
+            type: "RECOVERY_EXHAUSTED",
+            sessionId: "vc_inc_scope",
+            incidentId: "inc-beta"
+        });
+        assert.equal(inc1First.status, "sent");
+        assert.equal(inc2First.status, "sent");
+        assert.equal(inc1Repeat.status, "skipped");
+        assert.equal(inc1Repeat.reason, "duplicate");
+        assert.equal(inc2Repeat.status, "skipped");
+        assert.equal(inc2Repeat.reason, "duplicate");
+        assert.equal(sends, 3);
     } finally {
         dmService._test.resetTestState();
     }
@@ -1749,6 +1783,391 @@ test("runnerManager.startRunner oneshot isolates exhausted transient errors on f
         questSession.fetchFreshQuest = origFetchFreshQuest;
         questSession.waitForQuestState = origWaitForQuestState;
         questSession.claimQuest = origClaimQuest;
+        questSession.fetchUserStatus = origFetchUserStatus;
+        questSession.restoreUserStatus = origRestoreUserStatus;
+        questDm.sendQuestSummaryDM = origSendSummaryDm;
+        questDm.sendNoQuestsDM = origSendNoQuestsDm;
+        questDm.sendQuestAuthFailureDM = origSendAuthFailDm;
+    }
+});
+
+test("scheduledRunnerStore & runnerManager: lookup errors propagate and existing schedule is restored on startRunner failure", async () => {
+    const repoFacade = require("../../database/repositories/quest");
+    const origGetRepo = repoFacade.getScheduledRunnerRepository;
+    const origFetchMe = questSession.fetchMe;
+
+    let currentDoc = {
+        _id: "sched-existing-1",
+        ownerId: "u-sched-restore",
+        guildId: "g-old",
+        channelId: "c-old",
+        accountId: "acc-restore-1",
+        username: "old_name",
+        token_ciphertext: "old-ct",
+        token_iv: "old-iv",
+        token_tag: "old-tag",
+        token_salt: "old-salt",
+        mode: "scheduled",
+        enabled: false,
+        lastError: "previous_err",
+        nextCheckAt: null
+    };
+    const updateHistory = [];
+    let shouldFailFind = true;
+
+    repoFacade.getScheduledRunnerRepository = () => ({
+        findOne: async () => {
+            if (shouldFailFind) throw new Error("SQLITE_BUSY");
+            return { ...currentDoc };
+        },
+        updateById: async (id, patch) => {
+            updateHistory.push({ id, patch });
+            currentDoc = { ...currentDoc, ...patch };
+            return { ...currentDoc };
+        },
+        create: async (doc) => ({ _id: "unexpected", ...doc })
+    });
+
+    try {
+        await assert.rejects(
+            () => scheduledRunnerStore.upsertScheduledRunner({
+                ownerId: "u-sched-restore",
+                guildId: "g-new",
+                channelId: "c-new",
+                accountId: "acc-restore-1",
+                username: "new_name",
+                token: makeFakeDiscordToken("666666666666666666")
+            }),
+            /SQLITE_BUSY/
+        );
+
+        shouldFailFind = false;
+        questSession.fetchMe = async () => ({ id: "acc-restore-1", username: "new_name", avatar: null });
+        await withFreshModules(["../quest/core/runnerManager"], async ([freshRunnerManager]) => {
+            // Pre-occupy scheduled:sched-existing-1 so startRunner throws
+            const blocker = await freshRunnerManager.startRunner({
+                jobKey: "scheduled:sched-existing-1",
+                ownerId: "u-sched-restore",
+                userToken: makeFakeDiscordToken("777777777777777777"),
+                mode: "scheduled",
+                scheduleId: "sched-existing-1",
+                accountId: "acc-blocker",
+                username: "blocker",
+                avatarUrl: "https://cdn.discordapp.com/embed/avatars/0.png",
+                client: {
+                    channels: { cache: new Map(), fetch: async () => null },
+                    users: { fetch: async () => ({ id: "u-sched-restore", createDM: async () => ({ isTextBased: () => true, send: async () => ({ edit: async () => {} }) }) }) }
+                }
+            });
+
+            const res = await freshRunnerManager.startUserQuestSession({
+                tokens: [makeFakeDiscordToken("666666666666666666")],
+                mode: "scheduled",
+                invokerId: "u-sched-restore",
+                invokerTag: "u#1",
+                guildId: "g-new",
+                channelId: "c-new",
+                logChannelId: "c-new",
+                client: {
+                    channels: { cache: new Map(), fetch: async () => null },
+                    users: { fetch: async () => ({ id: "u-sched-restore", createDM: async () => ({ isTextBased: () => true, send: async () => ({ edit: async () => {} }) }) }) }
+                }
+            });
+            assert.equal(res[0].started, false);
+            assert.equal(currentDoc.token_ciphertext, "old-ct");
+            assert.equal(currentDoc.enabled, false);
+            assert.equal(currentDoc.channelId, "c-old");
+
+            blocker.controller.abort();
+            await blocker.task.catch(() => {});
+        });
+    } finally {
+        repoFacade.getScheduledRunnerRepository = origGetRepo;
+        questSession.fetchMe = origFetchMe;
+    }
+});
+
+test("panelInteractions: handleStopAllButton retries briefly locked sessions without retrying failed/unprotected stop", async () => {
+    const panelInteractions = require("../commands/panelInteractions");
+    const { IDS } = require("../commands/customIds");
+    const voiceWorker = require("../voiceWorker/index");
+    const sessionManager = require("../voiceWorker/sessionManager");
+    const origStopSession = voiceWorker.stopSession;
+    const origGetSession = sessionManager.getSession;
+    const origIsLocked = sessionManager.isSessionLocked;
+    let calls = 0;
+    let lockedFlag = true;
+    voiceWorker.stopSession = async () => {
+        calls++;
+        if (calls === 1) return false;
+        lockedFlag = false;
+        return true;
+    };
+    sessionManager.getSession = () => ({ sessionId: "s-busy", ownerId: "u1" });
+    sessionManager.isSessionLocked = () => lockedFlag;
+
+    let replyContent = "";
+    try {
+        await panelInteractions.handleButton(
+            {
+                customId: IDS.BTN_STOP_ALL,
+                user: { id: "u1" },
+                deferReply: async () => {},
+                editReply: async ({ content }) => { replyContent = content; }
+            },
+            null,
+            null,
+            {
+                getGlobalVoiceSessions: () => [{ sessionId: "s-busy", ownerId: "u1", state: "active" }],
+                updatePanel: async () => {},
+                updateAllPanels: async () => ({ updated: 0 })
+            }
+        );
+        assert.equal(calls, 2);
+        assert.match(replyContent, /ปิดผู้ใช้งานในขอบเขตนี้ 1 รายการเรียบร้อย/);
+    } finally {
+        voiceWorker.stopSession = origStopSession;
+        sessionManager.getSession = origGetSession;
+        sessionManager.isSessionLocked = origIsLocked;
+    }
+});
+
+test("panelInteractions: stopSessionWithBusyRetry covers lock clearing, persistent lock, disappearing session, unlocked false, and generation mismatch", async () => {
+    const panelInteractions = require("../commands/panelInteractions");
+    const { IDS } = require("../commands/customIds");
+    const voiceWorker = require("../voiceWorker/index");
+    const voiceLifecycle = require("../voiceWorker/lifecycle");
+    const sessionManager = require("../voiceWorker/sessionManager");
+    const origStopSession = voiceWorker.stopSession;
+    const origGetSession = sessionManager.getSession;
+    const origIsLocked = sessionManager.isSessionLocked;
+
+    async function runStopAllCase({ initialSessions, getSessionImpl, isLockedImpl, stopSessionImpl }) {
+        let calls = 0;
+        let lastOptions = null;
+        let replyContent = "";
+        voiceWorker.stopSession = async (id, opts) => {
+            calls++;
+            lastOptions = opts;
+            return stopSessionImpl(calls, id, opts);
+        };
+        sessionManager.getSession = getSessionImpl;
+        sessionManager.isSessionLocked = isLockedImpl;
+
+        await panelInteractions.handleButton(
+            {
+                customId: IDS.BTN_STOP_ALL,
+                user: { id: "u1" },
+                deferReply: async () => {},
+                editReply: async ({ content }) => { replyContent = content; }
+            },
+            null,
+            null,
+            {
+                getGlobalVoiceSessions: () => initialSessions,
+                updatePanel: async () => {},
+                updateAllPanels: async () => ({ updated: 0 })
+            }
+        );
+        return { calls, lastOptions, replyContent };
+    }
+
+    try {
+        // 1. Lock clears on retry -> 2 calls, 1 stopped / 0 failed
+        let lockClearsFlag = true;
+        const case1 = await runStopAllCase({
+            initialSessions: [{ sessionId: "s-clear", ownerId: "u1", state: "active", lifecycleGeneration: "gen-clear" }],
+            getSessionImpl: () => ({ sessionId: "s-clear", ownerId: "u1", lifecycleGeneration: "gen-clear" }),
+            isLockedImpl: () => lockClearsFlag,
+            stopSessionImpl: (attempt) => {
+                if (attempt === 1) return false;
+                lockClearsFlag = false;
+                return true;
+            }
+        });
+        assert.equal(case1.calls, 2);
+        assert.equal(case1.lastOptions?.expectedGeneration, "gen-clear");
+        assert.match(case1.replyContent, /1 รายการเรียบร้อย/);
+
+        // 2. Persistent lock -> max 4 calls, 0 stopped / 1 failed
+        const case2 = await runStopAllCase({
+            initialSessions: [{ sessionId: "s-persist", ownerId: "u1", state: "active", lifecycleGeneration: "gen-persist" }],
+            getSessionImpl: () => ({ sessionId: "s-persist", ownerId: "u1", lifecycleGeneration: "gen-persist" }),
+            isLockedImpl: () => true,
+            stopSessionImpl: () => false
+        });
+        assert.equal(case2.calls, 4);
+        assert.match(case2.replyContent, /หยุดสำเร็จ 0 รายการ \/ ล้มเหลว 1 รายการ/);
+
+        // 3. Disappearing session -> 1 call, stops retrying, 0 stopped / 1 failed
+        let disappearCalls = 0;
+        const case3 = await runStopAllCase({
+            initialSessions: [{ sessionId: "s-vanish", ownerId: "u1", state: "active", lifecycleGeneration: "gen-vanish" }],
+            getSessionImpl: () => (disappearCalls === 0 ? { sessionId: "s-vanish", ownerId: "u1", lifecycleGeneration: "gen-vanish" } : null),
+            isLockedImpl: () => true,
+            stopSessionImpl: () => {
+                disappearCalls++;
+                return false;
+            }
+        });
+        assert.equal(case3.calls, 1);
+        assert.match(case3.replyContent, /หยุดสำเร็จ 0 รายการ \/ ล้มเหลว 1 รายการ/);
+
+        // 4. Unlocked false result -> 1 call, no retry, 0 stopped / 1 failed
+        const case4 = await runStopAllCase({
+            initialSessions: [{ sessionId: "s-unlocked", ownerId: "u1", state: "active", lifecycleGeneration: "gen-unlocked" }],
+            getSessionImpl: () => ({ sessionId: "s-unlocked", ownerId: "u1", lifecycleGeneration: "gen-unlocked" }),
+            isLockedImpl: () => false,
+            stopSessionImpl: () => false
+        });
+        assert.equal(case4.calls, 1);
+        assert.match(case4.replyContent, /หยุดสำเร็จ 0 รายการ \/ ล้มเหลว 1 รายการ/);
+
+        // 5. Replacement session with new lifecycleGeneration -> stops retrying immediately after 1st attempt
+        let replacedGen = "gen-old";
+        const case5 = await runStopAllCase({
+            initialSessions: [{ sessionId: "s-replaced", ownerId: "u1", state: "active", lifecycleGeneration: "gen-old" }],
+            getSessionImpl: () => ({ sessionId: "s-replaced", ownerId: "u1", lifecycleGeneration: replacedGen }),
+            isLockedImpl: () => true,
+            stopSessionImpl: () => {
+                replacedGen = "gen-new";
+                return false;
+            }
+        });
+        assert.equal(case5.calls, 1);
+        assert.match(case5.replyContent, /หยุดสำเร็จ 0 รายการ \/ ล้มเหลว 1 รายการ/);
+
+        // 6. voiceWorker/lifecycle.stopSession itself rejects stale expectedGeneration
+        sessionManager.getSession = () => ({ sessionId: "s-direct", ownerId: "u1", lifecycleGeneration: "gen-current" });
+        const staleStop = await voiceLifecycle.stopSession("s-direct", { expectedGeneration: "gen-stale" });
+        assert.equal(staleStop, false);
+    } finally {
+        voiceWorker.stopSession = origStopSession;
+        sessionManager.getSession = origGetSession;
+        sessionManager.isSessionLocked = origIsLocked;
+    }
+});
+
+test("runnerManager: non-transient QuestCompatibilityError propagates without marking pending quests retry-exhausted, and transient terminal edit preserves liveMsg", async () => {
+    const origFetchMe = questSession.fetchMe;
+    const origFetchQuests = questSession.fetchQuests;
+    const origFetchUserStatus = questSession.fetchUserStatus;
+    const origRestoreUserStatus = questSession.restoreUserStatus;
+    const origSendSummaryDm = questDm.sendQuestSummaryDM;
+    const origSendNoQuestsDm = questDm.sendNoQuestsDM;
+    const origSendAuthFailDm = questDm.sendQuestAuthFailureDM;
+
+    const sentPayloads = [];
+    const editPayloads = [];
+    let editAttempt = 0;
+    const fakeLiveMsg = {
+        id: "live-msg-terminal-retry",
+        edit: async (payload) => {
+            editAttempt++;
+            if (editAttempt === 2) {
+                throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+            }
+            editPayloads.push(payload);
+            return fakeLiveMsg;
+        },
+        delete: async () => {}
+    };
+    const fakeChannel = {
+        id: "ch-compat-1",
+        isTextBased: () => true,
+        send: async (payload) => {
+            sentPayloads.push(payload);
+            return fakeLiveMsg;
+        }
+    };
+    const fakeClient = {
+        channels: {
+            cache: new Map([["ch-compat-1", fakeChannel]]),
+            fetch: async () => fakeChannel
+        },
+        users: {
+            fetch: async () => ({ id: "owner-1", createDM: async () => fakeChannel })
+        }
+    };
+
+    try {
+        questSession.fetchMe = async () => ({ id: "acc-compat-1", username: "compat_user", avatar: null });
+        questSession.fetchUserStatus = async () => null;
+        questSession.restoreUserStatus = async () => true;
+        questDm.sendNoQuestsDM = async () => {};
+        questDm.sendQuestSummaryDM = async () => {};
+        questDm.sendQuestAuthFailureDM = async () => {};
+        questSession.fetchQuests = async () => {
+            throw new questSession.QuestCompatibilityError("Incompatible quest payload");
+        };
+
+        await withFreshModules(["../quest/core/runnerManager"], async ([freshRunnerManager]) => {
+            const runner = await freshRunnerManager.startRunner({
+                jobKey: "job-oneshot-compat-err",
+                ownerId: "owner-1",
+                userToken: makeFakeDiscordToken("666666666666666666"),
+                mode: "oneshot",
+                logChannelId: "ch-compat-1",
+                accountId: "acc-compat-1",
+                username: "compat_user",
+                avatarUrl: "https://cdn.discordapp.com/embed/avatars/0.png",
+                client: fakeClient
+            });
+            await runner.task;
+        });
+
+        // Initial LOGIN message was sent once; fatal error flush edited the existing liveMsg instead of sending a duplicate
+        assert.equal(sentPayloads.length, 1);
+        assert.ok(editPayloads.length >= 1);
+        const lastEmbedDesc = editPayloads.at(-1)?.embeds?.[0]?.toJSON()?.description || "";
+        assert.match(lastEmbedDesc, /เกิดข้อผิดพลาดของระบบdiscord/);
+        assert.doesNotMatch(lastEmbedDesc, /เชื่อมต่อขัดข้องชั่วคราวหลังลองซ้ำไม่สำเร็จ/);
+
+        // Also verify deliverTerminalLiveEdit preserves liveMsg on ECONNRESET by exercising abort path on an active runner
+        sentPayloads.length = 0;
+        editPayloads.length = 0;
+        editAttempt = 0;
+        let unblockFetch;
+        questSession.fetchQuests = (_tok, sig) => new Promise((_resolve, reject) => {
+            unblockFetch = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+            sig?.addEventListener?.("abort", unblockFetch, { once: true });
+        });
+        // Make editAttempt 1 (initializeRunnerSession -> flush -> liveMsg already exists from send) succeed,
+        // then editAttempt 1 on terminal abort fail with ECONNRESET, then fallback flush edit succeeds on SAME liveMsg
+        let terminalFailOnce = true;
+        fakeLiveMsg.edit = async (payload) => {
+            const desc = payload?.embeds?.[0]?.toJSON?.()?.description || "";
+            if (terminalFailOnce && desc.includes("ผู้ใช้สั่งหยุดการทำงานของ Quest แล้ว")) {
+                terminalFailOnce = false;
+                throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+            }
+            editPayloads.push(payload);
+            return fakeLiveMsg;
+        };
+
+        await withFreshModules(["../quest/core/runnerManager"], async ([freshRunnerManager]) => {
+            const runner = await freshRunnerManager.startRunner({
+                jobKey: "job-oneshot-abort-transient-edit",
+                ownerId: "owner-1",
+                userToken: makeFakeDiscordToken("777777777777777777"),
+                mode: "oneshot",
+                logChannelId: "ch-compat-1",
+                accountId: "acc-compat-1",
+                username: "compat_user",
+                avatarUrl: "https://cdn.discordapp.com/embed/avatars/0.png",
+                client: fakeClient
+            });
+            await new Promise((r) => setTimeout(r, 30));
+            runner.controller.abort();
+            await runner.task;
+        });
+
+        assert.equal(terminalFailOnce, false, "deliverTerminalLiveEdit should hit the transient ECONNRESET once");
+        assert.equal(sentPayloads.length, 1, "Transient terminal-edit failure must keep liveMsg and not send a duplicate message");
+        assert.ok(editPayloads.some((p) => (p?.embeds?.[0]?.toJSON?.()?.description || "").includes("ผู้ใช้สั่งหยุดการทำงานของ Quest แล้ว")));
+    } finally {
+        questSession.fetchMe = origFetchMe;
+        questSession.fetchQuests = origFetchQuests;
         questSession.fetchUserStatus = origFetchUserStatus;
         questSession.restoreUserStatus = origRestoreUserStatus;
         questDm.sendQuestSummaryDM = origSendSummaryDm;

@@ -1,10 +1,11 @@
 const fs = require("node:fs");
 const test = require("node:test");
 
-const joinCampaign = require("../features/joinCampaign");
+const joinCampaign = require("../features/joinCampaign/index");
 const {
     listJoinCampaignTargets,
-    resolveJoinCampaignTarget
+    resolveJoinCampaignTarget,
+    registerJoinCampaignRoutes
 } = require("../index/joinCampaignRoutes");
 const { streamCandidates, countEligibleCandidates } = require("../features/joinCampaign/services/candidateQueryService");
 const { sanitizeUserFacingError, isValidDiscordWebhookUrl } = require("../features/joinCampaign/worker/batchLogger");
@@ -186,3 +187,49 @@ test("join campaign owner dashboard is strictly read-only monitoring without mut
     t.assert.equal(routesSource.includes('app.get("/api/join-campaign/history"'), true);
     t.assert.equal(routesSource.includes('app.get("/api/join-campaign/metrics"'), true);
 });
+
+test("joinCampaignRoutes: /history and /snapshot normalize fractional and out-of-range limits to integers", () => {
+    const routes = new Map();
+    const fakeApp = { get: (p, fn) => routes.set(p, fn) };
+    const calls = [];
+    const origListRecent = joinCampaign.listRecentCampaigns;
+    const origGetStatus = joinCampaign.getJoinCampaignStatus;
+    const origGetMetrics = joinCampaign.getCampaignMetrics;
+    joinCampaign.listRecentCampaigns = (opts) => {
+        calls.push(opts.limit);
+        return [];
+    };
+    joinCampaign.getJoinCampaignStatus = () => ({ active: null });
+    joinCampaign.getCampaignMetrics = () => ({ total: 0 });
+
+    try {
+        registerJoinCampaignRoutes({ app: fakeApp, express: {}, client: {}, checkAuth: () => true });
+        const invoke = (routePath, query = {}) => {
+            let body = null;
+            routes.get(routePath)({ query }, {
+                status: () => ({ json: (p) => { body = p; } }),
+                json: (p) => { body = p; }
+            });
+            return body;
+        };
+
+        invoke("/api/join-campaign/history", { limit: "2.5" });
+        invoke("/api/join-campaign/history", { limit: "0.5" });
+        invoke("/api/join-campaign/history", { limit: "abc" });
+        invoke("/api/join-campaign/history", { limit: "999" });
+        invoke("/api/join-campaign/snapshot", { limit: "3.9" });
+        invoke("/api/join-campaign/snapshot", {});
+
+        assertEqualArray(calls, [2, 1, 20, 100, 3, 15]);
+    } finally {
+        joinCampaign.listRecentCampaigns = origListRecent;
+        joinCampaign.getJoinCampaignStatus = origGetStatus;
+        joinCampaign.getCampaignMetrics = origGetMetrics;
+    }
+});
+
+function assertEqualArray(actual, expected) {
+    if (actual.length !== expected.length || actual.some((v, i) => v !== expected.at(i))) {
+        throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+    }
+}

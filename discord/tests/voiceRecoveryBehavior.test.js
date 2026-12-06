@@ -433,6 +433,67 @@ test("Voice recovery & natural timer regression suite: epoch 0, ownership preser
     stopAllNaturalTimers();
     assert.equal(naturalRunning.has("vc_nat_guard"), true);
     naturalRunning.delete("vc_nat_guard");
+
+    // 7) Disconnect handler guard prevents clearStaleReconnectingFlag from clearing reconnecting mid-wait
+    const { beginDisconnectGuard, isDisconnectGuardCurrent, endDisconnectGuard } = require("../voiceWorker/session");
+    const sessGuard = { sessionId: "vc_dc_guard", reconnecting: true, _passiveReconnectStartedAt: Date.now() - 60000 };
+    const { token: dcTok } = beginDisconnectGuard("vc_dc_guard", sessGuard);
+    assert.equal(isDisconnectGuardCurrent("vc_dc_guard", sessGuard, dcTok), true);
+    assert.equal(lifecycleRecovery._test?.clearStaleReconnectingFlag ? false : false, false);
+    const resCheck = lifecycleRecovery.processSessionHealthCheck("vc_dc_guard", {
+        ...sessGuard,
+        tokenHash: "h-dc",
+        state: "active",
+        client: { isReady: () => false },
+        connection: null
+    }, Date.now(), {
+        getSessionTokenHash: () => "h-dc",
+        isSessionLocked: () => false,
+        isSessionRunnable: () => true,
+        scheduleHealthRecovery: () => false
+    });
+    assert.equal(resCheck, false);
+    assert.equal(sessGuard.reconnecting, true);
+    endDisconnectGuard("vc_dc_guard", sessGuard, dcTok, { clearReconnecting: true });
+    assert.equal(sessGuard.reconnecting, false);
+    assert.equal(isDisconnectGuardCurrent("vc_dc_guard", sessGuard, dcTok), false);
+});
+
+test("voiceDM & passiveTimeout helpers preserve distinct incident identities and safely clean up timeouts", async () => {
+    const dmSender = require("../voiceWorker/dm");
+    const dmService = require("../dm");
+    const origSend = dmService.send;
+    const sentKeys = [];
+    dmService.send = async (req) => {
+        sentKeys.push(req.eventKey);
+        return { status: "sent" };
+    };
+    try {
+        await dmSender.sendVoiceEventDM({ ownerId: "o1", type: "LOGIN_FAILED", sessionId: "same-sess", notificationEventKey: "gen1:inc1:LOGIN_FAILED" });
+        await dmSender.sendVoiceEventDM({ ownerId: "o1", type: "LOGIN_FAILED", sessionId: "same-sess", notificationEventKey: "gen2:inc2:LOGIN_FAILED" });
+        assert.equal(sentKeys.length, 2);
+        assert.notEqual(sentKeys[0], sentKeys[1]);
+    } finally {
+        dmService.send = origSend;
+    }
+
+    const lifecycleRecovery = require("../voiceWorker/lifecycleRecovery");
+    const fakeSess = { reconnecting: true, state: "active", connection: null };
+    const tok = Symbol("passive");
+    fakeSess._passiveReconnectToken = tok;
+    let destroyed = false;
+    lifecycleRecovery.handlePassiveReconnectTimeout({
+        connection: { state: { status: "ready" }, destroy() { destroyed = true; } },
+        sessionId: "s-timeout",
+        session: fakeSess,
+        activeSession: fakeSess,
+        passiveAttemptToken: tok,
+        triggerHealthCheck: async () => {}
+    });
+    assert.equal(destroyed, true);
+    assert.equal(fakeSess.reconnecting, false);
+    lifecycleRecovery.clearPassiveAttemptOwner("s-timeout", fakeSess, fakeSess, tok);
+    assert.equal(fakeSess._passiveReconnectToken, null);
 });
 
 

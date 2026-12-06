@@ -1,6 +1,6 @@
 'use strict';
 
-const { getScheduledRunnerRepository } = require('../../../database/repositories/quest');
+const questRepositories = require('../../../database/repositories/quest');
 const { encryptToken, decryptToken } = require('./tokenCrypto');
 
 async function createScheduledRunner({
@@ -13,7 +13,7 @@ async function createScheduledRunner({
     nextCheckAt = null
 }) {
     const encrypted = encryptToken(token, ownerId, accountId);
-    return getScheduledRunnerRepository().create({
+    return questRepositories.getScheduledRunnerRepository().create({
         ownerId,
         guildId,
         channelId,
@@ -72,25 +72,25 @@ async function upsertScheduledRunner({
 }
 
 async function getScheduledRunner(id) {
-    return getScheduledRunnerRepository().findById(id);
+    return questRepositories.getScheduledRunnerRepository().findById(id);
 }
 
 async function findScheduledRunner(ownerId, accountId) {
-    return getScheduledRunnerRepository().findOne({ ownerId, accountId });
+    return questRepositories.getScheduledRunnerRepository().findOne({ ownerId, accountId });
 }
 
 async function findAnyScheduledRunner(accountId) {
-    return getScheduledRunnerRepository().findOne({ accountId, enabled: true });
+    return questRepositories.getScheduledRunnerRepository().findOne({ accountId, enabled: true });
 }
 
 async function listScheduledRunners(ownerId = null) {
     const filter = { enabled: true };
     if (ownerId != null) filter.ownerId = ownerId;
-    return getScheduledRunnerRepository().find(filter);
+    return questRepositories.getScheduledRunnerRepository().find(filter);
 }
 
 async function updateScheduledRunner(id, updates = {}) {
-    return getScheduledRunnerRepository().updateById(id, updates);
+    return questRepositories.getScheduledRunnerRepository().updateById(id, updates);
 }
 
 async function restoreScheduledRunnerRecord(id, previousRecord) {
@@ -111,11 +111,11 @@ async function restoreScheduledRunnerRecord(id, previousRecord) {
 }
 
 async function deleteScheduledRunner(id, ownerId = null) {
-    return getScheduledRunnerRepository().deleteById(id, ownerId);
+    return questRepositories.getScheduledRunnerRepository().deleteById(id, ownerId);
 }
 
 async function deleteAllScheduledRunners(ownerId) {
-    return getScheduledRunnerRepository().deleteMany({ ownerId });
+    return questRepositories.getScheduledRunnerRepository().deleteMany({ ownerId });
 }
 
 function decryptRunnerRecordToken(record) {

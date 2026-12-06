@@ -81,18 +81,23 @@ function _isPanelPastLauncherPhase(panel) {
     );
 }
 
-async function _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId) {
+function _canRestoreLauncherState(repository, interaction, existingPanel, messageId) {
     let latestPanel = existingPanel;
     if (typeof repository?.findPanelByChannelId === "function") {
         try {
             latestPanel = repository.findPanelByChannelId(interaction.channelId);
         } catch {
-            return;
+            return false;
         }
     }
-    if (latestPanel?.messageId && messageId && latestPanel.messageId !== messageId) return;
-    if (_isPanelPastLauncherPhase(latestPanel)) return;
-    if ((latestPanel?.mode ?? null) !== (existingPanel?.mode ?? null)) return;
+    if (latestPanel?.messageId && messageId && latestPanel.messageId !== messageId) return false;
+    if (_isPanelPastLauncherPhase(latestPanel)) return false;
+    if ((latestPanel?.mode ?? null) !== (existingPanel?.mode ?? null)) return false;
+    return true;
+}
+
+async function _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId) {
+    if (!_canRestoreLauncherState(repository, interaction, existingPanel, messageId)) return;
 
     const fallbackMode = getMode(existingPanel?.mode);
     const bannerOpts = resolveMessageBannerOptions(interaction.message);
@@ -107,6 +112,7 @@ async function _restoreLauncherAfterSaveFailure(interaction, repository, existin
                 bannerOpts.includeFiles || bannerOpts.retainedAttachments || bannerOpts.bannerImageUrl
             );
             if (!usedAttachment || !isMissingPerm) return;
+            if (!_canRestoreLauncherState(repository, interaction, existingPanel, messageId)) return;
             await interaction.editReply(buildLauncherPanelPayload({
                 mode: fallbackMode,
                 includeFiles: false,
