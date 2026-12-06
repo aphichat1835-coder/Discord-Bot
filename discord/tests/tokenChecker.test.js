@@ -467,6 +467,50 @@ test('checkSingleToken auto-detects Bot Token on 401 fallback and auto-unquarant
     }
 });
 
+test('checkSingleToken with forceRefresh clears quarantine on validated user token for subsequent checks', async () => {
+    const { checkSingleToken } = require('../features/tokenChecker');
+    const tokenCoordinator = require('../tokens/tokenCoordinator');
+
+    const userToken = 'MTUzMDk5OTk5OTk5OTk5OTk5.G_USER.YYYYZZZZ12345678';
+    const originalFetch = global.fetch;
+
+    tokenCoordinator.quarantineToken(userToken, '401 Unauthorized Account Terminated');
+    assert.equal(tokenCoordinator.isQuarantined(userToken), true);
+
+    global.fetch = async (url) => {
+        if (String(url).includes('/users/@me')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                json: async () => ({
+                    id: '153099999999999999',
+                    username: 'RecoveredUser',
+                    discriminator: '0',
+                    premium_type: 0,
+                    verified: true,
+                    flags: 0
+                })
+            };
+        }
+        return { ok: false, status: 404, headers: new Headers(), json: async () => ({}) };
+    };
+
+    try {
+        const forced = await checkSingleToken(userToken, { forceRefresh: true });
+        assert.equal(forced.valid, true);
+        assert.equal(forced.username, 'RecoveredUser');
+        assert.equal(tokenCoordinator.isQuarantined(userToken), false);
+
+        const ordinary = await checkSingleToken(userToken);
+        assert.equal(ordinary.valid, true);
+        assert.equal(ordinary.username, 'RecoveredUser');
+    } finally {
+        global.fetch = originalFetch;
+        tokenCoordinator.reset();
+    }
+});
+
 test('handleTokenCheckModal processes single token and batch tokens successfully', async () => {
     const tcModule = require('../features/tokenChecker');
     const originalCheckSingle = tcModule.checkSingleToken;

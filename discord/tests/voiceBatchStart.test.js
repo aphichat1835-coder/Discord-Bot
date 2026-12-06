@@ -140,3 +140,10 @@ test("handleModal executes batch tokens and reports success and failure breakdow
         voiceWorker.ensureVoiceSession = originalEnsure;
     }
 });
+
+test("stripLeadingErrorDecoration removes custom and unicode leading emojis without altering Thai message", () => {
+    const { stripLeadingErrorDecoration } = panelInteractions._test;
+    assert.equal(stripLeadingErrorDecoration("> ⚠️ ❌ Token ไม่ถูกต้อง"), "Token ไม่ถูกต้อง");
+    assert.equal(stripLeadingErrorDecoration("⛔\uFE0F ℹ️ <a:CROSS_pmt:123456> ไม่สามารถเชื่อมต่อได้"), "ไม่สามารถเชื่อมต่อได้");
+    assert.equal(stripLeadingErrorDecoration("🔒 ⏳ กรุณารอสักครู่"), "กรุณารอสักครู่");
+});

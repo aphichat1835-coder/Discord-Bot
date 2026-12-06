@@ -72,7 +72,11 @@ function isBackupLockStale(raw, stat, { incompleteLockGraceMs, now = Date.now() 
     if (!Number.isInteger(ownerPid) || ownerPid <= 0 || !isPidRunning(ownerPid)) {
         return true;
     }
-    if (ownerPid === process.pid && raw.instanceId && raw.instanceId !== PROCESS_INSTANCE_ID) {
+    const ownerProcessId = raw.processInstanceId || null;
+    if (ownerPid === process.pid && ownerProcessId && ownerProcessId !== PROCESS_INSTANCE_ID) {
+        return true;
+    }
+    if (ownerPid === process.pid && !ownerProcessId && raw.instanceId && raw.instanceId !== PROCESS_INSTANCE_ID) {
         return true;
     }
     // Live owner confirmed; do not expire a running backup purely on elapsed lockMaxAgeMs.
@@ -81,38 +85,52 @@ function isBackupLockStale(raw, stat, { incompleteLockGraceMs, now = Date.now() 
 
 function isValidBackupLockFilename(filePath) {
     const base = path.basename(filePath);
-    return base === ".backup.lock" || base.startsWith(".backup.lock.claim.");
+    return base === ".backup.lock";
 }
 
-function tryWriteNewBackupLock(lockPath, instanceId = PROCESS_INSTANCE_ID) {
+function resolveCanonicalBackupDir(backupDir) {
+    const resolvedDir = path.resolve(backupDir);
+    try {
+        return fs.realpathSync(resolvedDir);
+    } catch {
+        return resolvedDir;
+    }
+}
+
+function tryWriteNewBackupLock(lockPath, lockId = crypto.randomUUID()) {
     if (!isValidBackupLockFilename(lockPath)) {
         throw new Error("Invalid backup lock path");
     }
+    const tempPath = `${lockPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
     let fd = null;
     try {
-        fd = fs.openSync(lockPath, "wx", 0o600); // nosemgrep -- lockPath is resolved strictly to .backup.lock or .backup.lock.claim.* inside validated backupDir.
+        fd = fs.openSync(tempPath, "wx", 0o600); // nosemgrep -- tempPath is unique under validated backupDir for atomic linkSync publish.
         const payload = JSON.stringify({
             pid: process.pid,
-            instanceId,
+            processInstanceId: PROCESS_INSTANCE_ID,
+            lockId,
             createdAt: Date.now(),
             linuxBootId: readLinuxBootId(),
             linuxStartTicks: readLinuxProcessStartTicks(process.pid)
         });
-        fs.writeFileSync(fd, payload); // nosemgrep -- writes to exclusive descriptor opened above.
+        fs.writeFileSync(fd, payload); // nosemgrep -- writes complete JSON payload before publishing lockPath via linkSync.
         fs.closeSync(fd);
         fd = null;
-    } catch (err) {
+        fs.linkSync(tempPath, lockPath); // nosemgrep -- atomic exclusive publish; fails with EEXIST if lockPath already exists.
+    } finally {
         if (fd !== null) {
             try { fs.closeSync(fd); } catch (_) {}
-            try { fs.unlinkSync(lockPath); } catch (_) {} // nosemgrep -- removes only the incomplete lock created by this attempt.
         }
-        throw err;
+        try { fs.unlinkSync(tempPath); } catch (_) {} // nosemgrep -- cleans up staging file created by this attempt.
     }
 }
 
 function computeLockIdentity(parsed, stat) {
-    if (parsed && typeof parsed === "object" && parsed.instanceId) {
-        return `id:${String(parsed.instanceId)}:${Number(parsed.pid) || 0}:${Number(parsed.createdAt) || 0}`;
+    if (parsed && typeof parsed === "object") {
+        const uniqueId = parsed.lockId || parsed.instanceId;
+        if (uniqueId) {
+            return `id:${String(uniqueId)}:${Number(parsed.pid) || 0}:${Number(parsed.createdAt) || 0}`;
+        }
     }
     if (stat) {
         return `raw:${Number(stat.dev) || 0}:${Number(stat.ino) || 0}:${Math.trunc(Number(stat.mtimeMs) || 0)}:${Number(stat.size) || 0}`;
@@ -152,43 +170,49 @@ function inspectBackupLock(lockPath, lockOptions) {
     };
 }
 
-function tryRemoveOwnedLockFile(lockPath, expectedInstanceId) {
+function tryRemoveOwnedLockFile(lockPath, expectedLockId) {
     if (!isValidBackupLockFilename(lockPath)) return false;
     let parsed = null;
     try {
         const content = fs.readFileSync(lockPath, "utf8"); // nosemgrep -- lockPath is validated backup lock inside backupDir.
         parsed = JSON.parse(content);
     } catch (err) {
-        if (err?.code === "ENOENT") return true;
-        return false;
+        return err?.code === "ENOENT";
     }
-    if (parsed?.instanceId !== expectedInstanceId) {
+    const storedLockId = parsed?.lockId || parsed?.instanceId;
+    if (storedLockId !== expectedLockId) {
         return false;
     }
     try {
-        fs.unlinkSync(lockPath); // nosemgrep -- lock ownership verified via unique instanceId before removal.
+        fs.unlinkSync(lockPath); // nosemgrep -- lock ownership verified via unique lockId before removal.
         return true;
     } catch (err) {
         return err?.code === "ENOENT";
     }
 }
 
-function tryAcquireRecoveryClaim(claimPath, claimInstanceId, lockOptions) {
+function acquireOsRecoveryMutex(recoveryLockPath) {
+    let db = null;
     try {
-        tryWriteNewBackupLock(claimPath, claimInstanceId);
-        return { acquired: true, retry: false };
+        db = new Database(recoveryLockPath);
+        db.pragma("busy_timeout = 0");
+        db.exec("BEGIN EXCLUSIVE");
+        return db;
     } catch (err) {
-        if (err?.code !== "EEXIST") throw err;
-        const claimInfo = inspectBackupLock(claimPath, lockOptions);
-        if (claimInfo.missing) {
-            return { acquired: false, retry: true };
+        if (db) {
+            try { db.close(); } catch (_) {}
         }
-        if (claimInfo.stale && claimInfo.parsed?.instanceId) {
-            tryRemoveOwnedLockFile(claimPath, claimInfo.parsed.instanceId);
-            return { acquired: false, retry: true };
+        if (err?.code === "SQLITE_BUSY" || err?.code === "SQLITE_LOCKED") {
+            return null;
         }
-        return { acquired: false, retry: false };
+        throw err;
     }
+}
+
+function releaseOsRecoveryMutex(db) {
+    if (!db) return;
+    try { db.exec("ROLLBACK"); } catch (_) {}
+    try { db.close(); } catch (_) {}
 }
 
 function recoverObservedStaleBackupLock(lockPath, observed, lockOptions, acquireReplacement) {
@@ -199,12 +223,11 @@ function recoverObservedStaleBackupLock(lockPath, observed, lockOptions, acquire
         return { acquired: false, retry: false };
     }
 
-    const claimHash = crypto.createHash("sha256").update(observed.identity).digest("hex").slice(0, 16);
-    const claimPath = `${lockPath}.claim.${claimHash}`;
-    const claimInstanceId = `${PROCESS_INSTANCE_ID}:${crypto.randomUUID()}`;
-    const claimResult = tryAcquireRecoveryClaim(claimPath, claimInstanceId, lockOptions);
-    if (!claimResult.acquired) {
-        return { acquired: false, retry: claimResult.retry };
+    const recoveryLockPath = path.join(path.dirname(lockPath), ".backup.recovery.lock");
+    const recoveryDb = acquireOsRecoveryMutex(recoveryLockPath);
+    if (!recoveryDb) {
+        // Another caller/process holds the OS-enforced recovery mutex right now.
+        return { acquired: false, retry: false };
     }
 
     try {
@@ -220,7 +243,7 @@ function recoverObservedStaleBackupLock(lockPath, observed, lockOptions, acquire
             return { acquired: false, retry: false };
         }
         try {
-            fs.unlinkSync(lockPath); // nosemgrep -- exclusive recovery claim held and lock identity verified unchanged.
+            fs.unlinkSync(lockPath); // nosemgrep -- OS-enforced exclusive recovery mutex held and lock identity verified unchanged.
         } catch (unlinkErr) {
             if (unlinkErr?.code !== "ENOENT") {
                 return { acquired: false, retry: false };
@@ -228,7 +251,7 @@ function recoverObservedStaleBackupLock(lockPath, observed, lockOptions, acquire
         }
         return tryAcquireWithCallback(acquireReplacement);
     } finally {
-        tryRemoveOwnedLockFile(claimPath, claimInstanceId);
+        releaseOsRecoveryMutex(recoveryDb);
     }
 }
 
@@ -253,7 +276,7 @@ function tryClearStaleBackupLock(lockPath, lockOptions, acquireReplacement = nul
 }
 
 function acquireBackupFileLock(backupDir, options = {}) {
-    const resolvedDir = path.resolve(backupDir);
+    const resolvedDir = resolveCanonicalBackupDir(backupDir);
     const lockPath = path.join(resolvedDir, ".backup.lock");
     const incompleteLockGraceMs = Number.isFinite(Number(options.incompleteLockGraceMs))
         ? Math.max(0, Number(options.incompleteLockGraceMs))
@@ -261,24 +284,24 @@ function acquireBackupFileLock(backupDir, options = {}) {
     const lockMaxAgeMs = Number.isFinite(Number(options.lockMaxAgeMs))
         ? Math.max(1000, Number(options.lockMaxAgeMs))
         : DEFAULT_LOCK_MAX_AGE_MS;
-    const lockInstanceId = `${PROCESS_INSTANCE_ID}:${crypto.randomUUID()}`;
+    const lockId = crypto.randomUUID();
 
     for (let attempt = 0; attempt < 5; attempt++) {
         try {
-            tryWriteNewBackupLock(lockPath, lockInstanceId);
+            tryWriteNewBackupLock(lockPath, lockId);
             return () => {
-                tryRemoveOwnedLockFile(lockPath, lockInstanceId);
+                tryRemoveOwnedLockFile(lockPath, lockId);
             };
         } catch (err) {
             if (err?.code !== "EEXIST") throw err;
             const recovery = tryClearStaleBackupLock(
                 lockPath,
                 { incompleteLockGraceMs, lockMaxAgeMs },
-                () => tryWriteNewBackupLock(lockPath, lockInstanceId)
+                () => tryWriteNewBackupLock(lockPath, lockId)
             );
             if (recovery.acquired) {
                 return () => {
-                    tryRemoveOwnedLockFile(lockPath, lockInstanceId);
+                    tryRemoveOwnedLockFile(lockPath, lockId);
                 };
             }
             if (recovery.retry) {
@@ -481,7 +504,7 @@ async function createBackup(db, options = {}) {
     if (!db) throw new TypeError("createBackup requires an active database");
 
     const backupDir = resolveBackupDir(options.backupDir);
-    const lockKey = backupDir;
+    const lockKey = resolveCanonicalBackupDir(backupDir);
     const requestedFilename = options.filename ? String(options.filename) : null;
     const maxBackups = options.maxBackups || DEFAULT_MAX_BACKUPS;
     const existing = inFlightBackups.get(lockKey);

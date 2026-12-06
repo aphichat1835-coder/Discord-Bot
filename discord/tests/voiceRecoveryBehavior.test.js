@@ -436,23 +436,28 @@ test("Voice recovery & natural timer regression suite: epoch 0, ownership preser
 
     // 7) Disconnect handler guard prevents clearStaleReconnectingFlag from clearing reconnecting mid-wait
     const { beginDisconnectGuard, isDisconnectGuardCurrent, endDisconnectGuard } = require("../voiceWorker/session");
-    const sessGuard = { sessionId: "vc_dc_guard", reconnecting: true, _passiveReconnectStartedAt: Date.now() - 60000 };
-    const { token: dcTok } = beginDisconnectGuard("vc_dc_guard", sessGuard);
-    assert.equal(isDisconnectGuardCurrent("vc_dc_guard", sessGuard, dcTok), true);
-    assert.equal(lifecycleRecovery._test?.clearStaleReconnectingFlag ? false : false, false);
-    const resCheck = lifecycleRecovery.processSessionHealthCheck("vc_dc_guard", {
-        ...sessGuard,
+    const sessGuard = {
+        sessionId: "vc_dc_guard",
+        reconnecting: true,
+        _passiveReconnectStartedAt: Date.now() - 60000,
         tokenHash: "h-dc",
         state: "active",
         client: { isReady: () => false },
         connection: null
-    }, Date.now(), {
+    };
+    const { token: dcTok } = beginDisconnectGuard("vc_dc_guard", sessGuard);
+    assert.equal(isDisconnectGuardCurrent("vc_dc_guard", sessGuard, dcTok), true);
+    let recoveryScheduled = false;
+    lifecycleRecovery.processSessionHealthCheck("vc_dc_guard", sessGuard, Date.now(), {
         getSessionTokenHash: () => "h-dc",
         isSessionLocked: () => false,
         isSessionRunnable: () => true,
-        scheduleHealthRecovery: () => false
+        scheduleHealthRecovery: () => {
+            recoveryScheduled = true;
+            return false;
+        }
     });
-    assert.equal(resCheck, false);
+    assert.equal(recoveryScheduled, false);
     assert.equal(sessGuard.reconnecting, true);
     endDisconnectGuard("vc_dc_guard", sessGuard, dcTok, { clearReconnecting: true });
     assert.equal(sessGuard.reconnecting, false);

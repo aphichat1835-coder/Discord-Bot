@@ -162,15 +162,21 @@ test("telemetryEndpoints: SSE closes stream when session cookie authorization ex
     }
 });
 
-test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry and log stream script handles 401 and reconnect", () => {
+test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry and log stream script handles 401 and reconnect", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const baseTime = 1_700_000_000_000;
+    t.mock.timers.setTime(baseTime);
     const prevPin = process.env.DASHBOARD_PIN;
     const prevSecret = process.env.API_SECRET;
+    const prevMaxAge = process.env.DASHBOARD_SESSION_MAX_AGE_MS;
     process.env.DASHBOARD_PIN = "test-pin-1234";
     process.env.API_SECRET = "test-secret-1234567890";
+    process.env.DASHBOARD_SESSION_MAX_AGE_MS = "300000";
     const routes = new Map();
     const fakeApp = { get: (routePath, fn) => routes.set(routePath, fn) };
-    const oldToken = auth.makeToken({ expiresAt: Date.now() + 5000 });
-    const freshToken = auth.makeToken({ expiresAt: Date.now() + 3600_000 });
+    const oldToken = auth.makeToken();
+    t.mock.timers.tick(200_000);
+    const freshToken = auth.makeToken();
 
     const handle = registerRealtimeAndMetricsRoutes({
         app: fakeApp,
@@ -206,6 +212,14 @@ test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry 
 
         handler(req, res);
         assert.equal(res.writableEnded, false);
+
+        // Advance past oldToken expiry (baseTime + 300s) -> must stay open due to freshToken (baseTime + 500s)
+        t.mock.timers.tick(110_000);
+        assert.equal(res.writableEnded, false);
+
+        // Advance past freshToken expiry -> must now close
+        t.mock.timers.tick(200_000);
+        assert.equal(res.writableEnded, true);
         req.emit("close");
 
         const helpers = createViewHelpers("");
@@ -224,6 +238,8 @@ test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry 
         else process.env.DASHBOARD_PIN = prevPin;
         if (prevSecret === undefined) delete process.env.API_SECRET;
         else process.env.API_SECRET = prevSecret;
+        if (prevMaxAge === undefined) delete process.env.DASHBOARD_SESSION_MAX_AGE_MS;
+        else process.env.DASHBOARD_SESSION_MAX_AGE_MS = prevMaxAge;
     }
 });
 
@@ -458,15 +474,21 @@ test("telemetryEndpoints: SSE 24.86d capped expiry timer rechecks remaining vali
     }
 });
 
-test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry and log stream script handles 401 and reconnect", () => {
+test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry and log stream script handles 401 and reconnect", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const baseTime = 1_700_000_000_000;
+    t.mock.timers.setTime(baseTime);
     const prevPin = process.env.DASHBOARD_PIN;
     const prevSecret = process.env.API_SECRET;
+    const prevMaxAge = process.env.DASHBOARD_SESSION_MAX_AGE_MS;
     process.env.DASHBOARD_PIN = "test-pin-1234";
     process.env.API_SECRET = "test-secret-1234567890";
+    process.env.DASHBOARD_SESSION_MAX_AGE_MS = "300000";
     const routes = new Map();
     const fakeApp = { get: (routePath, fn) => routes.set(routePath, fn) };
-    const oldToken = auth.makeToken({ expiresAt: Date.now() + 5000 });
-    const freshToken = auth.makeToken({ expiresAt: Date.now() + 3600_000 });
+    const oldToken = auth.makeToken();
+    t.mock.timers.tick(200_000);
+    const freshToken = auth.makeToken();
 
     const handle = registerRealtimeAndMetricsRoutes({
         app: fakeApp,
@@ -502,6 +524,14 @@ test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry 
 
         handler(req, res);
         assert.equal(res.writableEnded, false);
+
+        // Advance past oldToken expiry (baseTime + 300s) -> must stay open due to freshToken (baseTime + 500s)
+        t.mock.timers.tick(110_000);
+        assert.equal(res.writableEnded, false);
+
+        // Advance past freshToken expiry -> must now close
+        t.mock.timers.tick(200_000);
+        assert.equal(res.writableEnded, true);
         req.emit("close");
 
         const helpers = createViewHelpers("");
@@ -520,6 +550,8 @@ test("telemetryEndpoints & viewHelpers: refreshed Set-Cookie extends SSE expiry 
         else process.env.DASHBOARD_PIN = prevPin;
         if (prevSecret === undefined) delete process.env.API_SECRET;
         else process.env.API_SECRET = prevSecret;
+        if (prevMaxAge === undefined) delete process.env.DASHBOARD_SESSION_MAX_AGE_MS;
+        else process.env.DASHBOARD_SESSION_MAX_AGE_MS = prevMaxAge;
     }
 });
 

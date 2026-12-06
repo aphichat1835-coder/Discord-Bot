@@ -49,6 +49,20 @@ function extractCookieFromSetHeader(setCookieHeader, cookieName) {
     return null;
 }
 
+function resolveStreamExpiryMs(req, res) {
+    if (req.authenticatedByServerSecret) return Infinity;
+    const refreshedCookie = extractCookieFromSetHeader(res?.getHeader?.("Set-Cookie"), auth.COOKIE_NAME);
+    if (refreshedCookie) {
+        const refreshedExpiry = auth.getTokenExpiryMs(refreshedCookie);
+        if (refreshedExpiry > 0) return refreshedExpiry;
+    }
+    const cookies = auth.parseCookies(req);
+    const sessionCookie = cookies[auth.COOKIE_NAME];
+    if (!sessionCookie) return Infinity;
+    const expiry = auth.getTokenExpiryMs(sessionCookie);
+    return expiry > 0 ? expiry : Date.now();
+}
+
 function buildPrometheusMetricsText({ sessionManager, client, dmService, tokenCoordinator }) {
     const mem = process.memoryUsage();
     const sessions = sessionManager.getAllSessions?.();
@@ -209,20 +223,6 @@ function registerRealtimeAndMetricsRoutes({
             }, 15000);
             sseKeepaliveTimer.unref?.();
         }
-    }
-
-    function resolveStreamExpiryMs(req, res) {
-        if (req.authenticatedByServerSecret) return Infinity;
-        const refreshedCookie = extractCookieFromSetHeader(res?.getHeader?.("Set-Cookie"), auth.COOKIE_NAME);
-        if (refreshedCookie) {
-            const refreshedExpiry = auth.getTokenExpiryMs(refreshedCookie);
-            if (refreshedExpiry > 0) return refreshedExpiry;
-        }
-        const cookies = auth.parseCookies(req);
-        const sessionCookie = cookies[auth.COOKIE_NAME];
-        if (!sessionCookie) return Infinity;
-        const expiry = auth.getTokenExpiryMs(sessionCookie);
-        return expiry > 0 ? expiry : Date.now();
     }
 
     app.get("/api/logs/voice", (req, res) => {

@@ -187,14 +187,38 @@ function checkAntiSpam(member, msgHistory, protConfig) {
 }
 
 const INVITE_REGEX = /discord(?:app)?\.(?:com\/invite|gg)\/[a-z0-9-]+/i;
-const DISCORD_MENTION_OR_EMOJI_RE = /^<(?:@!?|@&|#|a?:[a-zA-Z0-9_]+:)\d+>$/;
+const DISCORD_MENTION_OR_EMOJI_RE = /^<(?:@!?|@&|#|a?:\w+:)\d+>$/;
 const VALID_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/i;
+const TRAILING_PUNCTUATION_CHARS = new Set([")", "]", ">", "\"", "'", ".", ",", ";", "!", "?"]);
+const LEADING_WRAPPER_CHARS = new Set(["<", "(", "[", "\"", "'"]);
+
+function trimTrailingUrlPunctuation(value) {
+    const text = String(value || "");
+    let end = text.length;
+    while (end > 0 && TRAILING_PUNCTUATION_CHARS.has(text[end - 1])) {
+        end--;
+    }
+    return text.slice(0, end);
+}
+
+function trimTokenWrappers(value) {
+    const text = String(value || "");
+    let start = 0;
+    let end = text.length;
+    while (start < end && LEADING_WRAPPER_CHARS.has(text[start])) {
+        start++;
+    }
+    while (end > start && TRAILING_PUNCTUATION_CHARS.has(text[end - 1])) {
+        end--;
+    }
+    return text.slice(start, end);
+}
 
 function parseUrlHostname(rawUrl) {
     try {
         return new URL(rawUrl).hostname.toLowerCase();
     } catch {
-        const trimmed = String(rawUrl || "").replace(/[)\]>"'.,;!?]+$/g, "");
+        const trimmed = trimTrailingUrlPunctuation(rawUrl);
         if (!trimmed || trimmed === rawUrl) return null;
         try {
             return new URL(trimmed).hostname.toLowerCase();
@@ -206,7 +230,7 @@ function parseUrlHostname(rawUrl) {
 
 function parseBareDomainToken(rawToken) {
     if (!rawToken || DISCORD_MENTION_OR_EMOJI_RE.test(rawToken)) return null;
-    const cleaned = rawToken.replace(/^[<(["']+/, "").replace(/[>)\]"'.,;!?]+$/g, "");
+    const cleaned = trimTokenWrappers(rawToken);
     if (!cleaned || cleaned.length > 2048) return null;
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) return null;
 

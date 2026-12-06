@@ -409,12 +409,33 @@ describe("Audit Follow-up Architecture & Invariants Suite", () => {
             dbB.close();
         });
 
-        test("backup lock preserves live owners past lockMaxAgeMs, detects Linux PID reuse, and serializes overlapping manual backups cleanly", async () => {
-            assert.equal(backupTest.isBackupLockStale({ pid: process.pid, createdAt: Date.now() - 3_600_000 }, null, {
+        test("backup lock preserves live owners past lockMaxAgeMs, detects Linux PID reuse, enforces live file lock across symlinks, and serializes overlapping manual backups", async () => {
+            const bDirLive = path.join(tempDir, "backups-live-lock");
+            fs.mkdirSync(bDirLive, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const releaseLive = backupTest.acquireBackupFileLock(bDirLive, {
                 incompleteLockGraceMs: 5000,
-                lockMaxAgeMs: 1000,
-                now: Date.now()
-            }), false);
+                lockMaxAgeMs: 1000
+            });
+            try {
+                // While held by live owner, a second acquisition (and symlinked path) must reject as active
+                assert.throws(
+                    () => backupTest.acquireBackupFileLock(bDirLive, { incompleteLockGraceMs: 5000, lockMaxAgeMs: 1000 }),
+                    /Backup lock active/
+                );
+                if (process.platform !== "win32") {
+                    const symlinkDir = path.join(tempDir, "backups-live-lock-symlink");
+                    fs.symlinkSync(bDirLive, symlinkDir); // nosemgrep -- symlink inside os.tmpdir() test dir
+                    assert.throws(
+                        () => backupTest.acquireBackupFileLock(symlinkDir, { incompleteLockGraceMs: 5000, lockMaxAgeMs: 1000 }),
+                        /Backup lock active/
+                    );
+                }
+            } finally {
+                releaseLive();
+            }
+            const releaseAfter = backupTest.acquireBackupFileLock(bDirLive, { incompleteLockGraceMs: 5000 });
+            releaseAfter();
+
             assert.equal(backupTest.isBackupLockStale({ pid: -1, createdAt: Date.now() }, null, {
                 incompleteLockGraceMs: 5000,
                 lockMaxAgeMs: 1000,

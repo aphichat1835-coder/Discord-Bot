@@ -26,6 +26,12 @@ function injectHtmlScriptNonces(markup, nonce) {
     return markup.replace(/<script(?![^>]*\bnonce=)([^>]*)>/gi, `<script nonce="${nonce}"$1>`);
 }
 
+function readResponseContentType(res) {
+    if (typeof res.get === "function") return res.get("Content-Type");
+    if (typeof res.getHeader === "function") return res.getHeader("Content-Type");
+    return null;
+}
+
 function applySecurityHeaders(req, res, next) {
     const nonce = crypto.randomBytes(16).toString("base64");
     res.locals = res.locals || {};
@@ -44,9 +50,7 @@ function applySecurityHeaders(req, res, next) {
     if (typeof res.send === "function") {
         const originalSend = res.send.bind(res);
         res.send = function nonceInjectedSend(body) {
-            const contentType = typeof res.get === "function"
-                ? res.get("Content-Type")
-                : (typeof res.getHeader === "function" ? res.getHeader("Content-Type") : null);
+            const contentType = readResponseContentType(res);
             const isHtmlResponse = !contentType || /^text\/html\b/i.test(String(contentType).trim());
             if (isHtmlResponse && typeof body === "string" && HTML_OR_SCRIPT_TAG_RE.test(body)) {
                 res.setHeader("Content-Security-Policy", buildContentSecurityPolicy(nonce));

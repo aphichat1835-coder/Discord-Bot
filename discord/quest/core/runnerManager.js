@@ -1058,25 +1058,28 @@ async function startRunner({
         return { isRecheck: false, rechecksRemaining: 0 };
     }
 
+    async function runSingleOneShotRound() {
+        try {
+            return await runOneShotRoundWithTransientRetry({
+                runRound: runRoundSafely, isTransientError: isTransientNetworkError,
+                username, addLog, render, sleep, signal
+            });
+        } catch (roundErr) {
+            if (signal.aborted || roundErr?.message === 'aborted' || isFatalAuthError(roundErr)) throw roundErr;
+            if (!isTransientNetworkError(roundErr)) throw roundErr;
+            const targetQuest = activeOneShotQuest || getNextRunnableOneShotQuest(oneShotSession);
+            if (!targetQuest) throw roundErr;
+            // Isolate exhausted transient errors to the failing quest so remaining selected quests still run.
+            return reportOneShotFailure(targetQuest, `เชื่อมต่อขัดข้องชั่วคราวหลังลองซ้ำไม่สำเร็จ: ${roundErr.message}`);
+        } finally {
+            activeOneShotQuest = null;
+        }
+    }
+
     async function executeOneShotModeLoop() {
         let noProgressRounds = 0;
         while (!signal.aborted) {
-            let outcome;
-            try {
-                outcome = await runOneShotRoundWithTransientRetry({
-                    runRound: runRoundSafely, isTransientError: isTransientNetworkError,
-                    username, addLog, render, sleep, signal
-                });
-            } catch (roundErr) {
-                if (signal.aborted || roundErr?.message === 'aborted' || isFatalAuthError(roundErr)) throw roundErr;
-                if (!isTransientNetworkError(roundErr)) throw roundErr;
-                const targetQuest = activeOneShotQuest || getNextRunnableOneShotQuest(oneShotSession);
-                if (!targetQuest) throw roundErr;
-                // Isolate exhausted transient errors to the failing quest so remaining selected quests still run.
-                outcome = await reportOneShotFailure(targetQuest, `เชื่อมต่อขัดข้องชั่วคราวหลังลองซ้ำไม่สำเร็จ: ${roundErr.message}`);
-            } finally {
-                activeOneShotQuest = null;
-            }
+            const outcome = await runSingleOneShotRound();
             if (signal.aborted || isOneShotSessionComplete(oneShotSession) || outcome.supportedCount === 0) break;
             noProgressRounds = outcome.progressed ? 0 : noProgressRounds + 1;
             if (noProgressRounds >= 3) break;

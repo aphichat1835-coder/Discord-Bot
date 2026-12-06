@@ -390,6 +390,7 @@ async function resolveTokenProfileUnderLock(cleanToken) {
         : { expireDays: 0, expireDate: null };
 
     const validProfile = buildValidTokenProfile(user, cleanToken, nitroData);
+    tokenCoordinator.releaseQuarantine(cleanToken);
     tokenCoordinator.cacheTokenProfile(cleanToken, validProfile);
     return validProfile;
 }

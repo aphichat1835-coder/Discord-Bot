@@ -143,9 +143,16 @@ test("protection config preserves linkFilter.blockAllLinks and checkLinkFilter e
     });
     assert.equal(
         protection.checkLinkFilter(
-            { content: "<https://allowed.com/ok> and allowed.com and version v1.2.3", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+            { content: "<https://allowed.com/ok> and allowed.com and version v1.2.3 <:ok_1:123456>", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
             allowlistConfig
         ),
         null
     );
+
+    const wrappedUrlAndDomain = protection.checkLinkFilter(
+        { content: "see (https://evil.com))) and ((sub.evil.org...!", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+        normalized
+    );
+    assert.equal(wrappedUrlAndDomain?.shouldDelete, true);
+    assert.deepEqual(wrappedUrlAndDomain?.blocked, ["https://evil.com)))", "sub.evil.org"]);
 });

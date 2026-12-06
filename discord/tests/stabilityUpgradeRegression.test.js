@@ -2051,6 +2051,11 @@ test("panelInteractions: stopSessionWithBusyRetry covers lock clearing, persiste
 test("runnerManager: non-transient QuestCompatibilityError propagates without marking pending quests retry-exhausted, and transient terminal edit preserves liveMsg", async () => {
     const origFetchMe = questSession.fetchMe;
     const origFetchQuests = questSession.fetchQuests;
+    const origEnrollQuest = questSession.enrollQuest;
+    const origRunVideoQuest = questSession.runVideoQuest;
+    const origFetchFreshQuest = questSession.fetchFreshQuest;
+    const origWaitForQuestState = questSession.waitForQuestState;
+    const origClaimQuest = questSession.claimQuest;
     const origFetchUserStatus = questSession.fetchUserStatus;
     const origRestoreUserStatus = questSession.restoreUserStatus;
     const origSendSummaryDm = questDm.sendQuestSummaryDM;
@@ -2097,9 +2102,47 @@ test("runnerManager: non-transient QuestCompatibilityError propagates without ma
         questDm.sendNoQuestsDM = async () => {};
         questDm.sendQuestSummaryDM = async () => {};
         questDm.sendQuestAuthFailureDM = async () => {};
+
+        let q1Done = false;
+        let fetchCount = 0;
+        const makeQ1 = () => ({
+            id: "q-compat-1",
+            name: "Healthy First Quest",
+            eventName: "WATCH_VIDEO",
+            secondsNeeded: 10,
+            progressSecs: q1Done ? 10 : 0,
+            progress: q1Done ? 100 : 0,
+            enrolled: true,
+            completed: q1Done,
+            claimed: q1Done,
+            expiresAtMs: Date.now() + 86400000
+        });
+        const q2Pending = {
+            id: "q-compat-2",
+            name: "Pending Second Quest",
+            eventName: "WATCH_VIDEO",
+            secondsNeeded: 10,
+            progressSecs: 0,
+            progress: 0,
+            enrolled: true,
+            completed: false,
+            claimed: false,
+            expiresAtMs: Date.now() + 86400000
+        };
+
         questSession.fetchQuests = async () => {
+            fetchCount++;
+            if (fetchCount === 1) return [makeQ1(), q2Pending];
             throw new questSession.QuestCompatibilityError("Incompatible quest payload");
         };
+        questSession.fetchFreshQuest = async (_tok, questId) => (questId === "q-compat-1" ? makeQ1() : q2Pending);
+        questSession.enrollQuest = async () => true;
+        questSession.runVideoQuest = async (_tok, quest) => {
+            if (quest?.id === "q-compat-1") q1Done = true;
+            return { completed: true, progressSecs: 10 };
+        };
+        questSession.waitForQuestState = async () => makeQ1();
+        questSession.claimQuest = async () => ({ claimed: true });
 
         await withFreshModules(["../quest/core/runnerManager"], async ([freshRunnerManager]) => {
             const runner = await freshRunnerManager.startRunner({
@@ -2116,7 +2159,10 @@ test("runnerManager: non-transient QuestCompatibilityError propagates without ma
             await runner.task;
         });
 
-        // Initial LOGIN message was sent once; fatal error flush edited the existing liveMsg instead of sending a duplicate
+        // Quest 1 completed, then subsequent fetchQuests threw QuestCompatibilityError while Quest 2 remained pending:
+        // guard must propagate to handleExecutionFailure (EXECUTION_FAILED) without marking Quest 2 retry-exhausted.
+        assert.equal(q1Done, true);
+        assert.ok(fetchCount >= 2);
         assert.equal(sentPayloads.length, 1);
         assert.ok(editPayloads.length >= 1);
         const lastEmbedDesc = editPayloads.at(-1)?.embeds?.[0]?.toJSON()?.description || "";
@@ -2168,6 +2214,11 @@ test("runnerManager: non-transient QuestCompatibilityError propagates without ma
     } finally {
         questSession.fetchMe = origFetchMe;
         questSession.fetchQuests = origFetchQuests;
+        questSession.enrollQuest = origEnrollQuest;
+        questSession.runVideoQuest = origRunVideoQuest;
+        questSession.fetchFreshQuest = origFetchFreshQuest;
+        questSession.waitForQuestState = origWaitForQuestState;
+        questSession.claimQuest = origClaimQuest;
         questSession.fetchUserStatus = origFetchUserStatus;
         questSession.restoreUserStatus = origRestoreUserStatus;
         questDm.sendQuestSummaryDM = origSendSummaryDm;

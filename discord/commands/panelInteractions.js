@@ -525,7 +525,20 @@ function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failur
 const BATCH_LOGIN_CONCURRENCY = 2;
 
 const LEADING_CUSTOM_EMOJI_RE = /^<a?:[^:>\s]{1,64}:\d{1,25}>/;
-const LEADING_UNICODE_EMOJI_RE = /^[\u2139\u23F3\u2600-\u27BF\u{1F300}-\u{1FAFF}]/u;
+
+function stripLeadingUnicodeEmoji(text) {
+    if (!text) return text;
+    const cp = text.codePointAt(0);
+    if (cp === undefined) return text;
+    const isEmoji = cp === 0x2139
+        || cp === 0x23F3
+        || (cp >= 0x2600 && cp <= 0x27BF)
+        || (cp >= 0x1F300 && cp <= 0x1FAFF);
+    if (!isEmoji) return text;
+    const charLen = cp > 0xFFFF ? 2 : 1;
+    const rest = text.slice(charLen);
+    return rest.startsWith("\uFE0F") ? rest.slice(1) : rest;
+}
 
 function stripLeadingErrorDecoration(errorMessage) {
     let text = String(errorMessage || "").trimStart();
@@ -533,10 +546,7 @@ function stripLeadingErrorDecoration(errorMessage) {
     for (let i = 0; i < 8; i++) {
         let next = text.replace(LEADING_CUSTOM_EMOJI_RE, "");
         if (next === text) {
-            next = text.replace(LEADING_UNICODE_EMOJI_RE, "");
-            if (next !== text && next.startsWith("\uFE0F")) {
-                next = next.slice(1);
-            }
+            next = stripLeadingUnicodeEmoji(text);
         }
         next = next.trimStart();
         if (next === text) break;
@@ -612,9 +622,11 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
         const now = Date.now();
         if (now - lastProgressAt < 2000) return;
         lastProgressAt = now;
-        interaction.editReply?.({
-            content: `> ${config.emojis?.loading || "⏳"} กำลังเชื่อมต่อช่องเสียง ${completed}/${tokens.length} บัญชี (สำเร็จ ${okCount} / ไม่สำเร็จ ${failCount})...`
-        }).catch(() => {});
+        Promise.resolve(
+            interaction.editReply?.({
+                content: `> ${config.emojis?.loading || "⏳"} กำลังเชื่อมต่อช่องเสียง ${completed}/${tokens.length} บัญชี (สำเร็จ ${okCount} / ไม่สำเร็จ ${failCount})...`
+            })
+        ).catch(() => {});
     }
 
     async function runNextBatchEntry() {
@@ -647,21 +659,27 @@ async function executeBatchModalLogins(tokens, fields, interaction, client, moda
         if (entryResult?.ok) okCount++;
         else failCount++;
         maybeReportBatchProgress();
-        return runNextBatchEntry();
+        await runNextBatchEntry();
     }
 
     async function runWorker(workerIdx) {
-        try {
-            if (workerIdx > 0 && tokens.length > 1) {
-                await new Promise(resolve => setTimeout(resolve, 150 * workerIdx));
-            }
-            await runNextBatchEntry();
-        } catch (workerErr) {
-            console.warn("[PANEL] Batch login worker encountered unexpected error:", workerErr?.message || workerErr);
+        if (workerIdx > 0 && tokens.length > 1) {
+            await new Promise(resolve => setTimeout(resolve, 150 * workerIdx));
         }
+        await runNextBatchEntry();
     }
 
-    await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)));
+    const workerOutcomes = await Promise.allSettled(
+        Array.from({ length: workerCount }, (_, idx) => runWorker(idx))
+    );
+    for (const workerOutcome of workerOutcomes) {
+        if (workerOutcome.status === "rejected") {
+            console.warn(
+                "[PANEL] Batch login worker encountered unexpected error:",
+                workerOutcome.reason?.message || workerOutcome.reason
+            );
+        }
+    }
 
     const successes = [];
     const failures = [];
@@ -720,6 +738,7 @@ module.exports = {
         canControlSession,
         handleStatusReconnectButton,
         validateStartFields,
-        ensureStartAllowed
+        ensureStartAllowed,
+        stripLeadingErrorDecoration
     }
 };
