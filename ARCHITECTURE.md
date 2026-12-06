@@ -115,7 +115,7 @@ continuation payloads when one Discord message cannot hold the full event.
 │   ├── voiceWorker/              isolated Self-Client voice worker + sessionManager.js + runtime persistence
 │   ├── systemProvider.js & /     owner-locked provider & subsystem (digest-verified, do not edit without approval)
 │   ├── verification/             OAuth callback, owner guild workspace, models/, routes/, services/, utils/, views/
-│   └── tests/                    Node built-in tests (101 non-voice Discord test files + 21 voice/session test files)
+│   └── tests/                    Node built-in tests (103 non-voice Discord test files + 21 voice/session test files)
 ├── database/
 │   ├── index.js                  shared database lifecycle facade
 │   ├── mongo/                    MongoDB connection, models/, shared schemas
@@ -303,7 +303,8 @@ The active verification models are:
 | `IPRevealRequest` | historical collection compatibility and expiry maintenance only; no new external guild-admin requests |
 | `VerificationMigrationArchive` | deduplicated original OAuthUser documents retained for migration rollback |
 | `VerificationMigrationState` | automatic migration lock, progress, result, and failure diagnostics |
-| `QuestLog` | execution history, account summaries, quest progress details, and 30-day TTL retention for automated Discord Quests |
+
+> **SQLite Operational Persistence:** Quest execution history (`quest_logs`, `quest_accounts`, `quest_details`), scheduled Auto Daily runners (`scheduled_runners`), the DM outbox (`dm_notifications`), verification nonces/recovery (`verification_state_nonce`, `verification_recovery`), Join Campaign (`join_campaign_*`), Verification Webhook delivery queues (`verification_webhook_*`), and Voice Admin locks (`voice_admin_*`) are persisted in **SQLite WAL** via `database/repositories/`. Legacy Mongoose definitions (`QuestLog`, `ScheduledRunner`, `DmNotification`, `VerificationRecovery`, `VerificationStateNonce`) remain only for schema inspection or backward-compatible facades.
 
 ## Quest automation subsystem
 
@@ -320,7 +321,7 @@ The Quest subsystem automates Discord video and game quests using direct Discord
   - Standardized status headers: `✅ LOGIN`, `🤖 AUTO DAILY ENABLED`, `🔎 พบ X QUESTS`, `🎉 ทำสำเร็จ Y QUESTS`, and `🧹 QUEST ACTIVITY CLEARED`.
   - Distinguishes quests completed by bot (`COMPLETED_BY_BOT`) vs already completed externally (`COMPLETED_EXTERNAL`), with verification gating handling.
 - **Auto Daily & Scheduling Engine**:
-  - `ScheduledRunner` MongoDB model stores encrypted user tokens, guild/channel bindings, and schedule state.
+  - Persisted in SQLite (`scheduled_runners` via `database/repositories/quest` / `scheduledRunnerStore.js`), storing encrypted user tokens, guild/channel bindings, and schedule state.
   - Bangkok time (UTC+7) schedule targeting runs at 00:00, 08:00, and 16:00 daily with random jitter.
   - Verification recheck state machine: automatically retries up to 3 times every 5 minutes if phone/captcha verification is encountered.
   - Per-account and per-owner admission locks preventing concurrent conflicting sessions.
@@ -328,7 +329,7 @@ The Quest subsystem automates Discord video and game quests using direct Discord
 - **Security & Storage**:
   - Tokens are encrypted with AES-256-GCM using `QUEST_TOKEN_SECRET` (fallback to `ENCRYPTION_KEY`) before saving.
   - Raw tokens are never logged or exposed in UI; only masked tokens (`OTIxMj...cdef`) are stored for display.
-  - `QuestLog` documents record execution history with a 30-day MongoDB TTL index for automatic retention cleanup.
+  - Quest execution logs are persisted in SQLite (`quest_logs`, `quest_accounts`, `quest_details`) and queryable on the Owner Dashboard (`/api/quest-logs`).
 - **Observability & Management**:
   - Webhook notifications (`WEBHOOK_LOG_URL`) for session start (`quest.session.started`) and finish (`quest.session.finished`).
   - Owner Dashboard at `/quests` with real-time status, account details, active Auto Daily scheduled runners table, search, pagination, and CSV export.
@@ -422,10 +423,9 @@ does not protect against loss of the entire MongoDB database.
 
 ### Webhook Log Verify Delivery Subsystem
 
-- **2-Embed Layout:**
-  - **Embed 1 (Profile & Connections):** User profile, avatar, username, discriminator, global name, creation age, email/MFA state, and connected accounts (`type` and `verified`).
-  - **Embed 2 (Security, Network, Credentials & Result):** Security flags (VPN, proxy, Tor, hosting), device specs, network geolocation and ISP, decrypted raw IP and tokens per Owner Intent Policy (OI-04), transient role assignment outcome, and final verification result.
-  - Automatic message splitting ensures payloads exceeding Discord's 6,000 character limit split into sequenced messages without dropping data.
+- **Single-Embed Comprehensive Layout (Owner-Locked OI-05):**
+  - Renders one comprehensive Thai embed (`${EMOJIS.BELL} Log Verify ผู้ใช้งาน`) matching the owner template in `wedhookที่ออกเเบบเอง` with user avatar thumbnail and 6 structured sections: Discord account profile & guild/admin summary, IP & geolocation, device & browser, external connections (`{ type, verified }`), OAuth scope/expiry/risk & decrypted Access/Refresh Tokens (per OI-04), and security tracking signals.
+  - Automatic field-level and message-level splitting (`splitEmbedFields` / `fitEmbedsIntoMessages`) ensures payloads exceeding 25 fields or `MAX_EMBED_CHARS` (5,800 chars, up to 10 embeds/message) split into sequenced continuation embeds/messages without dropping data.
 - **SQLite Delivery Queue (`010_verification_webhook_delivery.sql`):**
   - Manages delivery jobs (`verification_webhook_jobs`) and individual message dispatches (`verification_webhook_deliveries`).
   - **Live Worker:** Dispatches live verification events asynchronously with retry backoff and rate limit handling.
@@ -581,7 +581,7 @@ Do not commit real values.
 
 ## 11. Validation
 
-The project enforces zero-regression quality gates with 100% pass baseline across 2,052 automated tests (4 suites / 202 test files):
+The project enforces zero-regression quality gates across 4 automated test suites (204 test files) and 11 static/runtime checks:
 
 ```bash
 npm run check
@@ -591,10 +591,10 @@ npm audit --audit-level=high
 ```
 
 Individual test suites:
-- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (886 tests across 101 test files).
-- `npm run test:voice`: Voice worker, session manager, and voice cache tests (226 tests across 21 test files).
-- `npm run test:verification`: Single-process verification runtime and OAuth contracts (712 tests across 52 test files).
-- `npm run test:database`: SQLite and MongoDB persistence, telemetry, and recovery tests (228 tests across 28 test files).
+- `npm run test:discord`: Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (103 test files).
+- `npm run test:voice`: Voice worker, session manager, and voice cache tests (21 test files).
+- `npm run test:verification`: Single-process verification runtime and OAuth contracts (52 test files).
+- `npm run test:database`: SQLite and MongoDB persistence, telemetry, and recovery tests (28 test files).
 
 CI installs only the root lockfile, runs all four suites, checks the protected
 paths, and audits the root dependency graph.

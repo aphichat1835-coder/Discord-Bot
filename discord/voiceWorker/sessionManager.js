@@ -918,6 +918,14 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
     const tokenHash = hashToken(token);
     const legacyTail = String(token || "").slice(-8);
     const sessionId = buildVoiceSessionId(tokenHash, serverId, ownerId);
+    const configuredMaxSessions = readFiniteInteger(
+        await getSetting("maxSessions", config.limits.maxSessions),
+        {
+            fallback: readFiniteInteger(config.limits.maxSessions, { fallback: 1, min: 1, max: 1000 }),
+            min: 1,
+            max: 1000
+        }
+    );
 
     const sessionData = await withCreateSessionAdmissionLock(async () => {
         for (const [oldId, oldSession] of Array.from(sessions)) {
@@ -942,14 +950,6 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
             throw new Error("ALREADY_ACTIVE_IN_GUILD");
         }
 
-        const configuredMaxSessions = readFiniteInteger(
-            await getSetting("maxSessions", config.limits.maxSessions),
-            {
-                fallback: readFiniteInteger(config.limits.maxSessions, { fallback: 1, min: 1, max: 1000 }),
-                min: 1,
-                max: 1000
-            }
-        );
         const activeSessionCount = Array.from(sessions.values()).filter(isSessionRunnable).length;
         if (activeSessionCount >= configuredMaxSessions) {
             console.log(`[SESSION] ⛔ System limit reached for owner=${sanitizeLogText(ownerId || "unknown")}`);

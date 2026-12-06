@@ -140,12 +140,26 @@ async function _handleModeSelect(interaction, repository) {
     }
     const messageId = interaction.message?.id || existingPanel?.messageId;
 
+    const initialBannerOpts = resolveMessageBannerOptions(interaction.message);
     const payload = buildLauncherPanelPayload({
         mode,
-        ...resolveMessageBannerOptions(interaction.message)
+        ...initialBannerOpts
     });
     if (typeof interaction.update === "function") {
-        await interaction.update(payload);
+        try {
+            await interaction.update(payload);
+        } catch (err) {
+            const isMissingPerm = Number(err?.code) === 50013 || /missing permissions/i.test(String(err?.message || ""));
+            if (initialBannerOpts.includeFiles && isMissingPerm) {
+                await interaction.update(buildLauncherPanelPayload({
+                    mode,
+                    includeFiles: false,
+                    allowAttachmentReference: false
+                }));
+            } else {
+                throw err;
+            }
+        }
     } else if (typeof interaction.deferUpdate === "function") {
         await interaction.deferUpdate();
     }

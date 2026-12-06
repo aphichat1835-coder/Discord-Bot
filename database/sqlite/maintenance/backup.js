@@ -7,6 +7,9 @@ const Database = require("better-sqlite3");
 const { getFilesystemFreeSpace, getDatabaseFootprint } = require("./quota");
 
 const DEFAULT_MAX_BACKUPS = 2;
+const DEFAULT_INCOMPLETE_LOCK_GRACE_MS = 5000;
+const DEFAULT_LOCK_MAX_AGE_MS = 30 * 60 * 1000;
+const PROCESS_INSTANCE_ID = crypto.randomUUID();
 const inFlightBackups = new Map();
 
 function isPidRunning(pid) {
@@ -19,26 +22,98 @@ function isPidRunning(pid) {
     }
 }
 
-function acquireBackupFileLock(backupDir) {
-    const lockPath = path.join(backupDir, ".backup.lock");
-    for (let attempt = 0; attempt < 2; attempt++) {
+function isPidReusedOnLinux(pid, lockCreatedAt) {
+    if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return false;
+    if (!Number.isFinite(lockCreatedAt)) return false;
+    try {
+        const procStat = fs.statSync(`/proc/${pid}`); // nosemgrep -- pid is a validated positive integer.
+        return procStat.ctimeMs > lockCreatedAt + 2000;
+    } catch {
+        return false;
+    }
+}
+
+function isBackupLockStale(raw, stat, { incompleteLockGraceMs, lockMaxAgeMs, now = Date.now() }) {
+    if (!raw || typeof raw !== "object") {
+        return Boolean(stat && (now - stat.mtimeMs) >= incompleteLockGraceMs);
+    }
+    const ownerPid = Number(raw.pid);
+    if (!Number.isInteger(ownerPid) || ownerPid <= 0 || !isPidRunning(ownerPid)) {
+        return true;
+    }
+    if (ownerPid === process.pid && raw.instanceId && raw.instanceId !== PROCESS_INSTANCE_ID) {
+        return true;
+    }
+    const createdAt = Number(raw.createdAt);
+    if (Number.isFinite(createdAt)) {
+        if ((now - createdAt) >= lockMaxAgeMs) return true;
+        if (ownerPid !== process.pid && isPidReusedOnLinux(ownerPid, createdAt)) return true;
+    }
+    return false;
+}
+
+function tryWriteNewBackupLock(lockPath) {
+    let fd = null;
+    try {
+        fd = fs.openSync(lockPath, "wx", 0o600); // nosemgrep -- lockPath is resolved strictly to .backup.lock inside validated backupDir.
+        fs.writeFileSync(fd, JSON.stringify({
+            pid: process.pid,
+            instanceId: PROCESS_INSTANCE_ID,
+            createdAt: Date.now()
+        }));
+        fs.closeSync(fd);
+        fd = null;
+    } catch (err) {
+        if (fd !== null) {
+            try { fs.closeSync(fd); } catch (_) {}
+            try { fs.unlinkSync(lockPath); } catch (_) {} // nosemgrep -- removes only the incomplete lock created by this attempt.
+        }
+        throw err;
+    }
+}
+
+function tryClearStaleBackupLock(lockPath, lockOptions) {
+    let stat = null;
+    let parsed = null;
+    try {
+        stat = fs.statSync(lockPath); // nosemgrep -- lockPath is resolved inside validated backupDir.
+        const content = fs.readFileSync(lockPath, "utf8"); // nosemgrep -- lockPath is resolved inside validated backupDir.
+        parsed = JSON.parse(content);
+    } catch (_) {
+        parsed = null;
+    }
+
+    if (!isBackupLockStale(parsed, stat, lockOptions)) {
+        return false;
+    }
+    try {
+        fs.unlinkSync(lockPath); // nosemgrep -- stale/abandoned lock verified before removal.
+        return true;
+    } catch (unlinkErr) {
+        return unlinkErr?.code === "ENOENT";
+    }
+}
+
+function acquireBackupFileLock(backupDir, options = {}) {
+    const resolvedDir = path.resolve(backupDir);
+    const lockPath = path.join(resolvedDir, ".backup.lock");
+    const incompleteLockGraceMs = Number.isFinite(Number(options.incompleteLockGraceMs))
+        ? Math.max(0, Number(options.incompleteLockGraceMs))
+        : DEFAULT_INCOMPLETE_LOCK_GRACE_MS;
+    const lockMaxAgeMs = Number.isFinite(Number(options.lockMaxAgeMs))
+        ? Math.max(1000, Number(options.lockMaxAgeMs))
+        : DEFAULT_LOCK_MAX_AGE_MS;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
         try {
-            const fd = fs.openSync(lockPath, "wx", 0o600);
-            fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
-            fs.closeSync(fd);
+            tryWriteNewBackupLock(lockPath);
             return () => {
-                try { fs.unlinkSync(lockPath); } catch (_) {}
+                try { fs.unlinkSync(lockPath); } catch (_) {} // nosemgrep -- lockPath is owned .backup.lock inside validated backupDir.
             };
         } catch (err) {
             if (err?.code !== "EEXIST") throw err;
-            try {
-                const raw = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-                if (raw?.pid && !isPidRunning(Number(raw.pid))) {
-                    fs.unlinkSync(lockPath);
-                    continue;
-                }
-            } catch (_) {
-                // Corrupt or unreadable lock; avoid silently stealing if fresh
+            if (tryClearStaleBackupLock(lockPath, { incompleteLockGraceMs, lockMaxAgeMs })) {
+                continue;
             }
             throw new Error("การสำรองข้อมูลกำลังดำเนินการอยู่ในโปรเซสอื่นแล้ว (Backup lock active)");
         }
@@ -185,7 +260,7 @@ async function _executeCreateBackup(db, backupDir, options = {}) {
         fs.mkdirSync(backupDir, { recursive: true });
     }
 
-    const releaseLock = acquireBackupFileLock(backupDir);
+    const releaseLock = acquireBackupFileLock(backupDir, options);
     try {
         validateBackupSpace(db, backupDir, options);
 
@@ -238,17 +313,32 @@ async function createBackup(db, options = {}) {
 
     const backupDir = resolveBackupDir(options.backupDir);
     const lockKey = backupDir;
+    const requestedFilename = options.filename ? String(options.filename) : null;
+    const maxBackups = options.maxBackups || DEFAULT_MAX_BACKUPS;
     const previous = inFlightBackups.get(lockKey);
     if (previous) {
-        return previous;
+        if (
+            previous.db === db
+            && previous.requestedFilename === requestedFilename
+            && previous.maxBackups === maxBackups
+        ) {
+            return previous.promise;
+        }
+        await previous.promise.catch(() => {});
+        return createBackup(db, options);
     }
 
     const backupPromise = _executeCreateBackup(db, backupDir, options).finally(() => {
-        if (inFlightBackups.get(lockKey) === backupPromise) {
+        if (inFlightBackups.get(lockKey)?.promise === backupPromise) {
             inFlightBackups.delete(lockKey);
         }
     });
-    inFlightBackups.set(lockKey, backupPromise);
+    inFlightBackups.set(lockKey, {
+        db,
+        requestedFilename,
+        maxBackups,
+        promise: backupPromise
+    });
     return backupPromise;
 }
 

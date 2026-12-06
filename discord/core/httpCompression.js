@@ -4,17 +4,59 @@ const zlib = require("node:zlib");
 
 const COMPRESSIBLE_CONTENT_TYPE = /^(?:text\/|application\/(?:json|javascript|xml|xhtml\+xml))/i;
 
+function parseQualityValue(params) {
+    for (const param of params) {
+        const eqIdx = param.indexOf("=");
+        if (eqIdx < 0) continue;
+        const key = param.slice(0, eqIdx).trim().toLowerCase();
+        if (key !== "q") continue;
+        const val = param.slice(eqIdx + 1).trim();
+        if (!/^(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$/.test(val)) return -1;
+        return Number(val);
+    }
+    return 1;
+}
+
 function selectEncoding(acceptEncoding = "") {
-    const header = String(acceptEncoding || "").toLowerCase();
-    if (header.includes("gzip")) return "gzip";
-    if (header.includes("deflate")) return "deflate";
+    const header = String(acceptEncoding || "").trim().toLowerCase();
+    if (!header) return null;
+
+    const scores = new Map();
+    for (const rawItem of header.split(",")) {
+        const parts = rawItem.split(";").map(p => p.trim()).filter(Boolean);
+        if (parts.length === 0) continue;
+        const coding = parts[0];
+        const q = parseQualityValue(parts.slice(1));
+        if (q < 0) continue;
+        const prev = scores.get(coding);
+        if (prev === undefined || q > prev) {
+            scores.set(coding, q);
+        }
+    }
+
+    const wildcardQ = scores.get("*") ?? 0;
+    const gzipQ = scores.has("gzip") ? scores.get("gzip") : wildcardQ;
+    const deflateQ = scores.has("deflate") ? scores.get("deflate") : wildcardQ;
+
+    if (gzipQ <= 0 && deflateQ <= 0) return null;
+    return gzipQ >= deflateQ ? "gzip" : "deflate";
+}
+
+function toCompressibleBuffer(body) {
+    if (Buffer.isBuffer(body)) return body;
+    if (typeof body === "string") return Buffer.from(body, "utf8");
     return null;
+}
+
+function compressWithEncoding(rawBuffer, encoding) {
+    return encoding === "gzip"
+        ? zlib.gzipSync(rawBuffer, { level: 6 })
+        : zlib.deflateSync(rawBuffer, { level: 6 });
 }
 
 function createCompressionMiddleware({ thresholdBytes = 1024 } = {}) {
     return function compressionMiddleware(req, res, next) {
-        if (req.method === "HEAD") return next();
-        if (req.path === "/api/events") return next();
+        if (req.method === "HEAD" || req.path === "/api/events") return next();
 
         const encoding = selectEncoding(req.headers?.["accept-encoding"]);
         if (!encoding || typeof res.send !== "function") return next();
@@ -29,32 +71,20 @@ function createCompressionMiddleware({ thresholdBytes = 1024 } = {}) {
             if (contentType.includes("text/event-stream")) {
                 return originalSend(body);
             }
-
-            let rawBuffer = null;
-            if (Buffer.isBuffer(body)) {
-                rawBuffer = body;
-            } else if (typeof body === "string") {
-                rawBuffer = Buffer.from(body, "utf8");
-            } else {
-                return originalSend(body);
-            }
-
             if (contentType && !COMPRESSIBLE_CONTENT_TYPE.test(contentType)) {
                 return originalSend(body);
             }
-            if (rawBuffer.length < thresholdBytes) {
+
+            const rawBuffer = toCompressibleBuffer(body);
+            if (!rawBuffer || rawBuffer.length < thresholdBytes) {
                 return originalSend(body);
             }
 
             try {
-                const compressed = encoding === "gzip"
-                    ? zlib.gzipSync(rawBuffer, { level: 6 })
-                    : zlib.deflateSync(rawBuffer, { level: 6 });
-
+                const compressed = compressWithEncoding(rawBuffer, encoding);
                 if (compressed.length >= rawBuffer.length) {
                     return originalSend(body);
                 }
-
                 if (!contentType && typeof body === "string") {
                     res.setHeader("Content-Type", body.trimStart().startsWith("<") ? "text/html; charset=utf-8" : "text/plain; charset=utf-8");
                 }

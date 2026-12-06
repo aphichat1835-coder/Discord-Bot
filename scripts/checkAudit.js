@@ -72,15 +72,37 @@ const ALLOWED_DEV_EXCEPTIONS = [
     }
 ];
 
+function buildWindowsAuditArgs(npmBin, args) {
+    const quotedBin = `"${String(npmBin).replaceAll('"', '\\"')}"`;
+    const quotedArgs = args.map(arg => `"${String(arg).replaceAll('"', '\\"')}"`).join(" ");
+    return ["/d", "/s", "/c", `${quotedBin} ${quotedArgs}`];
+}
+
+function execNpmAudit(args, { stdio, encoding } = {}) {
+    const npmBin = resolveNpmBin();
+    const env = getAuditEnv();
+    if (process.platform === "win32") {
+        const comspec = process.env.ComSpec || "cmd.exe";
+        return execFileSync(comspec, buildWindowsAuditArgs(npmBin, args), {
+            stdio,
+            encoding,
+            env,
+            windowsVerbatimArguments: true
+        });
+    }
+    return execFileSync(npmBin, args, {
+        stdio,
+        encoding,
+        env,
+        shell: false
+    });
+}
+
 function runProductionAudit() {
     console.log("[AUDIT-GATE] Running production dependencies security audit...");
     try {
-        const npmBin = resolveNpmBin();
-        const env = getAuditEnv();
-        execFileSync(npmBin, ["audit", "--omit=dev", "--audit-level=high"], {
-            stdio: "inherit",
-            env,
-            shell: process.platform === "win32"
+        execNpmAudit(["audit", "--omit=dev", "--audit-level=high"], {
+            stdio: "inherit"
         });
         console.log("[AUDIT-GATE] ✅ Production dependencies audit passed: 0 vulnerabilities found.");
     } catch {
@@ -90,13 +112,9 @@ function runProductionAudit() {
 }
 
 function _parseAuditJsonOutput() {
-    const npmBin = resolveNpmBin();
-    const env = getAuditEnv();
     try {
-        const stdout = execFileSync(npmBin, ["audit", "--json"], {
-            encoding: "utf8",
-            env,
-            shell: process.platform === "win32"
+        const stdout = execNpmAudit(["audit", "--json"], {
+            encoding: "utf8"
         });
         return JSON.parse(stdout);
     } catch (err) {
@@ -187,6 +205,8 @@ if (require.main === module) { // NOSONAR -- Node.js CommonJS entry point patter
 module.exports = {
     resolveNpmBin,
     getAuditEnv,
+    buildWindowsAuditArgs,
+    execNpmAudit,
     ALLOWED_DEV_EXCEPTIONS,
     runProductionAudit,
     runFullAuditCheck,

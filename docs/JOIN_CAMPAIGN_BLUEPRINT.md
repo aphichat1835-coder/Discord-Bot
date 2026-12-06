@@ -1,5 +1,5 @@
 # Join Campaign — Production Rebuild / Full Architecture Blueprint
-## Repository: `zzzxxxaszzzxxas-cyber/discordbot4`
+## Repository: `aphichat1835-coder/Discord-Bot`
 ## Status: Owner Approved & Locked via /grill-me
 
 ---
@@ -411,4 +411,4 @@ CREATE INDEX IF NOT EXISTS idx_join_items_claim ON join_campaign_items(campaign_
 11. เมื่อจบงาน Panel คงค่า Server ID และ Mode เดิมไว้ พร้อมสถานะ "เสร็จสิ้นแล้ว"
 12. หากเกิด Process Restart งานที่ค้างอยู่จะถูกกู้คืนและรันต่ออัตโนมัติ (Auto-Resume)
 13. หน้าเว็บ Owner Dashboard เป็น Read-only แสดง Live Status และ History ไม่มีปุ่มสั่งงาน
-14. ผ่าน `npm run check` (9 gates) และ `npm test` ทั้งหมด 100%
+14. ผ่าน `npm run check` (11 gates) และ `npm test` (4 suites / 204 test files) ทั้งหมด 100%

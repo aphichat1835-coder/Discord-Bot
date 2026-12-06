@@ -1,5 +1,6 @@
 "use strict";
 
+const auth = require("./auth");
 const MAX_SSE_CLIENTS = 20;
 
 function formatPrometheusMetric(name, help, type, value, labels = null) {
@@ -62,7 +63,7 @@ function registerRealtimeAndMetricsRoutes({
     dmService = null,
     tokenCoordinator = null
 }) {
-    const sseClients = new Set();
+    const sseClients = new Map();
     let sseBroadcastTimer = null;
     let sseKeepaliveTimer = null;
 
@@ -75,6 +76,75 @@ function registerRealtimeAndMetricsRoutes({
         if (sseKeepaliveTimer) {
             clearInterval(sseKeepaliveTimer);
             sseKeepaliveTimer = null;
+        }
+    }
+
+    function removeSseClient(res, { endStream = false } = {}) {
+        const entry = sseClients.get(res);
+        if (!entry) return;
+        sseClients.delete(res);
+        entry.pendingSnapshot = null;
+        if (entry.expiryTimer) {
+            clearTimeout(entry.expiryTimer);
+            entry.expiryTimer = null;
+        }
+        if (endStream && !res.writableEnded) {
+            try { res.end(); } catch {}
+        }
+        stopSseTimersIfIdle();
+    }
+
+    function isClientAuthorizationExpired(entry, now = Date.now()) {
+        return Number.isFinite(entry.expiresAt) && now >= entry.expiresAt;
+    }
+
+    function attachDrainListener(entry) {
+        if (entry.drainListening || typeof entry.res.once !== "function") return;
+        entry.drainListening = true;
+        entry.res.once("drain", () => {
+            entry.drainListening = false;
+            entry.backpressured = false;
+            if (!sseClients.has(entry.res) || entry.res.writableEnded || entry.res.destroyed) {
+                removeSseClient(entry.res);
+                return;
+            }
+            if (isClientAuthorizationExpired(entry)) {
+                removeSseClient(entry.res, { endStream: true });
+                return;
+            }
+            const nextPayload = entry.pendingSnapshot;
+            entry.pendingSnapshot = null;
+            if (nextPayload) {
+                writeSseChunk(entry, nextPayload, { isSnapshot: true });
+            }
+        });
+    }
+
+    function writeSseChunk(entry, chunk, { isSnapshot = false } = {}) {
+        const { res } = entry;
+        if (res.writableEnded || res.destroyed) {
+            removeSseClient(res);
+            return;
+        }
+        if (isClientAuthorizationExpired(entry)) {
+            removeSseClient(res, { endStream: true });
+            return;
+        }
+        if (entry.backpressured) {
+            if (isSnapshot) {
+                // Retain only the latest pending snapshot while stream drains
+                entry.pendingSnapshot = chunk;
+            }
+            return;
+        }
+        try {
+            const flushed = res.write(chunk);
+            if (flushed === false) {
+                entry.backpressured = true;
+                attachDrainListener(entry);
+            }
+        } catch {
+            removeSseClient(res);
         }
     }
 
@@ -98,14 +168,8 @@ function registerRealtimeAndMetricsRoutes({
             return;
         }
 
-        for (const res of sseClients) {
-            try {
-                if (!res.writableEnded) {
-                    res.write(payload);
-                }
-            } catch {
-                sseClients.delete(res);
-            }
+        for (const entry of [...sseClients.values()]) {
+            writeSseChunk(entry, payload, { isSnapshot: true });
         }
         stopSseTimersIfIdle();
     }
@@ -117,17 +181,22 @@ function registerRealtimeAndMetricsRoutes({
         }
         if (!sseKeepaliveTimer) {
             sseKeepaliveTimer = setInterval(() => {
-                for (const res of sseClients) {
-                    try {
-                        if (!res.writableEnded) res.write(": keepalive\n\n");
-                    } catch {
-                        sseClients.delete(res);
-                    }
+                for (const entry of [...sseClients.values()]) {
+                    writeSseChunk(entry, ": keepalive\n\n", { isSnapshot: false });
                 }
                 stopSseTimersIfIdle();
             }, 15000);
             sseKeepaliveTimer.unref?.();
         }
+    }
+
+    function resolveStreamExpiryMs(req) {
+        if (req.authenticatedByServerSecret) return Infinity;
+        const cookies = auth.parseCookies(req);
+        const sessionCookie = cookies[auth.COOKIE_NAME];
+        if (!sessionCookie) return Infinity;
+        const expiry = auth.getTokenExpiryMs(sessionCookie);
+        return expiry > 0 ? expiry : Date.now();
     }
 
     app.get("/api/logs/voice", (req, res) => {
@@ -142,19 +211,39 @@ function registerRealtimeAndMetricsRoutes({
             return res.status(429).json({ success: false, error: "Too many active event streams" });
         }
 
+        const expiresAt = resolveStreamExpiryMs(req);
+        if (Number.isFinite(expiresAt) && Date.now() >= expiresAt) {
+            return res.status(401).json({ success: false, error: "Unauthorized" });
+        }
+
         res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, no-transform");
         res.setHeader("Connection", "keep-alive");
         res.setHeader("X-Accel-Buffering", "no");
         res.flushHeaders?.();
 
-        sseClients.add(res);
+        const entry = {
+            res,
+            expiresAt,
+            backpressured: false,
+            drainListening: false,
+            pendingSnapshot: null,
+            expiryTimer: null
+        };
+        if (Number.isFinite(expiresAt)) {
+            const ttlMs = Math.max(1, Math.min(2147483647, expiresAt - Date.now()));
+            entry.expiryTimer = setTimeout(() => {
+                removeSseClient(res, { endStream: true });
+            }, ttlMs);
+            entry.expiryTimer.unref?.();
+        }
+
+        sseClients.set(res, entry);
         ensureSseTimers();
         broadcastSnapshot();
 
         req.on("close", () => {
-            sseClients.delete(res);
-            stopSseTimersIfIdle();
+            removeSseClient(res);
         });
     });
 
@@ -167,10 +256,9 @@ function registerRealtimeAndMetricsRoutes({
 
     return {
         closeAllStreams() {
-            for (const res of sseClients) {
-                try { res.end(); } catch {}
+            for (const res of [...sseClients.keys()]) {
+                removeSseClient(res, { endStream: true });
             }
-            sseClients.clear();
             stopSseTimersIfIdle();
         }
     };

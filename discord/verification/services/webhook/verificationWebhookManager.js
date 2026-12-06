@@ -812,6 +812,7 @@ class VerificationWebhookManager {
         this.isRecovering = false;
         this.startupRecoveryCompleted = false;
         this.stopping = false;
+        this.draining = false;
 
         // Startup recovery is now explicitly invoked by verificationLifecycle.startVerificationRuntime()
         // after MongoDB and SQLite connections are fully open and ready (P1-2).
@@ -1333,19 +1334,27 @@ class VerificationWebhookManager {
         this.retryTimers.set(safeGuildId, timer);
     }
 
+    resume() {
+        if (this.draining) return false;
+        this.stopping = false;
+        this.startupRecoveryCompleted = false;
+        return true;
+    }
+
     async stopAndDrain(timeoutMs = 3000) {
         this.stopping = true;
+        this.draining = true;
         this.pendingWakeups.clear();
         for (const timer of this.retryTimers.values()) {
             clearTimeout(timer);
         }
         this.retryTimers.clear();
 
-        const pendingWorkers = [...this.activeWorkers.values()];
-        if (pendingWorkers.length === 0) return;
-
         let timeoutId = null;
         try {
+            const pendingWorkers = [...this.activeWorkers.values()];
+            if (pendingWorkers.length === 0) return;
+
             await Promise.race([
                 Promise.allSettled(pendingWorkers),
                 new Promise((resolve) => {
@@ -1355,6 +1364,7 @@ class VerificationWebhookManager {
             ]);
         } finally {
             if (timeoutId !== null) clearTimeout(timeoutId);
+            this.draining = false;
         }
     }
 

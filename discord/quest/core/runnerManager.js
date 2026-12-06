@@ -46,6 +46,7 @@ const {
 const {
     createOneShotQuestSession,
     getNextPendingOneShotQuest,
+    getNextRunnableOneShotQuest,
     markOneShotQuestRunning,
     markOneShotProgressMutationSent,
     recordOneShotVerifiedProgress,
@@ -563,39 +564,49 @@ async function startRunner({
         return oneShotOutcome();
     }
 
-    async function reportOneShotSummary() {
-        if (mode !== 'oneshot' || oneShotSummaryReported) return;
-        oneShotSummaryReported = true;
-        const summary = oneShotSummary();
+    function resolveOneShotSummaryState(summary) {
         const allDone = summary.totalSupportedQuests > 0
             && summary.issues.length === 0
             && completedQuestsCount === summary.totalSupportedQuests;
         if (signal.aborted) {
-            runnerStatus = 'stopped';
-        } else if (allDone || completedQuestsCount > 0 || summary.totalSupportedQuests === 0) {
-            runnerStatus = 'completed';
-        } else {
-            runnerStatus = 'error';
-            errorType = 'EXECUTION_FAILED';
+            return { status: 'stopped', errType: errorType };
         }
+        if (allDone || completedQuestsCount > 0 || summary.totalSupportedQuests === 0) {
+            return { status: 'completed', errType: errorType };
+        }
+        return { status: 'error', errType: 'EXECUTION_FAILED' };
+    }
+
+    function appendOneShotSummaryDetails(summary) {
         addLog(`🔎 ${username}: พบ ${summary.totalSupportedQuests} QUESTS`);
         addLog(`🎉 ${username}: ทำสำเร็จ ${completedQuestsCount} QUESTS`);
         addLog('🧹 QUEST ACTIVITY CLEARED');
-
-        oneShotIssues = Array.isArray(summary.issues) ? [...summary.issues] : [];
         if (summary.totalSupportedQuests === 0) {
             addLog('ℹ️ ไม่พบ Quest ที่บอทสามารถทำได้ในขณะนี้');
-        } else if (summary.issues.length === 0 && completedQuestsCount === summary.totalSupportedQuests) {
-            addLog('🎉 บอทได้เข้าไปทำ Quest ทั้งหมดเสร็จสิ้นทั้งหมดแล้ว');
-        } else {
-            addLog(completedQuestsCount === 0
-                ? '❌ บอทไม่สามารถดำเนินการ Quest ให้สำเร็จได้'
-                : '⚠️ มีบาง Quest ที่บอทดำเนินการไม่สำเร็จ');
-            summary.issues.forEach((issue, index) => {
-                addLog(`${index + 1}. ${issue.name}`);
-                addLog(`   └ ${issue.reason}`);
-            });
+            return;
         }
+        if (summary.issues.length === 0 && completedQuestsCount === summary.totalSupportedQuests) {
+            addLog('🎉 บอทได้เข้าไปทำ Quest ทั้งหมดเสร็จสิ้นทั้งหมดแล้ว');
+            return;
+        }
+        addLog(completedQuestsCount === 0
+            ? '❌ บอทไม่สามารถดำเนินการ Quest ให้สำเร็จได้'
+            : '⚠️ มีบาง Quest ที่บอทดำเนินการไม่สำเร็จ');
+        summary.issues.forEach((issue, index) => {
+            addLog(`${index + 1}. ${issue.name}`);
+            addLog(`   └ ${issue.reason}`);
+        });
+    }
+
+    async function reportOneShotSummary() {
+        if (mode !== 'oneshot' || oneShotSummaryReported) return;
+        oneShotSummaryReported = true;
+        const summary = oneShotSummary();
+        const resolved = resolveOneShotSummaryState(summary);
+        runnerStatus = resolved.status;
+        errorType = resolved.errType;
+        oneShotIssues = Array.isArray(summary.issues) ? [...summary.issues] : [];
+        appendOneShotSummaryDetails(summary);
 
         if (!dmDisabled) {
             await sendQuestSummaryDM({
@@ -635,7 +646,7 @@ async function startRunner({
             return { outcome: { attempted: false, progressed: false, supportedCount: 0 } };
         }
 
-        const initialQuest = getNextPendingOneShotQuest(oneShotSession);
+        const initialQuest = getNextRunnableOneShotQuest(oneShotSession) || getNextPendingOneShotQuest(oneShotSession);
         if (!initialQuest) return { outcome: { attempted: false, progressed: false, supportedCount: 0 } };
         return { runnable: [initialQuest], initialQuest };
     }
@@ -686,6 +697,9 @@ async function startRunner({
         } catch (error) {
             rethrowFatalAuth(error);
             if (mode === 'oneshot') {
+                if (signal.aborted || error?.message === 'aborted' || isTransientNetworkError(error)) {
+                    throw error;
+                }
                 return {
                     outcome: await reportOneShotFailure(
                         selection.initialQuest,
@@ -746,6 +760,9 @@ async function startRunner({
             };
         } catch (error) {
             rethrowFatalAuth(error);
+            if (mode === 'oneshot' && (signal.aborted || error?.message === 'aborted' || isTransientNetworkError(error))) {
+                throw error;
+            }
             return {
                 outcome: await questFailureOutcome(
                     quest,
@@ -817,8 +834,9 @@ async function startRunner({
             return null;
         } catch (error) {
             rethrowFatalAuth(error);
-            if (signal.aborted) throw new Error('aborted');
+            if (signal.aborted || error?.message === 'aborted') throw new Error('aborted');
             if (mode === 'oneshot') {
+                if (isTransientNetworkError(error)) throw error;
                 return reportOneShotFailure(quest, 'การส่งความคืบหน้าไม่สำเร็จ');
             }
             addLog(`⚠️ ${username}: ERROR ${error.message}`);
@@ -841,6 +859,9 @@ async function startRunner({
             };
         } catch (error) {
             rethrowFatalAuth(error);
+            if (mode === 'oneshot' && (signal.aborted || error?.message === 'aborted' || isTransientNetworkError(error))) {
+                throw error;
+            }
             return {
                 outcome: await questFailureOutcome(
                     quest,

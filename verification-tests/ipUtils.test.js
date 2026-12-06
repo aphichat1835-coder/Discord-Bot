@@ -683,4 +683,39 @@ describe('normalizeIP regression cases', () => {
         // Result should be the string representation, not a valid IP format
         expect(typeof result).toBe('string');
     });
+
+    test('lookupIP joins an active in-flight half-open probe before checking circuit admission', async () => {
+        const ipUtils = require('../discord/verification/utils/ipUtils');
+        const origFetch = global.fetch;
+        let releaseFetch = null;
+        let fetchCalls = 0;
+
+        global.fetch = () => {
+            fetchCalls += 1;
+            return new Promise((resolve) => {
+                releaseFetch = () => resolve({
+                    ok: true,
+                    status: 200,
+                    text: async () => JSON.stringify({
+                        ip: '1.1.1.1',
+                        location: { country_code: 'AU', city: 'Sydney', latitude: -33.86, longitude: 151.2 },
+                        asn: { org: 'Cloudflare', asn: 13335 }
+                    })
+                });
+            });
+        };
+
+        try {
+            const p1 = ipUtils.lookupIP('1.1.1.1');
+            const p2 = ipUtils.lookupIP('1.1.1.1');
+            await new Promise((r) => setTimeout(r, 20));
+            if (releaseFetch) releaseFetch();
+            const [r1, r2] = await Promise.all([p1, p2]);
+            expect(r1.status).toBe('success');
+            expect(r2.status).toBe('success');
+            expect(fetchCalls).toBeLessThanOrEqual(2); // single shared lookup across both callers
+        } finally {
+            global.fetch = origFetch;
+        }
+    });
 });

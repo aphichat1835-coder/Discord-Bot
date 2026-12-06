@@ -342,75 +342,90 @@ async function checkSingleToken(token, options = {}) {
         }
     }
 
+async function fetchUserOrBotResponse(cleanToken) {
+    let isBot = false;
+    let userRes = await fetchDiscordUser(cleanToken);
+    if (!userRes.ok && userRes.status === 401) {
+        try {
+            const botRes = await fetchDiscordBot(cleanToken);
+            if (botRes.ok) {
+                userRes = botRes;
+                isBot = true;
+            }
+        } catch {
+            // Fall back to original 401 response
+        }
+    }
+    return { userRes, isBot };
+}
+
+function handleUnsuccessfulTokenResponse(userRes, cleanToken) {
+    if (userRes.status === 429) {
+        const rateErr = new Error('HTTP 429 Too Many Requests');
+        rateErr.status = 429;
+        rateErr.headers = userRes.headers || null;
+        if (userRes.retryAfterMs !== null && userRes.retryAfterMs !== undefined) {
+            rateErr.retryAfterMs = userRes.retryAfterMs;
+        }
+        throw rateErr;
+    }
+    if (userRes.status === 401) {
+        tokenCoordinator.quarantineToken(cleanToken, 'Token Invalid / Expired (HTTP 401)');
+    }
+    return classifyUserResponseError(userRes.status, cleanToken);
+}
+
+async function resolveBotTokenProfile(user, cleanToken) {
+    tokenCoordinator.releaseQuarantine(cleanToken);
+    tokenCoordinator.setTokenType(cleanToken, 'bot');
+    let appData = null;
+    let guilds = null;
     try {
-        const profile = await tokenCoordinator.executeWithToken(cleanToken, 'tokenChecker', async () => {
-            let isBot = false;
-            let userRes = await fetchDiscordUser(cleanToken);
+        [appData, guilds] = await Promise.all([
+            fetchDiscordBotApplication(cleanToken),
+            fetchDiscordBotGuilds(cleanToken)
+        ]);
+    } catch {
+        // Fallback to basic profile if extra probes fail
+    }
+    const botProfile = buildValidBotProfile(user, cleanToken, { appData, guilds });
+    if (guilds !== null) {
+        tokenCoordinator.cacheTokenProfile(cleanToken, botProfile);
+    }
+    return botProfile;
+}
 
-            if (!userRes.ok && userRes.status === 401) {
-                // Dual check: test if this is a Bot Token
-                try {
-                    const botRes = await fetchDiscordBot(cleanToken);
-                    if (botRes.ok) {
-                        userRes = botRes;
-                        isBot = true;
-                    }
-                } catch {
-                    // Fall back to original 401 response
-                }
+async function resolveTokenProfileUnderLock(cleanToken) {
+    const { userRes, isBot } = await fetchUserOrBotResponse(cleanToken);
+    if (!userRes.ok) {
+        return handleUnsuccessfulTokenResponse(userRes, cleanToken);
+    }
+
+    const user = await userRes.json();
+    if (user.bot || isBot) {
+        return resolveBotTokenProfile(user, cleanToken);
+    }
+
+    const hasNitro = Number(user.premium_type || 0) > 0;
+    const nitroData = hasNitro
+        ? await fetchNitroSubscription(cleanToken)
+        : { expireDays: 0, expireDate: null };
+
+    const validProfile = buildValidTokenProfile(user, cleanToken, nitroData);
+    tokenCoordinator.cacheTokenProfile(cleanToken, validProfile);
+    return validProfile;
+}
+
+    try {
+        const profile = await tokenCoordinator.executeWithToken(
+            cleanToken,
+            'tokenChecker',
+            () => resolveTokenProfileUnderLock(cleanToken),
+            {
+                priority: options?.priority || 'NORMAL',
+                bypassQuarantine: Boolean(options?.forceRefresh)
             }
-
-            if (!userRes.ok) {
-                if (userRes.status === 429) {
-                    const rateErr = new Error('HTTP 429 Too Many Requests');
-                    rateErr.status = 429;
-                    rateErr.headers = userRes.headers || null;
-                    if (userRes.retryAfterMs !== null && userRes.retryAfterMs !== undefined) {
-                        rateErr.retryAfterMs = userRes.retryAfterMs;
-                    }
-                    throw rateErr;
-                }
-                if (userRes.status === 401) {
-                    tokenCoordinator.quarantineToken(cleanToken, 'Token Invalid / Expired (HTTP 401)');
-                }
-                return classifyUserResponseError(userRes.status, cleanToken);
-            }
-
-            const user = await userRes.json();
-            if (user.bot || isBot) {
-                tokenCoordinator.releaseQuarantine(cleanToken);
-                tokenCoordinator.setTokenType(cleanToken, 'bot');
-                let appData = null;
-                let guilds = null;
-                try {
-                    const [appRes, guildsRes] = await Promise.all([
-                        fetchDiscordBotApplication(cleanToken),
-                        fetchDiscordBotGuilds(cleanToken)
-                    ]);
-                    appData = appRes;
-                    guilds = guildsRes;
-                } catch {
-                    // Fallback to basic profile if extra probes fail
-                }
-                const botProfile = buildValidBotProfile(user, cleanToken, { appData, guilds });
-                if (guilds !== null) {
-                    tokenCoordinator.cacheTokenProfile(cleanToken, botProfile);
-                }
-                return botProfile;
-            }
-
-            const hasNitro = Number(user.premium_type || 0) > 0;
-            const nitroData = hasNitro
-                ? await fetchNitroSubscription(cleanToken)
-                : { expireDays: 0, expireDate: null };
-
-            const validProfile = buildValidTokenProfile(user, cleanToken, nitroData);
-            tokenCoordinator.cacheTokenProfile(cleanToken, validProfile);
-            return validProfile;
-        }, {
-            priority: options?.priority || 'NORMAL',
-            bypassQuarantine: Boolean(options?.forceRefresh)
-        });
+        );
 
         return profile;
     } catch (err) {

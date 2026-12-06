@@ -48,6 +48,7 @@ function isTransientMongoMaintenanceError(err) {
 let maintenanceTimer = null;
 let maintenanceClearInterval = clearInterval;
 let runtimeStartPromise = null;
+let runtimeStopPromise = null;
 let maintenanceInFlight = false;
 let lastRunAt = null;
 let lastStartedAt = null;
@@ -398,6 +399,7 @@ async function runVerificationMaintenance(options = {}) {
 }
 
 async function startVerificationRuntime(options = {}) {
+    if (runtimeStopPromise) await runtimeStopPromise.catch(() => {});
     if (runtimeStartPromise) return runtimeStartPromise;
     if (maintenanceTimer) return getVerificationDiagnostics();
     const tokenManager = options.oauthTokenManager || oauthTokenManager;
@@ -407,6 +409,7 @@ async function startVerificationRuntime(options = {}) {
     startLookupCacheCleanup();
     runtimeStartPromise = (async () => {
         await maintenanceRunner();
+        verificationWebhookManager?.resume?.();
         if (typeof verificationWebhookManager?.performStartupRecovery === "function") {
             try {
                 await verificationWebhookManager.performStartupRecovery();
@@ -471,19 +474,25 @@ async function startVerificationRuntime(options = {}) {
 }
 
 async function stopVerificationRuntime(options = {}) {
+    if (runtimeStopPromise) return runtimeStopPromise;
     const tokenManager = options.oauthTokenManager || oauthTokenManager;
-    if (runtimeStartPromise) await runtimeStartPromise.catch(() => {});
-    if (maintenanceTimer) maintenanceClearInterval(maintenanceTimer);
-    maintenanceTimer = null;
-    maintenanceClearInterval = clearInterval;
-    stopLookupCacheCleanup();
-    if (typeof tokenManager.stop === "function") {
-        await tokenManager.stop();
-    }
-    if (typeof verificationWebhookManager.stopAndDrain === "function") {
-        await verificationWebhookManager.stopAndDrain(3000);
-    }
-    await waitForMaintenanceIdle();
+    runtimeStopPromise = (async () => {
+        if (runtimeStartPromise) await runtimeStartPromise.catch(() => {});
+        if (maintenanceTimer) maintenanceClearInterval(maintenanceTimer);
+        maintenanceTimer = null;
+        maintenanceClearInterval = clearInterval;
+        stopLookupCacheCleanup();
+        if (typeof tokenManager.stop === "function") {
+            await tokenManager.stop();
+        }
+        if (typeof verificationWebhookManager.stopAndDrain === "function") {
+            await verificationWebhookManager.stopAndDrain(3000);
+        }
+        await waitForMaintenanceIdle();
+    })().finally(() => {
+        runtimeStopPromise = null;
+    });
+    return runtimeStopPromise;
 }
 
 function getVerificationDiagnostics() {

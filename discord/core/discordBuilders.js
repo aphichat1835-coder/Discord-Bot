@@ -11,6 +11,7 @@ const {
     TextInputBuilder,
     TextInputStyle
 } = require("discord.js");
+const componentsV2 = require("./componentsV2");
 
 const LEGACY_BUTTON_STYLES = Object.freeze({
     PRIMARY: ButtonStyle.Primary,
@@ -55,5 +56,6 @@ module.exports = {
     MessageEmbed,
     MessageSelectMenu: StringSelectMenuBuilder,
     Modal: ModalBuilder,
-    TextInputComponent
+    TextInputComponent,
+    ...componentsV2
 };

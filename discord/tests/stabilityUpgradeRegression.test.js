@@ -255,8 +255,8 @@ test("Phase 2: batch handleModal preserves Thai error reason without stripping T
         }
     };
 
-    voiceWorker.ensureVoiceSession = async ({ token }) => {
-        if (token === t1) {
+    voiceWorker.ensureVoiceSession = async ({ token: supplied }) => {
+        if (supplied === t1) {
             return { ok: false, action: "VOICE_TARGET_NOT_CONFIRMED" };
         }
         return {
@@ -806,7 +806,8 @@ async function withFreshModules(moduleRelPaths, fn) {
     for (const entry of entries) {
         delete require.cache[entry.resolved];
     }
-    const loaded = entries.map((entry) => require(entry.rel));
+    // eslint-disable-next-line security/detect-non-literal-require
+    const loaded = entries.map((entry) => require(entry.rel)); // nosemgrep -- fixed test module array
     try {
         return await fn(loaded);
     } finally {
@@ -1385,8 +1386,8 @@ test("Phase B/C: httpCompression, CSP nonce injection, shutdown mutating API gua
         assert.equal(headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
 
         const htmlOut = res.send("<html><body><script>console.log(1)</script></body></html>");
-        assert.match(htmlOut, new RegExp(`<script nonce="${nonce.replace(/[+/=]/g, "\\$&")}">`));
-        assert.match(headers.get("content-security-policy"), new RegExp(`'nonce-${nonce.replace(/[+/=]/g, "\\$&")}'`));
+        assert.ok(htmlOut.includes(`<script nonce="${nonce}">`));
+        assert.ok(headers.get("content-security-policy").includes(`'nonce-${nonce}'`));
     } finally {
         if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
         else process.env.NODE_ENV = prevNodeEnv;
@@ -1612,4 +1613,128 @@ test("Phase B/C: IP lookup single-flight deduplication, componentsV2, slash comm
         if (prevLogFormat === undefined) delete process.env.LOG_FORMAT;
         else process.env.LOG_FORMAT = prevLogFormat;
     }
+});
+
+test("Codex/CodeRabbit regression: recovery epoch 0, enqueue capture, post-connect abort, startup lock protection, natural guard & emoji strip", async () => {
+    const lifecycleRecovery = require("../voiceWorker/lifecycleRecovery");
+    const { isSessionConnectionReady } = lifecycle._test;
+    const { naturalRunning } = require("../voiceWorker/state");
+    const { stopNaturalTimer } = require("../voiceWorker/natural");
+    const discordBuilders = require("../core/discordBuilders");
+
+    // 1) discordBuilders re-exports Components V2 builders
+    assert.equal(typeof discordBuilders.buildContainerCard, "function");
+    assert.equal(typeof discordBuilders.buildLabelModal, "function");
+    assert.equal(typeof discordBuilders.buildComponentsV2Payload, "function");
+
+    // 2) epoch 0 is enforced when forceReconnect increments epoch while health recovery runs
+    const session = {
+        sessionId: "vc_epoch_0",
+        tokenHash: "hash-epoch-0",
+        serverId: "g-1",
+        voiceId: "v-1",
+        state: "active",
+        reconnecting: true,
+        _recoveryEpoch: 0,
+        client: { isReady: () => true },
+        connection: null
+    };
+    let locked = true;
+    let connectDestroyed = false;
+    let markReadyCalled = false;
+    const staleConn = {
+        state: { status: VoiceConnectionStatus.Ready },
+        joinConfig: { channelId: "v-1" },
+        destroy() {
+            connectDestroyed = true;
+            this.state.status = VoiceConnectionStatus.Destroyed;
+        }
+    };
+
+    const recoveryDeps = {
+        getSession: () => session,
+        isShuttingDown: () => false,
+        isSessionRunnable: () => true,
+        maxReconnectAttempts: 5,
+        delay: async () => {
+            // Force reconnect advances epoch during wait
+            session._recoveryEpoch = 1;
+            session._recoveryOwnerToken = Symbol("force");
+        },
+        randomInt: () => 1,
+        recordRecoveryAttempt: async () => ({ attempts: 1 }),
+        unlockSession: () => { locked = false; },
+        connectToVoice: async () => staleConn,
+        markReady: async () => { markReadyCalled = true; }
+    };
+    await lifecycleRecovery.recoverSessionConnection(session.sessionId, session.tokenHash, {
+        ...recoveryDeps,
+        _expectedEpoch: 0,
+        _expectedSession: session
+    });
+    assert.equal(locked, true, "Stale epoch 0 recovery must not release newer force reconnect lock");
+    assert.equal(markReadyCalled, false);
+
+    // 3) Post-connect epoch change inside restoreRecoveryVoiceConnection destroys orphaned connection
+    session._recoveryEpoch = 2;
+    const ownerTok = Symbol("owner2");
+    session._recoveryOwnerToken = ownerTok;
+    const published = await lifecycleRecovery.restoreRecoveryVoiceConnection(session.sessionId, session.tokenHash, session, {
+        getSession: () => session,
+        isShuttingDown: () => false,
+        _expectedSession: session,
+        _expectedEpoch: 2,
+        _recoveryOwnerToken: ownerTok,
+        connectToVoice: async () => {
+            session._recoveryEpoch = 3;
+            return staleConn;
+        },
+        markReady: async () => { markReadyCalled = true; },
+        startNaturalTimer: () => {},
+        startAutoDeafTimer: () => {}
+    });
+    assert.equal(published, false);
+    assert.equal(connectDestroyed, true);
+    assert.equal(markReadyCalled, false);
+
+    // 4) forceReconnectSession rejects instead of stealing an active startSession lock
+    session._startupLockOwner = Symbol("startup");
+    const forceBlocked = await lifecycleRecovery.forceReconnectSession(session.sessionId, {
+        getSession: () => session,
+        getSessionTokenHash: () => session.tokenHash,
+        lockSession: () => false,
+        unlockSession: () => { throw new Error("Must not unlock active startSession"); }
+    });
+    assert.equal(forceBlocked.ok, false);
+    delete session._startupLockOwner;
+
+    // 5) Shared lean-cache readiness rule: missing cache entry (empty voiceStates.cache + null channelId) is ready in both
+    const leanSession = {
+        serverId: "g-lean",
+        voiceId: "v-target",
+        client: {
+            user: { id: "u-lean" },
+            isReady: () => true,
+            guilds: {
+                cache: new Map([
+                    ["g-lean", {
+                        members: { me: { voice: { channelId: null } } },
+                        voiceStates: { cache: new Map() }
+                    }]
+                ])
+            }
+        },
+        connection: { state: { status: VoiceConnectionStatus.Ready }, joinConfig: { channelId: "v-target" } }
+    };
+    assert.equal(isSessionConnectionReady(leanSession, VoiceConnectionStatus.Ready), true);
+
+    // Explicit observed leave in voiceStates.cache is NOT ready
+    leanSession.client.guilds.cache.get("g-lean").voiceStates.cache.set("u-lean", { channelId: null });
+    assert.equal(isSessionConnectionReady(leanSession, VoiceConnectionStatus.Ready), false);
+
+    // 6) stopNaturalTimer preserves in-flight naturalRunning guard
+    naturalRunning.add("vc_nat_guard");
+    stopNaturalTimer("vc_nat_guard");
+    assert.equal(naturalRunning.has("vc_nat_guard"), true);
+    naturalRunning.delete("vc_nat_guard");
 });

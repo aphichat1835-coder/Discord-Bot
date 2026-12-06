@@ -99,6 +99,11 @@ function getTokenIssuedAt(token) {
     return Number.parseInt(token.slice(0, dot), 10) || 0;
 }
 
+function getTokenExpiryMs(token) {
+    const issuedAt = getTokenIssuedAt(token);
+    return issuedAt > 0 ? issuedAt + getSessionMaxAgeMs() : 0;
+}
+
 function shouldRefreshToken(token) {
     const issuedAt = getTokenIssuedAt(token);
     return issuedAt > 0 && Date.now() - issuedAt >= getSessionRefreshAfterMs();
@@ -285,6 +290,8 @@ module.exports = {
     getApiSecret,
     getSessionMaxAgeMs,
     getSessionRefreshAfterMs,
+    getTokenIssuedAt,
+    getTokenExpiryMs,
     shouldRefreshToken,
     PIN,
     COOKIE_NAME,

@@ -12,7 +12,7 @@ test("CheckAudit Script Suite", async (t) => { // NOSONAR -- node:test assertion
         const npmBin = checkAudit.resolveNpmBin();
         assert.ok(typeof npmBin === "string" && npmBin.length > 0);
         if (path.isAbsolute(npmBin)) {
-            assert.equal(fs.existsSync(npmBin), true);
+            assert.equal(fs.existsSync(npmBin), true); // nosemgrep -- local npm executable resolved by checkAudit.resolveNpmBin
         }
 
         const env = checkAudit.getAuditEnv();

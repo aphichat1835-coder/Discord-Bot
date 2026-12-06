@@ -489,7 +489,7 @@ const BATCH_LOGIN_CONCURRENCY = 2;
 function stripLeadingErrorDecoration(errorMessage) {
     return String(errorMessage || "")
         .replace(/^>\s*/, "")
-        .replace(/^(?:<a?:[^:>\s]+:\d+>|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}❌⚠️ℹ️⏳⛔🛑✅🔒]+)\s*/u, "")
+        .replace(/^(?:<a?:[^:>\s]+:\d+>|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[❌⛔🛑✅🔒⏳]|\u26A0\uFE0F?|\u2139\uFE0F?)+\s*/u, "")
         .trim();
 }
 

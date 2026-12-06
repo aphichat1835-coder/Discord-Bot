@@ -28,7 +28,7 @@ function getQuestLogLineBuffer() {
     }
     try {
         // eslint-disable-next-line security/detect-non-literal-fs-filename -- linePath is resolved statically from ../assets/line.png
-        cachedLineBuffer = fs.readFileSync(linePath);
+        cachedLineBuffer = fs.readFileSync(linePath); // nosemgrep -- linePath is resolved statically from ../assets/line.png
     } catch {
         cachedLineBuffer = null;
     }

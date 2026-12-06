@@ -39,7 +39,11 @@ const {
     cleanupSessionClientIfUnused,
     clearReconnect
 } = require("./session");
-const { getSelfVoiceStateInfo } = require("./lifecycleCleanup");
+const {
+    getSelfVoiceStateInfo,
+    isTargetVoiceConnectionFallbackValid,
+    destroyConnectionObject
+} = require("./lifecycleCleanup");
 
 function clearHibernateTimer(sessionId) {
     const timer = hibernateTimers.get(sessionId);
@@ -183,11 +187,24 @@ async function restoreRecoveryVoiceConnection(sessionId, tokenHash, session, dep
     if (typeof connect !== "function") {
         throw new TypeError("connectToVoice dependency is missing");
     }
+    const { getSession, shuttingDown } = resolveRecoveryDeps(deps);
+    const expectedSession = deps._expectedSession || session;
+    const expectedEpoch = deps._expectedEpoch;
+    const expectedOwnerToken = deps._recoveryOwnerToken || null;
     const markReady = deps.markReady || notifications.markReady;
     const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
     const startNatural = deps.startNaturalTimer || startNaturalTimer;
     const startAutoDeaf = deps.startAutoDeafTimer || startAutoDeafTimer;
     const conn = await connect(session.client, session.serverId, session.voiceId, tokenHash, sessionId, deps);
+    if (
+        shuttingDown()
+        || !isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)
+    ) {
+        if (conn) {
+            try { destroyConnectionObject(conn); } catch {}
+        }
+        return false;
+    }
     if (conn) session.connection = conn;
 
     console.log(`[HEARTBEAT] 💖 Restored connection for ${sanitizeLogText(sessionId)}.`);
@@ -201,14 +218,32 @@ async function restoreRecoveryVoiceConnection(sessionId, tokenHash, session, dep
 
     startNatural(sessionId);
     startAutoDeaf(sessionId);
+    return true;
 }
 
-function releaseRecoveryOwnership(sessionId, deps = {}) {
+function releaseRecoveryOwnership(sessionId, deps = {}, ownerCheck = null) {
     const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
     const unlock = deps.unlockSession || unlockSession;
     const latest = getSession(sessionId);
-    if (latest) latest.reconnecting = false;
+    if (ownerCheck && latest) {
+        if (!isRecoveryOwnerCurrent(
+            () => latest,
+            sessionId,
+            ownerCheck.expectedSession,
+            ownerCheck.expectedEpoch,
+            ownerCheck.expectedOwnerToken
+        )) {
+            return false;
+        }
+    }
+    if (latest) {
+        latest.reconnecting = false;
+        if (!ownerCheck?.expectedOwnerToken || latest._recoveryOwnerToken === ownerCheck.expectedOwnerToken) {
+            latest._recoveryOwnerToken = null;
+        }
+    }
     unlock(sessionId);
+    return true;
 }
 
 function resolveMaxHibernateCycles(deps) {
@@ -285,18 +320,38 @@ function isPostJitterSessionValid(session, shuttingDown, runnable) {
 const STALE_RECONNECT_GRACE_MS = 20000;
 const forceReconnectFlights = new Map();
 
-function isEpochCurrent(getSession, sessionId, expectedEpoch) {
-    if (!expectedEpoch) return true;
+function isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken = null) {
     const current = getSession(sessionId);
-    return !current || Number(current._recoveryEpoch || 0) === expectedEpoch;
+    if (!current) return false;
+    if (expectedSession && current !== expectedSession) return false;
+    if (expectedEpoch !== undefined && expectedEpoch !== null && Number(current._recoveryEpoch || 0) !== expectedEpoch) {
+        return false;
+    }
+    if (expectedOwnerToken && current._recoveryOwnerToken !== expectedOwnerToken) {
+        return false;
+    }
+    return true;
+}
+
+function isEpochCurrent(getSession, sessionId, expectedEpoch, expectedSession = null, expectedOwnerToken = null) {
+    if (expectedEpoch === undefined || expectedEpoch === null) {
+        return !expectedSession && !expectedOwnerToken
+            ? true
+            : isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, null, expectedOwnerToken);
+    }
+    return isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken);
 }
 
 async function recoverSessionConnection(sessionId, tokenHash, deps = {}) {
     const { getSession, shuttingDown, runnable, maxAttempts, wait, jitter } = resolveRecoveryDeps(deps);
     const initialSession = getSession(sessionId);
+    const expectedSession = deps._expectedSession || initialSession;
     const entryEpoch = deps._expectedEpoch ?? Number(initialSession?._recoveryEpoch || 0);
+    const expectedOwnerToken = deps._recoveryOwnerToken || null;
+    const ownerCheck = { expectedSession, expectedEpoch: entryEpoch, expectedOwnerToken };
     try {
         if (!isSessionEligibleForRecovery(initialSession, shuttingDown, runnable)) return;
+        if (!isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, entryEpoch, expectedOwnerToken)) return;
 
         if (!await performRecoveryPreflight(sessionId, tokenHash, initialSession, deps)) return;
 
@@ -304,21 +359,24 @@ async function recoverSessionConnection(sessionId, tokenHash, deps = {}) {
 
         await wait(jitter(1000, 3000));
 
-        if (shuttingDown() || !isEpochCurrent(getSession, sessionId, entryEpoch)) return;
+        if (shuttingDown() || !isEpochCurrent(getSession, sessionId, entryEpoch, expectedSession, expectedOwnerToken)) return;
 
         const latest = getSession(sessionId);
         if (!isPostJitterSessionValid(latest, shuttingDown, runnable)) return;
 
         if (!await resolveRecoveryClient(sessionId, latest, tokenHash, deps)) return;
-        if (!isEpochCurrent(getSession, sessionId, entryEpoch)) return;
-        await restoreRecoveryVoiceConnection(sessionId, tokenHash, latest, deps);
+        if (!isEpochCurrent(getSession, sessionId, entryEpoch, expectedSession, expectedOwnerToken)) return;
+        await restoreRecoveryVoiceConnection(sessionId, tokenHash, latest, {
+            ...deps,
+            _expectedSession: expectedSession,
+            _expectedEpoch: entryEpoch,
+            _recoveryOwnerToken: expectedOwnerToken
+        });
 
     } catch (e) {
         console.error(`[HEARTBEAT] 💔 Recovery failed for ${sanitizeLogText(sessionId)}: ${e.message}`);
     } finally {
-        if (isEpochCurrent(getSession, sessionId, entryEpoch)) {
-            releaseRecoveryOwnership(sessionId, deps);
-        }
+        releaseRecoveryOwnership(sessionId, deps, ownerCheck);
     }
 }
 
@@ -326,7 +384,10 @@ function scheduleHealthRecovery(sessionId, session, tokenHash, now, deps = {}) {
     const lock = deps.lockSession || lockSession;
     if (!lock(sessionId)) return false;
 
+    const enqueueEpoch = Number(session?._recoveryEpoch || 0);
+    const ownerToken = Symbol("health_recovery");
     session.reconnecting = true;
+    session._recoveryOwnerToken = ownerToken;
     const recoveryMap = deps.recoveryTimestamps || recoveryTimestamps;
     recoveryMap.set(sessionId, now);
     notifications.beginIncident(sessionId, { cause: "health_check" }).catch(() => {});
@@ -334,11 +395,19 @@ function scheduleHealthRecovery(sessionId, session, tokenHash, now, deps = {}) {
     console.log(`[HEARTBEAT] 🩺 Queueing dead connection recovery for ${sanitizeLogText(sessionId)}...`);
 
     const queue = deps.recoveryQueue || recoveryQueue;
-    queue.add(() => (deps.recoverSessionConnection || recoverSessionConnection)(sessionId, tokenHash, deps)).catch((e) => {
+    const queuedDeps = {
+        ...deps,
+        _expectedEpoch: enqueueEpoch,
+        _expectedSession: session,
+        _recoveryOwnerToken: ownerToken
+    };
+    queue.add(() => (deps.recoverSessionConnection || recoverSessionConnection)(sessionId, tokenHash, queuedDeps)).catch((e) => {
         console.error(`[HEARTBEAT] 💔 Recovery queue failed for ${sanitizeLogText(sessionId)}: ${e.message}`);
-        const latest = (deps.getSession || sessionManager.getSession.bind(sessionManager))(sessionId);
-        if (latest) latest.reconnecting = false;
-        (deps.unlockSession || unlockSession)(sessionId);
+        releaseRecoveryOwnership(sessionId, deps, {
+            expectedSession: session,
+            expectedEpoch: enqueueEpoch,
+            expectedOwnerToken: ownerToken
+        });
     });
 
     return true;
@@ -381,7 +450,10 @@ function isSessionConnectionReady(session, readyStatus, deps = {}) {
 
     const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
     const voiceInfo = inspectVoice(session.client, session);
-    if (voiceInfo?.inspectable && !voiceInfo.inTargetGuild) {
+    if (!voiceInfo?.inspectable) {
+        return isTargetVoiceConnectionFallbackValid(voiceInfo, session, session?.connection, readyStatus);
+    }
+    if (!voiceInfo.inTargetGuild) {
         const coordinator = deps.tokenCoordinator || tokenCoordinator;
         const tokenHash = deps.getSessionTokenHash?.(session) || session?.tokenHash;
         if (coordinator?.shouldDebounceVoiceHealthCheck?.(tokenHash)) {
@@ -468,13 +540,20 @@ async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
     const lock = deps.lockSession || lockSession;
     const unlock = deps.unlockSession || unlockSession;
     if (!lock(sessionId)) {
+        if (session._startupLockOwner || session.loginGeneration) {
+            return { ok: false, error: "Session กำลังเริ่มเชื่อมต่ออยู่ กรุณารอสักครู่แล้วลองใหม่" };
+        }
         // Override any stale recovery lock only to re-acquire exclusivity under the new epoch.
         unlock(sessionId);
-        lock(sessionId);
+        if (!lock(sessionId)) {
+            return { ok: false, error: "ไม่สามารถล็อก Session สำหรับเชื่อมใหม่ได้ในขณะนี้" };
+        }
     }
 
     const nextEpoch = Number(session._recoveryEpoch || 0) + 1;
+    const forceOwnerToken = Symbol("force_reconnect");
     session._recoveryEpoch = nextEpoch;
+    session._recoveryOwnerToken = forceOwnerToken;
     clearHibernateTimer(sessionId);
     recoveryTimestamps.delete(sessionId);
     clearReconnect(sessionId);
@@ -491,6 +570,7 @@ async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
     }
     session.reconnecting = true;
     session._passiveReconnectStartedAt = null;
+    session._passiveReconnectToken = null;
     session.urgentRecovery = false;
     session.lastActivity = Date.now();
 
@@ -503,7 +583,12 @@ async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
 
     try {
         const recover = deps.recoverSessionConnection || recoverSessionConnection;
-        await recover(sessionId, tokenHash, { ...deps, _expectedEpoch: nextEpoch });
+        await recover(sessionId, tokenHash, {
+            ...deps,
+            _expectedEpoch: nextEpoch,
+            _expectedSession: session,
+            _recoveryOwnerToken: forceOwnerToken
+        });
         const updated = getSession(sessionId);
         const readyStatus = deps.readyStatus || VoiceConnectionStatus.Ready;
         const isReady = updated?.client?.isReady?.() && updated?.connection?.state?.status === readyStatus;
@@ -512,7 +597,11 @@ async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
         console.error(`[WORKER] ❌ Force reconnect failed for ${sanitizeLogText(sessionId)}: ${err.message}`);
         return { ok: false, error: err.message };
     } finally {
-        releaseRecoveryOwnership(sessionId, deps);
+        releaseRecoveryOwnership(sessionId, deps, {
+            expectedSession: session,
+            expectedEpoch: nextEpoch,
+            expectedOwnerToken: forceOwnerToken
+        });
     }
 }
 

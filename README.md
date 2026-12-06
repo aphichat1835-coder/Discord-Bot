@@ -41,6 +41,9 @@ and the HTTP server.
 | Route | Access | Purpose |
 | --- | --- | --- |
 | `GET /` | Owner PIN | Dashboard ควบคุมบอท |
+| `GET /status`, `/settings`, `/commands`, `/approved`, `/logs`, `/logs/voice`, `/docs`, `/session/:sessionId` | Owner PIN | Main Owner Dashboard operational, settings, logs, docs, and session pages |
+| `GET /join-campaign` | Owner PIN | Read-only Join Campaign monitoring, live status, metrics, and history |
+| `GET /database` | Owner PIN | Database Center SPA (Overview, SQLite console/actions, MongoDB explorer) |
 | `GET /verification` | Owner PIN | Verification guild chooser inside the bot-control dashboard |
 | `GET /verification/:guildId` | Owner PIN | Integrated Overview, System, Panel, Policy/Role, and Verification Data workspace |
 | `GET /auth/callback` | Public | OAuth callback page |
@@ -317,7 +320,7 @@ migration but does not replace an external backup for whole-database loss.
 
 ## Validation
 
-The project enforces zero-regression quality gates with 100% pass baseline across 2,052 automated tests (202 test files):
+The project enforces zero-regression quality gates across 4 automated test suites (204 test files) and 11 static/runtime checks:
 
 ```bash
 npm run check
@@ -339,13 +342,13 @@ npm audit --audit-level=high
 10. `check:sqlite`: SQLite database schema, PRAGMAs, migrations (v14), and integrity health probe.
 11. `check:architecture`: Enforces clean `discordBuilders`/`discordMappings` separation, `discord.js-selfbot-v13` isolation in `discord/voiceWorker/`, SQL repository boundaries, and production file-size ceilings.
 
-Automated test suites (2,052 tests passing across 202 test files):
+Automated test suites (4 suites / 204 test files):
 
 ```bash
-npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (886 tests / 101 files)
-npm run test:voice         # Voice worker, session manager, and voice cache tests (226 tests / 21 files)
-npm run test:verification  # Single-process verification runtime and OAuth contracts (712 tests / 52 files)
-npm run test:database      # SQLite and MongoDB persistence, audit, and recovery tests (228 tests / 28 files)
+npm run test:discord       # Discord bot commands, lifecycle, crash shield, token hub, and admin APIs (103 files)
+npm run test:voice         # Voice worker, session manager, and voice cache tests (21 files)
+npm run test:verification  # Single-process verification runtime and OAuth contracts (52 files)
+npm run test:database      # SQLite and MongoDB persistence, audit, and recovery tests (28 files)
 ```
 
 `discord/systemProvider.js` and every file under `discord/systemProvider/` are

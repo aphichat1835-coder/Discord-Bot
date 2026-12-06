@@ -24,7 +24,7 @@ function resolveAccentColor(color) {
             return Number.parseInt(hex, 16);
         }
     }
-    return 0xCC66FF;
+    return Number.parseInt("CC66FF", 16);
 }
 
 function buildTextDisplay(content) {

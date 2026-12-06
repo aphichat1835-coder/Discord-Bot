@@ -348,4 +348,65 @@ describe("Audit Follow-up Architecture & Invariants Suite", () => {
             assert.ok("initialBackupScheduled" in diag.timers);
         });
     });
+
+    describe("10. ScheduledRunner Token Update & Backup Lock/Concurrency Regression", () => {
+        test("ScheduledRunnerRepository.updateById persists refreshed token fields, guildId, and mode", () => {
+            const ScheduledRunnerRepository = require("../../database/sqlite/repositories/core/ScheduledRunnerRepository");
+            const repo = new ScheduledRunnerRepository(testDb);
+            const created = repo.create({
+                ownerId: "owner-upd-1",
+                guildId: "guild-1",
+                channelId: "dm",
+                accountId: "acc-upd-1",
+                username: "user1",
+                token_ciphertext: "old_ct",
+                token_iv: "old_iv",
+                token_tag: "old_tag",
+                token_salt: "old_salt",
+                mode: "scheduled"
+            });
+
+            const updated = repo.updateById(created._id, {
+                guildId: "guild-2",
+                token_ciphertext: "new_ct",
+                token_iv: "new_iv",
+                token_tag: "new_tag",
+                token_salt: "new_salt",
+                mode: "scheduled"
+            });
+
+            assert.equal(updated.guildId, "guild-2");
+            assert.equal(updated.token_ciphertext, "new_ct");
+            assert.equal(updated.token_iv, "new_iv");
+            assert.equal(updated.token_tag, "new_tag");
+            assert.equal(updated.token_salt, "new_salt");
+        });
+
+        test("createBackup recovers stale/corrupt lock files and does not conflate distinct concurrent requests", async () => {
+            const bDir = path.join(tempDir, "backups-concurrent");
+            fs.mkdirSync(bDir, { recursive: true });
+            const lockFile = path.join(bDir, ".backup.lock");
+            // Corrupt incomplete lock past grace period
+            fs.writeFileSync(lockFile, "{corrupt");
+            const oldTime = new Date(Date.now() - 10_000);
+            fs.utimesSync(lockFile, oldTime, oldTime);
+
+            const dbA = new Database(":memory:");
+            const dbB = new Database(":memory:");
+            runMigrations(dbA);
+            runMigrations(dbB);
+
+            const [resA, resB] = await Promise.all([
+                createBackup(dbA, { backupDir: bDir, filename: "backup_a.sqlite", skipSpaceCheck: true }),
+                createBackup(dbB, { backupDir: bDir, filename: "backup_b.sqlite", skipSpaceCheck: true })
+            ]);
+
+            assert.equal(resA.filename, "backup_a.sqlite");
+            assert.equal(resB.filename, "backup_b.sqlite");
+            assert.ok(fs.existsSync(resA.path));
+            assert.ok(fs.existsSync(resB.path));
+            dbA.close();
+            dbB.close();
+        });
+    });
 });

@@ -65,7 +65,6 @@ async function doNaturalBlink(sessionId) {
 
 function stopNaturalTimer(sessionId) {
     const id = naturalTimers.get(sessionId);
-    naturalRunning.delete(sessionId);
 
     if (id) {
         clearInterval(id);

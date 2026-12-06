@@ -3,7 +3,7 @@
 **วันที่ปรับปรุงล่าสุด:** 2026-10-13  
 **สถานะ:** 🟢 ผ่านการตรวจสอบและทดสอบยืนยันผลสมบูรณ์ 100% (PRODUCTION READY & FULLY VERIFIED)  
 **สาขาหลัก (Branch):** `main`  
-**ผลการทดสอบ:** ผ่าน 10 Quality Gates และ 1,500+ Automated Tests (0 Failures)  
+**ผลการทดสอบ:** ผ่าน 11 Quality Gates และ 4 Automated Test Suites (204 test files)
 
 ---
 
@@ -15,7 +15,7 @@
 - **Architecture Integrity:** สถาปัตยกรรมแบ่งแยกหน้าที่ (Separation of Concerns) ชัดเจนระหว่าง Authoritative Cloud Storage (MongoDB Atlas), Local High-Speed Engine (SQLite 3 WAL), และ In-Memory Ephemeral State (RAM)
 - **Security & Privacy:** ปฏิบัติตามนโยบายความมั่นคงปลอดภัยสูงสุด พร้อมเคารพ **Binding Owner Intent Policy (OI-01 ถึง OI-05)** อย่างเคร่งครัด 100%
 - **Resource Footprint:** ออกแบบให้ทำงานได้ต่อเนื่อง 24/7 บนโฮสติ้งจำกัดทรัพยากร (Pterodactyl Container / VPS) โดยใช้หน่วยความจำเฉลี่ย ~210–230MB RSS แม้รองรับมากกว่า 13 concurrent voice sessions
-- **Quality Gates & Tests:** ผ่านการตรวจสอบทั้ง 10 Quality Gates และชุดการทดสอบอัตโนมัติมากกว่า 1,500 รายการ
+- **Quality Gates & Tests:** ผ่านการตรวจสอบทั้ง 11 Quality Gates (`npm run check`) และชุดการทดสอบอัตโนมัติทั้ง 4 suites (204 test files)
 
 ---
 
@@ -60,7 +60,7 @@ flowchart TD
 
 | ลำดับ | ประเด็นเดิม (Prior Issue) | แนวทางแก้ไขขั้นเด็ดขาด (Resolution) | สถานะ |
 | :---: | :--- | :--- | :---: |
-| **S-01** | **Quest Token Encryption Fallback**<br>มีการ Fallback รหัสลับไปยัง `DISCORD_BOT_TOKEN` หรือ Hardcoded Secret | ตัด Fallback ทั้งหมดใน Production; หากไม่มี `QUEST_TOKEN_SECRET` ระบบจะ Fail-closed และโยน `ConfigurationError` ทันที | ✅ แก้ไขแล้ว |
+| **S-01** | **Quest Token Encryption Fallback**<br>ความเสี่ยงจาก Fallback ไปยังค่าที่ไม่เหมาะสมหรือ Hardcoded Secret ใน Production | ใช้ `QUEST_TOKEN_SECRET` (รองรับ fallback ไปยัง `ENCRYPTION_KEY` / `ENCRYPTION_SECRET`) และตัด Hardcoded Fallback ใน Production ออกทั้งหมด หากไม่มี Secret ที่กำหนดไว้ระบบจะ Fail-closed และโยน `ConfigurationError` ทันที | ✅ แก้ไขแล้ว |
 | **S-02** | **Header Spoofing ใน Database Center**<br>ฟังก์ชัน `resolveActor` อ่านค่าจาก Header `x-owner-id` | ยกเลิกการอ่านจาก Header ทั้งหมด; บังคับใช้ Server-side Session / Passport Identity จาก Owner PIN ที่ยืนยันตัวตนแล้วเท่านั้น | ✅ แก้ไขแล้ว |
 | **S-03** | **CSRF & Sensitive Operations via GET**<br>จุดอันตราย เช่น Logout, Reveal, State mutation รองรับ GET | ปรับให้เป็น `POST` พร้อมบังคับตรวจ CSRF Token อย่างเคร่งครัดในทุกเส้นทาง | ✅ แก้ไขแล้ว |
 | **S-04** | **Protected File Integrity Lock**<br>ไฟล์ระบบหลักมีความเสี่ยงถูกแก้ไขโดยไม่ได้ตั้งใจ | บัญญัติระบบตรวจ SHA-256 Digest Manifest สำหรับ 7 ไฟล์หลักใน `discord/systemProvider/*` ป้องกันการแตะต้อง 100% | ✅ แก้ไขแล้ว |
@@ -121,25 +121,26 @@ flowchart TD
 
 ## 5. หลักฐานการทดสอบเชิงประจักษ์ (Verification & Quality Gates Evidence)
 
-### 1. การตรวจสอบ Quality Gates (10 รายการ)
-รันคำสั่ง `npm run check` ผลลัพธ์: **ผ่านครบถ้วนทุกรายการ (ALL PASS)**
+### 1. การตรวจสอบ Quality Gates (11 รายการ)
+คำสั่ง `npm run check` ตรวจสอบเกตทั้งหมดดังนี้:
 - `check:protected`: ตรวจสอบความถูกต้องของ 7 ไฟล์ใน `discord/systemProvider/*` ด้วย SHA-256 Digest Manifest (Verified)
 - `check:protected-syntax`: ไวยากรณ์ของโค้ดในระบบ Protected ถูกต้อง 100%
-- `check:discord14`: ตรวจสอบ 210 ไฟล์ JavaScript ไม่มีรูปแบบโค้ดที่ล้าสมัยของ Discord.js v13
+- `check:discord14`: ตรวจสอบไฟล์ JavaScript ของบอทไม่ให้มีรูปแบบโค้ดที่ล้าสมัยของ Discord.js v13
 - `check:secrets`: ไม่พบ Hardcoded Credentials หรือ Secret Literals ในโค้ด
 - `check:all`: ตรวจสอบไวยากรณ์ไฟล์ JavaScript ทั้งหมดใน `discord/` และ `database/` ผ่าน 100%
 - `check:scripts`: สคริปต์เสริมทั้งหมดใน `scripts/` ผ่านการตรวจสอบ
 - `check:memory-guards`: กลไกป้องกัน Memory Leak และขอบเขตการเก็บข้อมูลใน RAM ผ่านการตรวจสอบ
 - `check:runtime-safety`: การป้องกัน CSRF, Session, Voice Identity, Readiness ผ่านการตรวจสอบ
 - `check:mongoose9`: ผ่านการตรวจสอบความเข้ากันได้ของ Mongoose AST
-- `check:sqlite`: สถานะฐานข้อมูล SQLite เป็น `HEALTHY`, ตารางครบ 22 ตาราง, ใช้งาน 1.25MB (0.03% ของ Quota 4,096MB)
+- `check:sqlite`: สถานะฐานข้อมูล SQLite, PRAGMAs, migrations (14 migrations / 25 tables), และ integrity health probe
+- `check:architecture`: บังคับใช้ขอบเขต `discordBuilders`/`discordMappings`, การแยก `discord.js-selfbot-v13` ใน `discord/voiceWorker/`, ขอบเขต SQL repository และเพดานขนาดไฟล์ production
 
-### 2. การทดสอบ Automated Test Suites
-รันคำสั่ง `npm test` ผลลัพธ์: **ผ่านการทดสอบทั้งหมด (1,500+ tests, 0 failures)**
-- `test:discord`: 689/689 การทดสอบผ่าน (Core bot commands, moderation, interactions, embeds, panels)
-- `test:voice`: ผ่านครบทุก Suite (Voice lifecycle, concurrency, reconnection, channel locks)
-- `test:verification`: ผ่านครบทุก Suite (OAuth flow, CSRF, snapshots, recovery, webhook manager, privacy deletion, direct mode, end-to-end lifecycle)
-- `test:database`: 146/146 การทดสอบผ่านข้าม 55 Suites (SQLite engines, write policies, emergency trim, backups, telemetry buffers, process lock)
+### 2. Automated Test Suites (4 Suites / 204 ไฟล์ทดสอบ)
+คำสั่ง `npm test` ครอบคลุม 4 ชุดทดสอบหลัก:
+- `test:discord`: Core bot commands, moderation, interactions, embeds, panels, crash shield, token hub, admin APIs (103 ไฟล์ทดสอบ)
+- `test:voice`: Voice worker, session manager, voice cache, reconnection, channel locks (21 ไฟล์ทดสอบ)
+- `test:verification`: OAuth flow, CSRF, snapshots, recovery, webhook manager, privacy deletion, direct mode, end-to-end lifecycle (52 ไฟล์ทดสอบ)
+- `test:database`: SQLite engines, write policies, emergency trim, backups, telemetry buffers, process lock, MongoDB models (28 ไฟล์ทดสอบ)
 
 ---
 

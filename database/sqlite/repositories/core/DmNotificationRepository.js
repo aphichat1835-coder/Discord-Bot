@@ -2,6 +2,23 @@
 
 const { getDatabase } = require("../../connection");
 
+const DM_UPDATE_FIELD_MAPPINGS = [
+    { key: "recipientId", col: "recipient_id", transform: String },
+    { key: "category", col: "category", transform: String },
+    {
+        key: "payload",
+        col: "payload_json",
+        transform: (v) => (typeof v === "string" ? v : JSON.stringify(v || {}))
+    },
+    { key: "status", col: "status", transform: String },
+    { key: "attempts", col: "attempts", transform: (v) => Number.parseInt(v, 10) || 0 },
+    { key: "nextAttemptAt", col: "next_attempt_at", transform: Number },
+    { key: "lastError", col: "last_error", transform: (v) => (v ? String(v) : null) },
+    { key: "sentAt", col: "sent_at", transform: (v) => (v ? Number(v) : null) },
+    { key: "priority", col: "priority", transform: String },
+    { key: "priorityRank", col: "priority_rank", transform: (v) => Number.parseInt(v, 10) }
+];
+
 function _buildStatusCondition(statusFilter, conditions, params) {
     if (!statusFilter) return true;
     if (statusFilter.$in) {
@@ -228,47 +245,11 @@ class DmNotificationRepository {
         const setClauses = [];
         const values = [];
 
-        if (updateFields.recipientId !== undefined) {
-            setClauses.push("recipient_id = ?");
-            values.push(String(updateFields.recipientId));
-        }
-        if (updateFields.category !== undefined) {
-            setClauses.push("category = ?");
-            values.push(String(updateFields.category));
-        }
-        if (updateFields.payload !== undefined) {
-            setClauses.push("payload_json = ?");
-            values.push(typeof updateFields.payload === "string"
-                ? updateFields.payload
-                : JSON.stringify(updateFields.payload || {}));
-        }
-        if (updateFields.status !== undefined) {
-            setClauses.push("status = ?");
-            values.push(String(updateFields.status));
-        }
-        if (updateFields.attempts !== undefined) {
-            setClauses.push("attempts = ?");
-            values.push(Number.parseInt(updateFields.attempts, 10) || 0);
-        }
-        if (updateFields.nextAttemptAt !== undefined) {
-            setClauses.push("next_attempt_at = ?");
-            values.push(Number(updateFields.nextAttemptAt));
-        }
-        if (updateFields.lastError !== undefined) {
-            setClauses.push("last_error = ?");
-            values.push(updateFields.lastError ? String(updateFields.lastError) : null);
-        }
-        if (updateFields.sentAt !== undefined) {
-            setClauses.push("sent_at = ?");
-            values.push(updateFields.sentAt ? Number(updateFields.sentAt) : null);
-        }
-        if (updateFields.priority !== undefined) {
-            setClauses.push("priority = ?");
-            values.push(String(updateFields.priority));
-        }
-        if (updateFields.priorityRank !== undefined) {
-            setClauses.push("priority_rank = ?");
-            values.push(Number.parseInt(updateFields.priorityRank, 10));
+        for (const field of DM_UPDATE_FIELD_MAPPINGS) {
+            if (updateFields[field.key] !== undefined) {
+                setClauses.push(`${field.col} = ?`);
+                values.push(field.transform(updateFields[field.key]));
+            }
         }
         if (updateFields.expiresAt !== undefined) {
             const exp = updateFields.expiresAt instanceof Date

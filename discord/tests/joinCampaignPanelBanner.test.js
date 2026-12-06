@@ -197,3 +197,54 @@ test("resolveMessageBannerOptions disables files and attachment ref when panel o
     const opts = resolveMessageBannerOptions({ attachments: new Map(), embeds: [] });
     assert.deepEqual(opts, { includeFiles: false, allowAttachmentReference: false });
 });
+
+test("Launcher mode select retries update without banner file on 50013 Missing Permissions", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const oldOwnerId = config.system.ownerId;
+    config.system.ownerId = "123456789012345678";
+    const repoDesc = Object.getOwnPropertyDescriptor(database.repositories, "joinCampaign");
+    const updateCalls = [];
+
+    try {
+        Object.defineProperty(database.repositories, "joinCampaign", {
+            configurable: true,
+            get: () => ({
+                findActiveRunningJob: () => null,
+                findPanelByChannelId: () => ({ messageId: "msg-1", channelId: "chan-1", mode: "ALL_TO_TARGET" }),
+                savePanel: () => {}
+            })
+        });
+
+        const interaction = {
+            customId: IDS.SELECT_MODE,
+            values: ["GUILD_TO_TARGET"],
+            channelId: "chan-1",
+            guildId: "987654321098765432",
+            user: { id: "123456789012345678" },
+            message: {
+                id: "msg-1",
+                attachments: new Map([["att-1", { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME }]])
+            },
+            isStringSelectMenu: () => true,
+            isButton: () => false,
+            isModalSubmit: () => false,
+            update: async payload => {
+                updateCalls.push(payload);
+                if (payload.files) {
+                    const err = new Error("Missing Permissions");
+                    err.code = 50013;
+                    throw err;
+                }
+            }
+        };
+
+        const handled = await handleJoinCampaignInteraction(interaction, {});
+        assert.equal(handled, true);
+        assert.equal(updateCalls.length, 2);
+        assert.equal(updateCalls[0].files?.length, 1);
+        assert.equal(updateCalls[1].files, undefined);
+        assert.equal(updateCalls[1].embeds[0].toJSON().image, undefined);
+    } finally {
+        config.system.ownerId = oldOwnerId;
+        if (repoDesc) Object.defineProperty(database.repositories, "joinCampaign", repoDesc);
+    }
+});

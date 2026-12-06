@@ -6,19 +6,7 @@
  */
 const crypto = require("node:crypto");
 const { Client: SelfClient } = require("discord.js-selfbot-v13");
-const { joinVoiceChannel, getVoiceConnection, VoiceConnectionStatus, entersState, generateDependencyReport } = require("@discordjs/voice");
-
-let voiceDependencyReported = false;
-function logVoiceDependencyStatusOnce() {
-    if (voiceDependencyReported) return;
-    voiceDependencyReported = true;
-    try {
-        const report = String(generateDependencyReport?.() || "");
-        const daveMatch = report.match(/@snazzah\/davey:\s*([^\r\n]+)/i);
-        const aesGcm = /aes-256-gcm:\s*yes/i.test(report);
-        console.log(`[VOICE-ENGINE] 🔐 Voice crypto ready (davey=${daveMatch ? daveMatch[1].trim() : "not-found"}, aes-256-gcm=${aesGcm})`);
-    } catch {}
-}
+const { joinVoiceChannel, getVoiceConnection, VoiceConnectionStatus, entersState } = require("@discordjs/voice");
 const sessionManager = require("./sessionManager");
 const { sendWebhookEvent, getDiscordGuildIconUrl } = require("../core/webhooks");
 const { sanitizeLogText } = require("../core/safeLogger");
@@ -155,7 +143,10 @@ const {
     waitForTargetVoice,
     attemptSelfVoiceDisconnect,
     verifyCleanupState,
-    cleanupSessionVoiceConnection
+    cleanupSessionVoiceConnection,
+    logVoiceDependencyStatusOnce,
+    classifyStartFailure,
+    attachNetworking4017Listener
 } = require("./lifecycleCleanup");
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -233,16 +224,8 @@ async function notifyStartFailure(sessionId, error) {
     const message = String(error?.message || "UNKNOWN");
     if (message.includes("TOKEN_INVALID")) return;
     if (/SYSTEM_SHUTTING_DOWN|SESSION_LOCKED|VOICE_QUEUE_BUSY|OPERATION_QUEUE_FULL/.test(message)) return;
-    let type = EVENTS.LOGIN_FAILED;
-    if (message.includes("GUILD_NOT_FOUND")) type = EVENTS.GUILD_NOT_FOUND;
-    else if (message.includes("CHANNEL_NOT_FOUND")) type = EVENTS.CHANNEL_NOT_FOUND;
-    else if (/Missing Permissions|VOICE_PERMISSION|403/i.test(message)) type = EVENTS.VOICE_PERMISSION_DENIED;
-    else if (/LOGIN_TIMEOUT|NETWORK_CONNECT_FAILED|VOICE_TARGET_NOT_CONFIRMED|VOICE_CONNECTION|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket disconnected|before secure TLS|network timeout|AbortError|aborted/i.test(message)) type = EVENTS.VOICE_CONNECTION_FAILED;
-    await notifications.markTerminal(sessionId, type, {
-        action: type === EVENTS.LOGIN_FAILED
-            ? "รอสักครู่แล้วลองเริ่มใหม่ หากยังไม่สำเร็จให้ตรวจสอบบัญชีและ Token"
-            : "ตรวจสอบว่าเซิร์ฟเวอร์ ช่องเสียง และสิทธิ์ของบัญชียังถูกต้อง"
-    }).catch(() => {});
+    const { type, action } = classifyStartFailure(message, EVENTS);
+    await notifications.markTerminal(sessionId, type, { action }).catch(() => {});
 }
 
 function setupClientEventHandlers(newClient, sessionId) {
@@ -423,6 +406,8 @@ async function startSession(sessionId, tokenString, options = {}) {
         throw new Error("SESSION_LOCKED");
     }
 
+    const startupToken = Symbol("startup_lock");
+    session._startupLockOwner = startupToken;
     let tokenHash = null;
     const startupDeps = options.startupDeps || {};
 
@@ -483,6 +468,9 @@ async function startSession(sessionId, tokenString, options = {}) {
 
         throw err;
     } finally {
+        if (session._startupLockOwner === startupToken) {
+            session._startupLockOwner = null;
+        }
         unlockSession(sessionId);
     }
 }
@@ -650,7 +638,14 @@ async function handleMaxReconnectReached({ sessionId, tokenHash, connection, gui
 async function executePassiveReconnect({ connection, sessionId, client, session, reconnectAttempts }) {
     const backoffMs = Math.min(1500 + (reconnectAttempts - 1) * 500, 3000);
     const activeSession = sessionManager.getSession(sessionId) || session;
+    const passiveAttemptToken = Symbol("passive_reconnect");
+    const isOwningAttempt = (target) => Boolean(
+        target
+        && target === activeSession
+        && target._passiveReconnectToken === passiveAttemptToken
+    );
     if (activeSession) {
+        activeSession._passiveReconnectToken = passiveAttemptToken;
         activeSession._passiveReconnectStartedAt = Date.now();
     }
 
@@ -663,16 +658,18 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
             "TIMEOUT"
         );
 
+        const preConfirmSession = sessionManager.getSession(sessionId) || session;
+        if (!isOwningAttempt(preConfirmSession)) return;
         clearReconnect(sessionId);
         console.log(`[WORKER] ✅ Passive reconnect OK for ${sanitizeLogText(sessionId)}.`);
 
-        const voiceInfo = await waitForTargetVoice(client, session, 3000, connection);
+        const voiceInfo = await waitForTargetVoice(client, preConfirmSession, 3000, connection);
         if (!voiceInfo.inTargetChannel) throw new Error("VOICE_TARGET_NOT_CONFIRMED");
 
-        // Fix #5: ตรวจ session ยังอยู่ก่อน markReady ป้องกัน notification ค้างหลัง delete
+        // Fix #5: ตรวจ session ยังอยู่และ attempt นี้ยังเป็นเจ้าของก่อน markReady
         const currentSession = sessionManager.getSession(sessionId);
-        if (!currentSession) {
-            console.log(`[WORKER] ℹ️ Session ${sanitizeLogText(sessionId)} deleted during passive reconnect — skipping markReady.`);
+        if (!currentSession || !isOwningAttempt(currentSession)) {
+            console.log(`[WORKER] ℹ️ Session ${sanitizeLogText(sessionId)} superseded/deleted during passive reconnect — skipping markReady.`);
             return;
         }
 
@@ -688,8 +685,10 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
             try { connection.destroy(); } catch {}
         }
         const sess = sessionManager.getSession(sessionId) || session;
-        if (sess) {
-            sess.connection = null;
+        if (isOwningAttempt(sess)) {
+            if (sess.connection === connection || !sess.connection) {
+                sess.connection = null;
+            }
             sess.reconnecting = false;
             sess._passiveReconnectStartedAt = null;
             if (!st.isShuttingDown && isSessionRunnable(sess)) {
@@ -700,8 +699,9 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
         }
     } finally {
         const latestSess = sessionManager.getSession(sessionId) || session;
-        if (latestSess) {
+        if (isOwningAttempt(latestSess)) {
             latestSess._passiveReconnectStartedAt = null;
+            latestSess._passiveReconnectToken = null;
         }
     }
 }
@@ -786,11 +786,20 @@ function setupVoiceConnectionListeners({ connection, client, guild, guildId, tok
         tokenCoordinator.unregisterVoiceActivity(tokenHash, { sessionId, guildId });
     });
 
+    let last4017WarnAt = 0;
+    const warnDAVE4017 = () => {
+        const now = Date.now();
+        if (now - last4017WarnAt < 2000) return;
+        last4017WarnAt = now;
+        console.warn(`[WORKER] 🔐 Voice DAVE/E2EE protocol rejection (close 4017) for ${sanitizeLogText(sessionId)}`);
+    };
+    attachNetworking4017Listener(connection, warnDAVE4017);
+
     let disconnectHandling = false;
     connection.on(VoiceConnectionStatus.Disconnected, async (_oldState, newState) => {
         const closeCode = Number(newState?.closeCode || 0);
         if (closeCode === 4017) {
-            console.warn(`[WORKER] 🔐 Voice DAVE/E2EE protocol rejection (close 4017) for ${sanitizeLogText(sessionId)}`);
+            warnDAVE4017();
         } else if (closeCode > 0) {
             console.log(`[WORKER] 🔌 Voice WS disconnected (code=${closeCode}) for ${sanitizeLogText(sessionId)}`);
         }
@@ -1256,6 +1265,9 @@ async function stopSession(sessionId, options = {}) {
 
         return true;
     } finally {
+        if (session._startupLockOwner === startupToken) {
+            session._startupLockOwner = null;
+        }
         unlockSession(sessionId);
     }
 }

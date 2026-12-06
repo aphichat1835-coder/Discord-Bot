@@ -1389,14 +1389,14 @@ async function lookupIP(ip) {
         return makeLookupDisabledInfo(ip);
     }
 
-    if (isLookupCircuitOpen()) {
-        return makeLookupCircuitOpenInfo(ip);
-    }
-
     const cacheKey = getCacheKey(ip);
     const existingInFlight = inFlightLookups.get(cacheKey);
     if (existingInFlight) {
         return existingInFlight;
+    }
+
+    if (isLookupCircuitOpen()) {
+        return makeLookupCircuitOpenInfo(ip);
     }
 
     const isHalfOpenProbe = lookupCircuit.openUntil > 0 && lookupCircuit.openUntil <= Date.now();

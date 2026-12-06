@@ -414,6 +414,7 @@ function createVoiceNotificationSystem(options = {}) {
                 phase: "degraded",
                 incidentId,
                 openedAt,
+                lastAttemptAt: openedAt,
                 attempts: 0,
                 lifetimeAttempts: Number(session.recoveryState.lifetimeAttempts || session.reconnectCount || 0),
                 cause: context.cause || "voice_disconnected"
@@ -453,6 +454,9 @@ function createVoiceNotificationSystem(options = {}) {
                 }
             }
 
+            if (session.reconnecting && session.recoveryState) {
+                session.recoveryState.lastAttemptAt = now();
+            }
             syncOwnerLog(sessionId).catch(() => {});
 
             return { ...session.recoveryState };
