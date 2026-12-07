@@ -32,10 +32,6 @@ function buildControlPanelEmbed(total = null, { hasAttachment = Boolean(getVoice
             `*Developed by <@${primaryOwnerId}>*`
         );
 
-    if (Number.isFinite(total)) {
-        embed.setFooter({ text: `กำลังออนไลน์อยู่ทั้งหมด ${total} บัญชี` });
-    }
-
     if (hasAttachment) {
         embed.setImage(`attachment://${VOICE_PANEL_BANNER_ATTACHMENT_NAME}`);
     } else if (config.system?.voiceBannerUrl) {

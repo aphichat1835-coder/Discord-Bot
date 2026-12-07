@@ -416,7 +416,7 @@ test("Phase 4: updatePanel keeps banner attachment, buildVoiceStatusControls hid
         assert.equal(editedPayloads.length, 1);
         assert.ok(Array.isArray(editedPayloads[0].files) && editedPayloads[0].files.length === 1);
         const embedJson = editedPayloads[0].embeds[0].toJSON();
-        assert.match(embedJson.footer?.text || "", /กำลังออนไลน์อยู่ทั้งหมด/);
+        assert.doesNotMatch(embedJson.footer?.text || "", /กำลังออนไลน์อยู่ทั้งหมด/);
     } finally {
         commands.getPanelMessages().delete(guildId);
         sessionManager.savePanelState = originalSave;
