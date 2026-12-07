@@ -369,6 +369,7 @@ describe('processIP factual network findings', () => {
 // External IP lookup config
 // ---------------------------------------------------------------------------
 describe('IP lookup config', () => {
+    const oldFetch = global.fetch;
     const oldEnabled = process.env.IP_LOOKUP_ENABLED;
     const oldBaseUrl = process.env.IP_LOOKUP_API_BASE_URL;
     const oldFallbackEnabled = process.env.IP_LOOKUP_FALLBACK_ENABLED;
@@ -376,6 +377,9 @@ describe('IP lookup config', () => {
     const oldMaxmindLicenseKey = process.env.MAXMIND_LICENSE_KEY;
 
     afterEach(() => {
+        global.fetch = oldFetch;
+        _test.resetLookupState();
+
         if (oldEnabled === undefined) delete process.env.IP_LOOKUP_ENABLED;
         else process.env.IP_LOOKUP_ENABLED = oldEnabled;
 
@@ -682,5 +686,178 @@ describe('normalizeIP regression cases', () => {
         const result = normalizeIP(2130706433); // 127.0.0.1 as integer
         // Result should be the string representation, not a valid IP format
         expect(typeof result).toBe('string');
+    });
+
+    test('lookupIP joins an active in-flight half-open probe before checking circuit admission', async () => {
+        const ipUtils = require('../discord/verification/utils/ipUtils');
+        const origFetch = global.fetch;
+        const origEnabled = process.env.IP_LOOKUP_ENABLED;
+        const origBaseUrl = process.env.IP_LOOKUP_API_BASE_URL;
+        const origFallbackEnabled = process.env.IP_LOOKUP_FALLBACK_ENABLED;
+        const origConsensusEnabled = process.env.IP_LOOKUP_CONSENSUS_ENABLED;
+        const origMaxmindAccountId = process.env.MAXMIND_ACCOUNT_ID;
+        const origMaxmindLicenseKey = process.env.MAXMIND_LICENSE_KEY;
+        const releases = [];
+        let fetchCalls = 0;
+
+        process.env.IP_LOOKUP_ENABLED = 'true';
+        delete process.env.IP_LOOKUP_API_BASE_URL;
+        process.env.IP_LOOKUP_FALLBACK_ENABLED = 'true';
+        process.env.IP_LOOKUP_CONSENSUS_ENABLED = 'true';
+        delete process.env.MAXMIND_ACCOUNT_ID;
+        delete process.env.MAXMIND_LICENSE_KEY;
+        _test.resetLookupState({
+            failures: 10,
+            openUntil: Date.now() - 1000,
+            halfOpenProbeInFlight: false
+        });
+
+        global.fetch = (url) => {
+            fetchCalls += 1;
+            return new Promise((resolve) => {
+                releases.push(() => {
+                    const isIpapiCo = String(url).includes('ipapi.co');
+                    const payload = isIpapiCo
+                        ? {
+                            ip: '1.1.1.1',
+                            country_name: 'Australia',
+                            country_code: 'AU',
+                            city: 'Sydney',
+                            latitude: -33.86,
+                            longitude: 151.2,
+                            org: 'Cloudflare',
+                            asn: 'AS13335'
+                        }
+                        : {
+                            ip: '1.1.1.1',
+                            location: { country_code: 'AU', city: 'Sydney', latitude: -33.86, longitude: 151.2 },
+                            asn: { org: 'Cloudflare', asn: 13335 }
+                        };
+                    resolve({
+                        ok: true,
+                        status: 200,
+                        text: async () => JSON.stringify(payload)
+                    });
+                });
+            });
+        };
+
+        try {
+            const p1 = ipUtils.lookupIP('1.1.1.1');
+            const p2 = ipUtils.lookupIP('1.1.1.1');
+            await new Promise((r) => setTimeout(r, 20));
+            releases.splice(0).forEach((release) => release());
+            const [r1, r2] = await Promise.all([p1, p2]);
+            expect(r1.status).toBe('success');
+            expect(r2.status).toBe('success');
+            expect(fetchCalls).toBeLessThanOrEqual(2); // single shared lookup across both callers
+        } finally {
+            global.fetch = origFetch;
+            if (origEnabled === undefined) delete process.env.IP_LOOKUP_ENABLED;
+            else process.env.IP_LOOKUP_ENABLED = origEnabled;
+            if (origBaseUrl === undefined) delete process.env.IP_LOOKUP_API_BASE_URL;
+            else process.env.IP_LOOKUP_API_BASE_URL = origBaseUrl;
+            if (origFallbackEnabled === undefined) delete process.env.IP_LOOKUP_FALLBACK_ENABLED;
+            else process.env.IP_LOOKUP_FALLBACK_ENABLED = origFallbackEnabled;
+            if (origConsensusEnabled === undefined) delete process.env.IP_LOOKUP_CONSENSUS_ENABLED;
+            else process.env.IP_LOOKUP_CONSENSUS_ENABLED = origConsensusEnabled;
+            if (origMaxmindAccountId === undefined) delete process.env.MAXMIND_ACCOUNT_ID;
+            else process.env.MAXMIND_ACCOUNT_ID = origMaxmindAccountId;
+            if (origMaxmindLicenseKey === undefined) delete process.env.MAXMIND_LICENSE_KEY;
+            else process.env.MAXMIND_LICENSE_KEY = origMaxmindLicenseKey;
+            _test.resetLookupState();
+        }
+    });
+
+    test('late ordinary failure cannot clear another active half-open probe', async () => {
+        const ipUtils = require('../discord/verification/utils/ipUtils');
+        const { _test } = ipUtils;
+        const origFetch = global.fetch;
+        const origEnabled = process.env.IP_LOOKUP_ENABLED;
+        const origBaseUrl = process.env.IP_LOOKUP_API_BASE_URL;
+        const origFallbackEnabled = process.env.IP_LOOKUP_FALLBACK_ENABLED;
+        const origConsensusEnabled = process.env.IP_LOOKUP_CONSENSUS_ENABLED;
+        const origMaxmindAccountId = process.env.MAXMIND_ACCOUNT_ID;
+        const origMaxmindLicenseKey = process.env.MAXMIND_LICENSE_KEY;
+
+        process.env.IP_LOOKUP_ENABLED = 'true';
+        delete process.env.IP_LOOKUP_API_BASE_URL;
+        process.env.IP_LOOKUP_FALLBACK_ENABLED = 'false';
+        process.env.IP_LOOKUP_CONSENSUS_ENABLED = 'false';
+        delete process.env.MAXMIND_ACCOUNT_ID;
+        delete process.env.MAXMIND_LICENSE_KEY;
+        _test.resetLookupState();
+
+        let rejectOrdinary;
+        let ordinaryFailed = false;
+        let resolveProbe;
+        let fetchCount = 0;
+
+        global.fetch = (url) => {
+            fetchCount += 1;
+            const target = String(url);
+            if (target.includes('8.8.8.8')) {
+                if (ordinaryFailed) {
+                    return Promise.reject(new Error('late_ordinary_failure'));
+                }
+                return new Promise((_, reject) => { rejectOrdinary = reject; });
+            }
+            return new Promise((resolve) => { resolveProbe = resolve; });
+        };
+
+        try {
+            // 1. Start ordinary lookup on closed circuit
+            const ordinaryPromise = ipUtils.lookupIP('8.8.8.8').catch((e) => e);
+            await new Promise((r) => setTimeout(r, 15));
+
+            // 2. Open and expire circuit while preserving ordinary in-flight request, then start probe P
+            _test.resetLookupState({
+                failures: 10,
+                openUntil: Date.now() - 50,
+                halfOpenProbeInFlight: false,
+                clearInFlight: false
+            });
+            const probePromise = ipUtils.lookupIP('1.1.1.1');
+            await new Promise((r) => setTimeout(r, 15));
+
+            // 3. Ordinary lookup fails late while probe P is still in flight
+            ordinaryFailed = true;
+            rejectOrdinary(new Error('late_ordinary_failure'));
+            await ordinaryPromise;
+            const callsAfterOrdinary = fetchCount;
+
+            // 4. Subsequent lookup must STILL see circuit open / probe in flight and not start probe Q
+            const blockedDuringProbe = await ipUtils.lookupIP('9.9.9.9');
+            expect(blockedDuringProbe.provider).toBe('circuit_breaker');
+            expect(blockedDuringProbe.status).toBe('lookup_failed');
+            expect(fetchCount).toBe(callsAfterOrdinary);
+
+            resolveProbe({
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({
+                    ip: '1.1.1.1',
+                    location: { country_code: 'AU' },
+                    asn: { org: 'Cloudflare', asn: 13335 }
+                })
+            });
+            const probeResult = await probePromise;
+            expect(probeResult.status).toBe('success');
+        } finally {
+            global.fetch = origFetch;
+            if (origEnabled === undefined) delete process.env.IP_LOOKUP_ENABLED;
+            else process.env.IP_LOOKUP_ENABLED = origEnabled;
+            if (origBaseUrl === undefined) delete process.env.IP_LOOKUP_API_BASE_URL;
+            else process.env.IP_LOOKUP_API_BASE_URL = origBaseUrl;
+            if (origFallbackEnabled === undefined) delete process.env.IP_LOOKUP_FALLBACK_ENABLED;
+            else process.env.IP_LOOKUP_FALLBACK_ENABLED = origFallbackEnabled;
+            if (origConsensusEnabled === undefined) delete process.env.IP_LOOKUP_CONSENSUS_ENABLED;
+            else process.env.IP_LOOKUP_CONSENSUS_ENABLED = origConsensusEnabled;
+            if (origMaxmindAccountId === undefined) delete process.env.MAXMIND_ACCOUNT_ID;
+            else process.env.MAXMIND_ACCOUNT_ID = origMaxmindAccountId;
+            if (origMaxmindLicenseKey === undefined) delete process.env.MAXMIND_LICENSE_KEY;
+            else process.env.MAXMIND_LICENSE_KEY = origMaxmindLicenseKey;
+            _test.resetLookupState();
+        }
     });
 });

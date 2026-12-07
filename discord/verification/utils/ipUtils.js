@@ -28,9 +28,12 @@ const DEFAULT_IP_LOOKUP_API_BASE_URL = 'https://api.ipapi.is';
 const DEFAULT_IP_LOOKUP_FALLBACK_URL = 'https://ipapi.co/{ip}/json/';
 const DEFAULT_IP_LOOKUP_HOSTS = Object.freeze(['api.ipapi.is', 'ipapi.co', 'geoip.maxmind.com']);
 const lookupCache = new Map();
+const inFlightLookups = new Map();
 const lookupCircuit = {
     failures: 0,
     openUntil: 0,
+    halfOpenProbeInFlight: false,
+    halfOpenProbeOwner: null,
     lastError: null
 };
 
@@ -1189,19 +1192,39 @@ function makeLookupCircuitOpenInfo(ip) {
 }
 
 function isLookupCircuitOpen(now = Date.now()) {
-    return lookupCircuit.openUntil > now;
+    if (lookupCircuit.openUntil <= 0) return false;
+    if (lookupCircuit.openUntil > now) return true;
+    return lookupCircuit.halfOpenProbeInFlight === true;
 }
 
 function recordLookupSuccess() {
     lookupCircuit.failures = 0;
     lookupCircuit.openUntil = 0;
+    lookupCircuit.halfOpenProbeInFlight = false;
+    lookupCircuit.halfOpenProbeOwner = null;
     lookupCircuit.lastError = null;
 }
 
-function recordLookupFailure(err) {
-    lookupCircuit.failures += 1;
-    lookupCircuit.lastError = String(err?.message || err?.name || 'lookup_failed').slice(0, 200);
+function resetLookupState({
+    failures = 0, openUntil = 0, halfOpenProbeInFlight = false,
+    halfOpenProbeOwner = null, lastError = null, clearCache = true, clearInFlight = true
+} = {}) {
+    Object.assign(lookupCircuit, { failures, openUntil, halfOpenProbeInFlight, halfOpenProbeOwner, lastError });
+    if (clearCache) lookupCache.clear();
+    if (clearInFlight) inFlightLookups.clear();
+}
 
+function recordLookupFailure(err, options = {}) {
+    const probeOwner = options?.probeOwner || null;
+    if (lookupCircuit.halfOpenProbeInFlight && lookupCircuit.halfOpenProbeOwner && probeOwner !== lookupCircuit.halfOpenProbeOwner) {
+        return;
+    }
+    lookupCircuit.failures += 1;
+    if (!lookupCircuit.halfOpenProbeOwner || probeOwner === lookupCircuit.halfOpenProbeOwner) {
+        lookupCircuit.halfOpenProbeInFlight = false;
+        lookupCircuit.halfOpenProbeOwner = null;
+    }
+    lookupCircuit.lastError = String(err?.message || err?.name || 'lookup_failed').slice(0, 200);
     if (lookupCircuit.failures >= IP_LOOKUP_CIRCUIT_FAIL_THRESHOLD) {
         lookupCircuit.openUntil = Date.now() + IP_LOOKUP_CIRCUIT_OPEN_MS;
     }
@@ -1291,6 +1314,10 @@ function getCachedLookup(ip) {
         return null;
     }
 
+    // Refresh insertion order for true LRU eviction
+    lookupCache.delete(key);
+    lookupCache.set(key, cached);
+
     return {
         ...cached.value,
         fromCache: true
@@ -1379,21 +1406,46 @@ async function lookupIP(ip) {
         return makeLookupDisabledInfo(ip);
     }
 
+    const cacheKey = getCacheKey(ip);
+    const existingInFlight = inFlightLookups.get(cacheKey);
+    if (existingInFlight) {
+        return existingInFlight;
+    }
+
     if (isLookupCircuitOpen()) {
         return makeLookupCircuitOpenInfo(ip);
     }
 
-    let lookup;
-    try {
-        lookup = await lookupAcrossProviders(ip);
-        recordLookupSuccess();
-    } catch (err) {
-        recordLookupFailure(err);
-        throw err;
+    const isHalfOpenProbe = lookupCircuit.openUntil > 0 && lookupCircuit.openUntil <= Date.now();
+    const probeOwner = isHalfOpenProbe ? Symbol("ip_lookup_probe") : null;
+    if (isHalfOpenProbe) {
+        lookupCircuit.halfOpenProbeInFlight = true;
+        lookupCircuit.halfOpenProbeOwner = probeOwner;
     }
 
-    setCachedLookup(ip, lookup);
-    return lookup;
+    const lookupPromise = (async () => {
+        let lookup;
+        try {
+            lookup = await lookupAcrossProviders(ip);
+            recordLookupSuccess();
+        } catch (err) {
+            recordLookupFailure(err, { probeOwner });
+            throw err;
+        }
+        setCachedLookup(ip, lookup);
+        return lookup;
+    })().finally(() => {
+        if (inFlightLookups.get(cacheKey) === lookupPromise) {
+            inFlightLookups.delete(cacheKey);
+        }
+        if (isHalfOpenProbe && lookupCircuit.halfOpenProbeOwner === probeOwner) {
+            lookupCircuit.halfOpenProbeInFlight = false;
+            lookupCircuit.halfOpenProbeOwner = null;
+        }
+    });
+
+    inFlightLookups.set(cacheKey, lookupPromise);
+    return lookupPromise;
 }
 
 function includesNetworkKeyword(...values) {
@@ -1763,6 +1815,7 @@ module.exports = {
         sanitizedLookupMessage,
         resolveResponseMaxBytes,
         readLimitedResponseText,
+        resetLookupState,
         makeUnknownIpInfo,
         normalizeIpapiIsResponse,
         normalizeIpapiCoResponse,

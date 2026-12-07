@@ -31,6 +31,7 @@ const DEFAULT_CONFIG = {
     linkFilter: {
         enabled: false,
         blockInvites: true,
+        blockAllLinks: false,
         allowedDomains: []
     }
 };
@@ -99,6 +100,7 @@ function normalizeProtectionConfig(value = {}) {
         linkFilter: {
             enabled: booleanValue(merged.linkFilter?.enabled, DEFAULT_CONFIG.linkFilter.enabled),
             blockInvites: booleanValue(merged.linkFilter?.blockInvites, DEFAULT_CONFIG.linkFilter.blockInvites),
+            blockAllLinks: booleanValue(merged.linkFilter?.blockAllLinks, DEFAULT_CONFIG.linkFilter.blockAllLinks),
             allowedDomains: normalizeAllowedDomains(merged.linkFilter?.allowedDomains)
         }
     };
@@ -185,6 +187,106 @@ function checkAntiSpam(member, msgHistory, protConfig) {
 }
 
 const INVITE_REGEX = /discord(?:app)?\.(?:com\/invite|gg)\/[a-z0-9-]+/i;
+const DISCORD_MENTION_OR_EMOJI_RE = /^<(?:@!?|@&|#|a?:\w+:)\d+>$/;
+const VALID_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/i;
+const COMMON_FILENAME_EXTENSIONS = new Set([
+    "json", "pdf", "txt", "md", "js", "ts", "jsx", "tsx", "mjs", "cjs",
+    "css", "scss", "html", "htm", "xml", "yaml", "yml", "toml", "ini", "env",
+    "log", "csv", "tsv", "sql", "sqlite", "sqlite3", "db", "bak", "tmp", "lock",
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp",
+    "mp3", "mp4", "mov", "avi", "mkv", "wav", "ogg", "webm",
+    "zip", "rar", "7z", "tar", "gz", "exe", "msi", "dmg", "apk", "iso", "bin",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "py", "rb", "go", "rs", "java", "class", "jar", "c", "cpp", "h", "hpp",
+    "cs", "php", "sh", "bat", "ps1", "dll", "so", "dylib", "local", "internal"
+]);
+const TRAILING_PUNCTUATION_CHARS = new Set([")", "]", ">", "\"", "'", ".", ",", ";", "!", "?"]);
+const LEADING_WRAPPER_CHARS = new Set(["<", "(", "[", "\"", "'"]);
+
+function trimTrailingUrlPunctuation(value) {
+    const text = String(value || "");
+    let end = text.length;
+    while (end > 0 && TRAILING_PUNCTUATION_CHARS.has(text.charAt(end - 1))) {
+        end--;
+    }
+    return text.slice(0, end);
+}
+
+function trimTokenWrappers(value) {
+    const text = String(value || "");
+    let start = 0;
+    let end = text.length;
+    while (start < end && LEADING_WRAPPER_CHARS.has(text.charAt(start))) {
+        start++;
+    }
+    while (end > start && TRAILING_PUNCTUATION_CHARS.has(text.charAt(end - 1))) {
+        end--;
+    }
+    return text.slice(start, end);
+}
+
+function parseUrlHostname(rawUrl) {
+    try {
+        return new URL(rawUrl).hostname.toLowerCase();
+    } catch {
+        const trimmed = trimTrailingUrlPunctuation(rawUrl);
+        if (!trimmed || trimmed === rawUrl) return null;
+        try {
+            return new URL(trimmed).hostname.toLowerCase();
+        } catch {
+            return null;
+        }
+    }
+}
+
+function parseBareDomainToken(rawToken) {
+    if (!rawToken || DISCORD_MENTION_OR_EMOJI_RE.test(rawToken)) return null;
+    const cleaned = trimTokenWrappers(rawToken);
+    if (!cleaned || cleaned.length > 2048) return null;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) return null;
+
+    const pathSepIdx = cleaned.search(/[/?#]/);
+    const hostPort = pathSepIdx === -1 ? cleaned : cleaned.slice(0, pathSepIdx);
+    if (!hostPort || hostPort.includes("@")) return null;
+
+    let hostOnly = hostPort;
+    const colonIdx = hostPort.indexOf(":");
+    if (colonIdx !== -1) {
+        const portPart = hostPort.slice(colonIdx + 1);
+        if (!/^\d{1,5}$/.test(portPart)) return null;
+        const portNum = Number(portPart);
+        if (portNum < 1 || portNum > 65535) return null;
+        hostOnly = hostPort.slice(0, colonIdx);
+    }
+
+    const hostname = normalizeDomain(hostOnly);
+    if (!hostname) return null;
+    const tld = hostname.slice(hostname.lastIndexOf(".") + 1).toLowerCase();
+    if (!VALID_TLD_RE.test(tld) || COMMON_FILENAME_EXTENSIONS.has(tld)) return null;
+    return { candidate: cleaned, hostname };
+}
+
+function extractLinkCandidates(content, { includeBareDomains = false } = {}) {
+    const candidates = [];
+    const seen = new Set();
+    const schemeMatches = content.match(/https?:\/\/[^\s<>]+/gi) || [];
+    for (const rawUrl of schemeMatches) {
+        const hostname = parseUrlHostname(rawUrl);
+        if (!hostname || seen.has(rawUrl)) continue;
+        seen.add(rawUrl);
+        candidates.push({ raw: rawUrl, hostname });
+    }
+
+    if (!includeBareDomains) return candidates;
+
+    for (const token of content.split(/\s+/)) {
+        const parsed = parseBareDomainToken(token);
+        if (!parsed || seen.has(parsed.candidate)) continue;
+        seen.add(parsed.candidate);
+        candidates.push({ raw: parsed.candidate, hostname: parsed.hostname });
+    }
+    return candidates;
+}
 
 function checkLinkFilter(message, protConfig) {
     const v = protConfig?.linkFilter;
@@ -199,16 +301,13 @@ function checkLinkFilter(message, protConfig) {
             evidence: [`Channel: ${message.channel?.id}`, `User: ${message.author?.tag || message.author?.id}`]
         };
     }
-    const urlMatches = content.match(/https?:\/\/[^\s]+/gi) || [];
-    const blocked = urlMatches.filter(url => {
-        try {
-            const hostname = new URL(url).hostname.toLowerCase();
-            if (!v.allowedDomains?.length) return false;
+    const candidates = extractLinkCandidates(content, { includeBareDomains: v.blockAllLinks === true });
+    const blocked = candidates
+        .filter(({ hostname }) => {
+            if (!v.allowedDomains?.length) return v.blockAllLinks === true;
             return !v.allowedDomains.some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
-        } catch {
-            return false;
-        }
-    });
+        })
+        .map(({ raw }) => raw);
     if (blocked.length > 0) {
         return {
             shouldDelete: true,

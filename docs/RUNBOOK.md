@@ -103,7 +103,7 @@ voice, slash-command, and verification readiness.
 
 ## Voice Admin staging validation
 
-Use an isolated MongoDB database and a small Discord test guild. Do not use a
+Use an isolated staging SQLite/MongoDB state and a small Discord test guild. Do not use a
 production member list for this validation.
 
 1. Apply Mute and Deafen locks from the Voice Admin panel, then inspect the
@@ -240,7 +240,7 @@ being false.
 
 ### Webhook Log Verify Operations & Troubleshooting
 
-The server verification log delivery subsystem sends 2-embed verification records to a configured Discord webhook URL.
+The server verification log delivery subsystem sends single-embed verification records (split automatically when exceeding Discord embed/character limits) to a configured Discord webhook URL.
 
 1. **Setup & URL Validation:**
    - On the Guild Dashboard, navigate to the **ส่งบันทึก Webhook** tab.
@@ -256,7 +256,7 @@ The server verification log delivery subsystem sends 2-embed verification record
 
 3. **Rate Limits & Delivery Safety:**
    - Discord webhook rate limits (429 Too Many Requests) trigger automatic exponential backoff in the SQLite delivery worker without dropping events.
-   - Webhook payloads exceeding Discord's 6,000 character limit split automatically into sequenced messages.
+   - Discord webhook payloads exceeding 25 fields or `MAX_EMBED_CHARS` (5,800 chars, up to 10 embeds/message) split automatically into sequenced continuation embeds/messages without dropping data.
    - If a webhook returns `404 Not Found` (deleted webhook) or `401 Unauthorized` (invalid token), the delivery job fails closed and status is updated to `error`. Re-enter a valid webhook URL to resume.
 
 ## Validation before release

@@ -3851,6 +3851,7 @@ test("Join Campaign: Worker coordinates Bot REST 429 backoff and quarantine with
 
         let attempts = 0;
         let sawSharedBackoff = false;
+        let observedTokenType = "unknown";
         const rateLimitEvents = [];
         coordinator.on("token:rate_limited", (evt) => rateLimitEvents.push(evt));
 
@@ -3861,6 +3862,7 @@ test("Join Campaign: Worker coordinates Bot REST 429 backoff and quarantine with
         const mockDiscord429 = {
             getBotToken: () => botToken,
             addMemberToGuild: async () => {
+                observedTokenType = coordinator.getTokenType(botToken);
                 attempts++;
                 if (attempts === 1) {
                     sawSharedBackoff = Date.now() - startAt >= 280;
@@ -3899,7 +3901,7 @@ test("Join Campaign: Worker coordinates Bot REST 429 backoff and quarantine with
         const done1 = repo.findJobById(job1.id);
         assert.equal(done1.status, "COMPLETED");
         assert.equal(sawSharedBackoff, true, "Worker must honor pre-existing tokenCoordinator backoff");
-        assert.equal(coordinator.getTokenType(botToken), "bot");
+        assert.equal(observedTokenType, "bot");
         assert.equal(coordinator.hasActivity(botToken, "joinCampaign"), false, "Activity must be released on completion");
         assert.ok(rateLimitEvents.some(e => e.subsystem === "joinCampaign" && e.reason === "429_global_rate_limit"));
 

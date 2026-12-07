@@ -4,8 +4,25 @@ const crypto = require('node:crypto');
 const {
     Client,
     GatewayIntentBits,
+    Options,
     WebhookClient
 } = require('discord.js');
+
+function createSecondaryClientOptions(intents) {
+    return {
+        intents,
+        makeCache: Options.cacheWithLimits({
+            ...Options.DefaultMakeCacheSettings,
+            MessageManager: 0,
+            ReactionManager: 0,
+            PresenceManager: 0,
+            GuildScheduledEventManager: 0,
+            StageInstanceManager: 0,
+            GuildEmojiManager: 0,
+            GuildStickerManager: 0
+        })
+    };
+}
 const { MessageEmbed } = require('../core/discordBuilders');
 const { delay, withTimeoutReject } = require('../core/timers');
 const { isDiscordSnowflake } = require('../core/snowflakes');
@@ -116,7 +133,7 @@ function buildMemberLogEmbed({
 
     const userTag = member.user?.tag || member.user?.username || member.id;
     const avatarUrl = typeof member.user?.displayAvatarURL === 'function'
-        ? member.user.displayAvatarURL({ dynamic: true, size: 256 })
+        ? member.user.displayAvatarURL({ forceStatic: false, size: 256 })
         : null;
 
     const embed = new MessageEmbed()
@@ -372,12 +389,10 @@ async function validateSecondaryBot(token, guildId, options = {}) {
     }
 
     const ClientClass = options.ClientClass || Client;
-    const tempClient = new ClientClass({
-        intents: [
-            GatewayIntentBits.Guilds,
-            GatewayIntentBits.GuildMembers
-        ]
-    });
+    const tempClient = new ClientClass(createSecondaryClientOptions([
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMembers
+    ]));
 
     try {
         await withTimeoutReject(
@@ -419,7 +434,7 @@ async function validateSecondaryBot(token, guildId, options = {}) {
             id: tempClient.user?.id || '',
             tag: tempClient.user?.tag || tempClient.user?.username || '',
             avatarUrl: typeof tempClient.user?.displayAvatarURL === 'function'
-                ? tempClient.user.displayAvatarURL({ dynamic: true, size: 256 })
+                ? tempClient.user.displayAvatarURL({ forceStatic: false, size: 256 })
                 : null
         };
 
@@ -437,7 +452,7 @@ async function validateSecondaryBot(token, guildId, options = {}) {
         const guildInfo = {
             id: guild.id,
             name: guild.name,
-            iconUrl: typeof guild.iconURL === 'function' ? guild.iconURL({ dynamic: true, size: 256 }) : null
+            iconUrl: typeof guild.iconURL === 'function' ? guild.iconURL({ forceStatic: false, size: 256 }) : null
         };
 
         return {
@@ -510,7 +525,7 @@ async function runBroadcastJobLoop({
         const guildInfo = {
             id: guild.id,
             name: guild.name,
-            iconUrl: typeof guild.iconURL === 'function' ? guild.iconURL({ dynamic: true, size: 256 }) : null
+            iconUrl: typeof guild.iconURL === 'function' ? guild.iconURL({ forceStatic: false, size: 256 }) : null
         };
 
         const memberCollection = await guild.members.fetch();
@@ -597,13 +612,11 @@ async function startBroadcastJob({
         return { ok: false, error: 'ลิงก์ Webhook URL ไม่ถูกต้องตามรูปแบบ Discord Webhook' };
     }
 
-    const broadcastClient = new ClientClass({
-        intents: [
-            GatewayIntentBits.Guilds,
-            GatewayIntentBits.GuildMembers,
-            GatewayIntentBits.DirectMessages
-        ]
-    });
+    const broadcastClient = new ClientClass(createSecondaryClientOptions([
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.DirectMessages
+    ]));
 
     let webhookClient = null;
     try {

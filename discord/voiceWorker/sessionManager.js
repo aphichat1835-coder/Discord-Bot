@@ -20,7 +20,8 @@ const webhooks = require("../core/webhooks");
 // ════════════════════════════════════════════════════════════════════════════
 const sessions = new Map();
 const reconnectTracking = new Map();
-const sessionLocks = new Set();
+const sessionLocks = new Map();
+const DEFAULT_LOCK_OWNER = Symbol("generic_session_lock");
 const settingsCache = new Map();
 const RETIRED_ENTERPRISE_AUDIT_SETTINGS = /^(?:audit_|logChannelMapExtra_)/;
 const INTERNAL_EVENT_SETTINGS = /^internal_event_/;
@@ -911,29 +912,6 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
     const tokenHash = hashToken(token);
     const legacyTail = String(token || "").slice(-8);
     const sessionId = buildVoiceSessionId(tokenHash, serverId, ownerId);
-
-    for (const [oldId, oldSession] of Array.from(sessions)) {
-        if (
-            isSameTokenGuildSession(oldSession, tokenHash, serverId) &&
-            oldSession.state === "failed" &&
-            oldSession.stoppedReason === "max_reconnect_attempts"
-        ) {
-            await deleteSession(oldId);
-        }
-    }
-
-    /*
-     * Defensive invariant:
-     * - ensureVoiceSession serializes same token + guild and removes the previous item first.
-     * - Reaching this block means a caller bypassed that replacement flow or a stale race remains.
-     * - Same token + different guild and different token + same guild/channel remain allowed.
-     */
-    const existingSameGuild = findActiveVoiceSessionByTokenGuild(tokenHash, serverId);
-    if (existingSameGuild) {
-        console.log(`[SESSION] ⚠️ Blocked duplicate token/guild voice session: ${sanitizeLogText(getSafeSessionId(existingSameGuild.id))}`);
-        throw new Error("ALREADY_ACTIVE_IN_GUILD");
-    }
-
     const configuredMaxSessions = readFiniteInteger(
         await getSetting("maxSessions", config.limits.maxSessions),
         {
@@ -942,83 +920,122 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
             max: 1000
         }
     );
-    const activeSessionCount = Array.from(sessions.values()).filter(isSessionRunnable).length;
-    if (activeSessionCount >= configuredMaxSessions) {
-        console.log(`[SESSION] ⛔ System limit reached for owner=${sanitizeLogText(ownerId || "unknown")}`);
-        webhooks.sendWebhookEvent({
-            target: "ALERT",
-            severity: "WARNING",
-            category: "VOICE",
-            code: "voice.capacity_reached",
-            state: "OPEN",
-            title: "เปิด Voice Session เต็มโควตาแล้ว",
-            description: `ใช้งานครบ ${activeSessionCount}/${configuredMaxSessions} เซสชันแล้ว ไม่สามารถเปิดเพิ่มได้`,
-            context: {
-                "ใช้งานอยู่": `${activeSessionCount}/${configuredMaxSessions}`,
-                "ผู้ขอ": sanitizeLogText(ownerId || "unknown")
-            },
-            dedupeKey: "voice-capacity-reached",
-            dedupeMs: 5 * 60 * 1000
-        }).catch(() => {});
-        throw new Error("SYSTEM_LIMIT");
+
+    const staleFailedIds = [];
+    for (const [oldId, oldSession] of Array.from(sessions)) {
+        if (
+            isSameTokenGuildSession(oldSession, tokenHash, serverId) &&
+            oldSession.state === "failed" &&
+            oldSession.stoppedReason === "max_reconnect_attempts"
+        ) {
+            staleFailedIds.push(oldId);
+        }
+    }
+    for (const oldId of staleFailedIds) {
+        const oldSession = sessions.get(oldId);
+        if (
+            oldSession &&
+            isSameTokenGuildSession(oldSession, tokenHash, serverId) &&
+            oldSession.state === "failed" &&
+            oldSession.stoppedReason === "max_reconnect_attempts"
+        ) {
+            await deleteSession(oldId);
+        }
     }
 
-    const encryptedToken = encryptToken(token);
-    if (!encryptedToken) {
-        throw new Error("TOKEN_ENCRYPTION_FAILED");
-    }
-
-    const now = Date.now();
-    const lifecycleGeneration = crypto.randomUUID();
-
-    const sessionData = {
-        sessionId,
-        token: encryptedToken,
-
-        serverId,
-        voiceId,
-        serverName,
-        voiceName: null,
-        guildIcon: null,
+    const sessionData = (() => {
 
         /*
-         * Kept only for compatibility with old records/tools.
-         * Do not show this in status or DM.
+         * Defensive invariant:
+         * - ensureVoiceSession serializes same token + guild and removes the previous item first.
+         * - Reaching this block means a caller bypassed that replacement flow or a stale race remains.
+         * - Same token + different guild and different token + same guild/channel remain allowed.
          */
-        tokenTail: legacyTail,
-        tokenHash,
+        const existingSameGuild = findActiveVoiceSessionByTokenGuild(tokenHash, serverId);
+        if (existingSameGuild) {
+            console.log(`[SESSION] ⚠️ Blocked duplicate token/guild voice session: ${sanitizeLogText(getSafeSessionId(existingSameGuild.id))}`);
+            throw new Error("ALREADY_ACTIVE_IN_GUILD");
+        }
 
-        ownerId,
-        ownerAvatar,
-        ownerTag,
+        const activeSessionCount = Array.from(sessions.values()).filter(isSessionRunnable).length;
+        if (activeSessionCount >= configuredMaxSessions) {
+            console.log(`[SESSION] ⛔ System limit reached for owner=${sanitizeLogText(ownerId || "unknown")}`);
+            webhooks.sendWebhookEvent({
+                target: "ALERT",
+                severity: "WARNING",
+                category: "VOICE",
+                code: "voice.capacity_reached",
+                state: "OPEN",
+                title: "เปิด Voice Session เต็มโควตาแล้ว",
+                description: `ใช้งานครบ ${activeSessionCount}/${configuredMaxSessions} เซสชันแล้ว ไม่สามารถเปิดเพิ่มได้`,
+                context: {
+                    "ใช้งานอยู่": `${activeSessionCount}/${configuredMaxSessions}`,
+                    "ผู้ขอ": sanitizeLogText(ownerId || "unknown")
+                },
+                dedupeKey: "voice-capacity-reached",
+                dedupeMs: 5 * 60 * 1000
+            }).catch(() => {});
+            throw new Error("SYSTEM_LIMIT");
+        }
 
-        accountId: null,
-        accountUsername: null,
-        accountGlobalName: null,
-        accountTag: null,
-        accountAvatar: null,
+        const encryptedToken = encryptToken(token);
+        if (!encryptedToken) {
+            throw new Error("TOKEN_ENCRYPTION_FAILED");
+        }
 
-        startedAt: now,
-        lastActivity: now,
-        voiceReadyAt: null,
-        lifecycleGeneration,
-        reconnectCount: 0,
-        tokenInvalid: false,
-        recoveryState: null,
-        notificationState: null,
-        state: "active",
-        stoppedAt: null,
-        stoppedReason: null,
-        stoppedBy: null,
-        lastStopError: null
-    };
+        const now = Date.now();
+        const lifecycleGeneration = crypto.randomUUID();
 
-    sessions.set(sessionId, {
-        ...sessionData,
-        connection: null,
-        reconnecting: false,
-        client: null
-    });
+        const nextSessionData = {
+            sessionId,
+            token: encryptedToken,
+
+            serverId,
+            voiceId,
+            serverName,
+            voiceName: null,
+            guildIcon: null,
+
+            /*
+             * Kept only for compatibility with old records/tools.
+             * Do not show this in status or DM.
+             */
+            tokenTail: legacyTail,
+            tokenHash,
+
+            ownerId,
+            ownerAvatar,
+            ownerTag,
+
+            accountId: null,
+            accountUsername: null,
+            accountGlobalName: null,
+            accountTag: null,
+            accountAvatar: null,
+
+            startedAt: now,
+            lastActivity: now,
+            voiceReadyAt: null,
+            lifecycleGeneration,
+            reconnectCount: 0,
+            tokenInvalid: false,
+            recoveryState: null,
+            notificationState: null,
+            state: "active",
+            stoppedAt: null,
+            stoppedReason: null,
+            stoppedBy: null,
+            lastStopError: null
+        };
+
+        sessions.set(sessionId, {
+            ...nextSessionData,
+            connection: null,
+            reconnecting: false,
+            client: null
+        });
+        return nextSessionData;
+    })();
 
     console.log(`[SESSION] ✅ Voice session created: ${sanitizeLogText(getSafeSessionId(sessionId))} guild=${sanitizeLogText(serverId)} owner=${sanitizeLogText(ownerId || "unknown")}`);
     systemMetrics.increment("requests");
@@ -1444,14 +1461,21 @@ async function pauseSession(sessionId) {
 // ════════════════════════════════════════════════════════════════════════════
 //  🛡️ REGION 9: RECONNECT TRACKING / LOCKS
 // ════════════════════════════════════════════════════════════════════════════
-function acquireSessionLock(sessionId) {
+function acquireSessionLock(sessionId, owner = DEFAULT_LOCK_OWNER, kind = typeof owner === "string" ? owner : "generic") {
     if (sessionLocks.has(sessionId)) return false;
-    sessionLocks.add(sessionId);
+    sessionLocks.set(sessionId, { owner, kind });
     return true;
 }
 
-function releaseSessionLock(sessionId) {
-    sessionLocks.delete(sessionId);
+function releaseSessionLock(sessionId, expectedOwner = null) {
+    if (expectedOwner != null) {
+        if (sessionLocks.get(sessionId)?.owner !== expectedOwner) return false;
+    }
+    return sessionLocks.delete(sessionId);
+}
+
+function getSessionLockOwner(sessionId) {
+    return sessionLocks.get(sessionId) || null;
 }
 
 function isSessionLocked(sessionId) {
@@ -2041,6 +2065,7 @@ module.exports = {
     // Reconnect / locks
     acquireSessionLock,
     releaseSessionLock,
+    getSessionLockOwner,
     isSessionLocked,
     getReconnectInfo,
     resetReconnectInfo,
@@ -2122,6 +2147,8 @@ module.exports = {
         numberEnv,
         setSettingCacheForTest: (key, value) => settingsCache.set(key, value),
         clearSettingCacheForTest: (key) => (key === undefined ? settingsCache.clear() : settingsCache.delete(key)),
-        resetDbAlertState: () => { lastConnectionLostAlertAt = 0; }
+        resetDbAlertState: () => { lastConnectionLostAlertAt = 0; },
+        setDbConnectedForTest: (v) => { dbConnected = Boolean(v); },
+        sessions
     }
 };

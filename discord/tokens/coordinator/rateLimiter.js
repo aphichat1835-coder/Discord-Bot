@@ -248,34 +248,52 @@ async function _acquireRateLimitSlot(coordinator, tokenHash, options = {}) {
     });
 }
 
-function _extractHeaderRetryAfter(err) {
-    const headerVal = err?.response?.headers?.get?.('retry-after') ||
-        err?.headers?.['retry-after'] ||
-        err?.headers?.['Retry-After'];
+function _readPlainOrHeadersMap(headers, name) {
+    if (typeof headers.get === 'function') {
+        return headers.get(name) ?? headers.get(name.toLowerCase());
+    }
+    const lowerTarget = String(name).toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+        if (String(key).toLowerCase() === lowerTarget) {
+            return value;
+        }
+    }
+    return undefined;
+}
+
+function _extractHeaderRetryAfter(err, maxSec = 60) {
+    const headers = err?.response?.headers || err?.headers;
+    if (!headers) return null;
+    const headerVal = _readPlainOrHeadersMap(headers, 'Retry-After')
+        ?? _readPlainOrHeadersMap(headers, 'X-RateLimit-Reset-After');
     if (headerVal === undefined || headerVal === null) {
         return null;
     }
     const parsed = Number.parseFloat(String(headerVal).trim());
-    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 60) : null;
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, maxSec) : null;
 }
 
 function _extractBodyRetryAfter(err) {
+    if (typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs) && err.retryAfterMs >= 0) {
+        return err.retryAfterMs / 1000;
+    }
     if (typeof err?.retryAfter === 'number' && Number.isFinite(err.retryAfter) && err.retryAfter >= 0) {
         return err.retryAfter / 1000;
     }
-    const rawSec = err?.retry_after ?? err?.rawError?.retry_after;
+    const rawSec = err?.retry_after ?? err?.data?.retry_after ?? err?.rawError?.retry_after;
     if (typeof rawSec === 'number' && Number.isFinite(rawSec) && rawSec >= 0) {
-        return rawSec >= 20 ? rawSec / 1000 : rawSec;
+        return rawSec > 100 ? rawSec / 1000 : rawSec;
     }
     return null;
 }
 
-function _parse429WaitMs(err) {
-    const headerWait = _extractHeaderRetryAfter(err);
+function _parse429WaitMs(err, { maxWaitMs = 60000 } = {}) {
+    const capMs = Number.isFinite(maxWaitMs) && maxWaitMs > 0 ? maxWaitMs : 60000;
+    const headerWait = _extractHeaderRetryAfter(err, Math.ceil(capMs / 1000));
     const bodyWait = headerWait === null ? _extractBodyRetryAfter(err) : null;
     const waitSec = headerWait ?? bodyWait ?? 2.5;
     const calculatedMs = Math.max(300, Math.ceil(waitSec * 1000) + 100);
-    return Math.min(calculatedMs, 60000);
+    return Math.min(calculatedMs, capMs);
 }
 
 function _is429Error(err) {

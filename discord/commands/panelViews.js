@@ -20,7 +20,7 @@ function getVoicePanelBannerPath() {
     }
 }
 
-function buildControlPanelEmbed(_total = null, { hasAttachment = Boolean(getVoicePanelBannerPath()) } = {}) {
+function buildControlPanelEmbed(total = null, { hasAttachment = Boolean(getVoicePanelBannerPath()) } = {}) {
     const primaryOwnerId = getPrimaryOwnerId();
     const embed = new MessageEmbed()
         .setColor(config.system.themeColors.primary)
@@ -91,15 +91,21 @@ function buildVoiceStatusEmbed(session, page, total) {
         );
 }
 
-function buildVoiceStatusControls(current, page) {
+function buildVoiceStatusControls(current, page, total = 2) {
     const isReady = current?.connection?.state?.status === "ready" && !current?.reconnecting;
+    const showPaging = Number(total) > 1;
 
-    const row = new MessageActionRow().addComponents(
-        new MessageButton()
-            .setCustomId(`${PREFIXES.STATUS_PAGE}${page - 1}`)
-            .setEmoji(config.emojis.page_prev)
-            .setStyle("SECONDARY"),
+    const row = new MessageActionRow();
+    if (showPaging) {
+        row.addComponents(
+            new MessageButton()
+                .setCustomId(`${PREFIXES.STATUS_PAGE}${page - 1}`)
+                .setEmoji(config.emojis.page_prev)
+                .setStyle("SECONDARY")
+        );
+    }
 
+    row.addComponents(
         new MessageButton()
             .setCustomId(`${PREFIXES.STATUS_STOP}${current.sessionId}`)
             .setLabel("หยุดออนตัวนี้")
@@ -117,12 +123,14 @@ function buildVoiceStatusControls(current, page) {
         );
     }
 
-    row.addComponents(
-        new MessageButton()
-            .setCustomId(`${PREFIXES.STATUS_PAGE}${page + 1}`)
-            .setEmoji(config.emojis.page_next)
-            .setStyle("SECONDARY")
-    );
+    if (showPaging) {
+        row.addComponents(
+            new MessageButton()
+                .setCustomId(`${PREFIXES.STATUS_PAGE}${page + 1}`)
+                .setEmoji(config.emojis.page_next)
+                .setStyle("SECONDARY")
+        );
+    }
 
     return row;
 }

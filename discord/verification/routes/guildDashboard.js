@@ -95,6 +95,52 @@ function serializeConfig(doc) {
 
 async function buildStats(guildId) {
     const filter = baseFilter(guildId);
+    const useSingleAggregate = typeof VerifyLog.aggregate === "function";
+
+    if (useSingleAggregate) {
+        const lookupFailedCond = { $in: ["$ipInfo.lookupStatus", ["lookup_failed", "ip_unknown"]] };
+        const reviewRequiredCond = {
+            $or: [
+                { $eq: ["$ipInfo.isVPN", true] },
+                { $eq: ["$ipInfo.isProxy", true] },
+                { $eq: ["$ipInfo.isTOR", true] },
+                lookupFailedCond
+            ]
+        };
+        const rows = await VerifyLog.aggregate([
+            { $match: filter },
+            {
+                $group: {
+                    _id: null,
+                    total: { $sum: 1 },
+                    success: { $sum: { $cond: [{ $eq: ["$result", "success"] }, 1, 0] } },
+                    blocked: { $sum: { $cond: [{ $eq: ["$result", "blocked"] }, 1, 0] } },
+                    failed: { $sum: { $cond: [{ $eq: ["$result", "failed"] }, 1, 0] } },
+                    reviewRequired: { $sum: { $cond: [reviewRequiredCond, 1, 0] } },
+                    vpn: { $sum: { $cond: [{ $eq: ["$ipInfo.isVPN", true] }, 1, 0] } },
+                    proxy: { $sum: { $cond: [{ $eq: ["$ipInfo.isProxy", true] }, 1, 0] } },
+                    tor: { $sum: { $cond: [{ $eq: ["$ipInfo.isTOR", true] }, 1, 0] } },
+                    lookupFailed: { $sum: { $cond: [lookupFailedCond, 1, 0] } }
+                }
+            }
+        ]);
+        const row = rows?.[0] || {};
+        const total = Number(row.total || 0);
+        const success = Number(row.success || 0);
+        return {
+            total,
+            success,
+            blocked: Number(row.blocked || 0),
+            failed: Number(row.failed || 0),
+            reviewRequired: Number(row.reviewRequired || 0),
+            vpn: Number(row.vpn || 0),
+            proxy: Number(row.proxy || 0),
+            tor: Number(row.tor || 0),
+            lookupFailed: Number(row.lookupFailed || 0),
+            successRate: total ? Math.round((success / total) * 100) : 0
+        };
+    }
+
     const reviewFilter = {
         ...filter,
         $or: [

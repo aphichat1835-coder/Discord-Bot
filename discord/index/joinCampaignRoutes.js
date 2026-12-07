@@ -56,6 +56,17 @@ function resolveJoinCampaignStartStatus(code) {
     }
 }
 
+function parseBoundedLimit(rawLimit, defaultLimit) {
+    if (rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === "") {
+        return defaultLimit;
+    }
+    const parsed = Number(rawLimit);
+    if (!Number.isFinite(parsed)) return defaultLimit;
+    const intVal = Math.trunc(parsed);
+    if (intVal <= 0) return parsed > 0 ? 1 : defaultLimit;
+    return Math.max(1, Math.min(100, intVal));
+}
+
 function registerJoinCampaignRoutes({ app, express, client, checkAuth }) {
     app.get("/api/join-campaign/targets", (req, res) => {
         if (!checkAuth(req, res)) return;
@@ -87,7 +98,7 @@ function registerJoinCampaignRoutes({ app, express, client, checkAuth }) {
     app.get("/api/join-campaign/history", (req, res) => {
         if (!checkAuth(req, res)) return;
         try {
-            const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 20));
+            const limit = parseBoundedLimit(req.query.limit, 20);
             const history = joinCampaign.listRecentCampaigns({ limit });
             res.json({ success: true, history });
         } catch (e) {
@@ -100,6 +111,19 @@ function registerJoinCampaignRoutes({ app, express, client, checkAuth }) {
         try {
             const metrics = joinCampaign.getCampaignMetrics();
             res.json({ success: true, metrics });
+        } catch (e) {
+            res.status(500).json({ success: false, error: e.message });
+        }
+    });
+
+    app.get("/api/join-campaign/snapshot", (req, res) => {
+        if (!checkAuth(req, res)) return;
+        try {
+            const limit = parseBoundedLimit(req.query.limit, 15);
+            const status = joinCampaign.getJoinCampaignStatus();
+            const history = joinCampaign.listRecentCampaigns({ limit });
+            const metrics = joinCampaign.getCampaignMetrics();
+            res.json({ success: true, status, history, metrics });
         } catch (e) {
             res.status(500).json({ success: false, error: e.message });
         }

@@ -92,8 +92,75 @@ test("protection config returns the exact normalized value that was persisted", 
         assert.equal(result.antiSpam.action, "ban");
         assert.equal(result.antiSpam.maxMessages, 9);
         assert.deepEqual(result.linkFilter.allowedDomains, ["shop.example.com"]);
+        assert.equal(result.linkFilter.blockAllLinks, false);
     } finally {
         sessionManager.getSetting = originalGetSetting;
         sessionManager.setSetting = originalSetSetting;
     }
+});
+
+test("protection config preserves linkFilter.blockAllLinks and checkLinkFilter enforces it", () => {
+    const normalized = protection.normalizeProtectionConfig({
+        linkFilter: { enabled: true, blockInvites: false, blockAllLinks: true, allowedDomains: [] }
+    });
+    assert.equal(normalized.linkFilter.blockAllLinks, true);
+
+    const blocked = protection.checkLinkFilter(
+        { content: "https://example.org/test", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+        normalized
+    );
+    assert.equal(blocked?.shouldDelete, true);
+    assert.equal(blocked?.trigger, "Link Filter Blocked Domain");
+
+    const disabledBlock = protection.normalizeProtectionConfig({
+        linkFilter: { enabled: true, blockInvites: false, allowedDomains: [] }
+    });
+    assert.equal(disabledBlock.linkFilter.blockAllLinks, false);
+    assert.equal(
+        protection.checkLinkFilter(
+            { content: "https://example.org/test", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+            disabledBlock
+        ),
+        null
+    );
+
+    const blockedAngleBracket = protection.checkLinkFilter(
+        { content: "check <https://example.com>", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+        normalized
+    );
+    assert.equal(blockedAngleBracket?.shouldDelete, true);
+    assert.deepEqual(blockedAngleBracket?.blocked, ["https://example.com"]);
+
+    const blockedBareDomain = protection.checkLinkFilter(
+        { content: "visit example.com or <sub.example.org/path>", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+        normalized
+    );
+    assert.equal(blockedBareDomain?.shouldDelete, true);
+    assert.deepEqual(blockedBareDomain?.blocked, ["example.com", "sub.example.org/path"]);
+
+    const allowlistConfig = protection.normalizeProtectionConfig({
+        linkFilter: { enabled: true, blockInvites: false, blockAllLinks: true, allowedDomains: ["allowed.com"] }
+    });
+    assert.equal(
+        protection.checkLinkFilter(
+            { content: "<https://allowed.com/ok> and allowed.com and version v1.2.3 <:ok_1:123456>", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+            allowlistConfig
+        ),
+        null
+    );
+
+    const wrappedUrlAndDomain = protection.checkLinkFilter(
+        { content: "see (https://evil.com))) and ((sub.evil.org...!", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+        normalized
+    );
+    assert.equal(wrappedUrlAndDomain?.shouldDelete, true);
+    assert.deepEqual(wrappedUrlAndDomain?.blocked, ["https://evil.com)))", "sub.evil.org"]);
+
+    assert.equal(
+        protection.checkLinkFilter(
+            { content: "edit config.json or report.pdf and README.md", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+            normalized
+        ),
+        null
+    );
 });

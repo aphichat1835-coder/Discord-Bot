@@ -5,7 +5,13 @@ const emoji = require("../ui/emojis");
 const { isOwner } = require("./commandHandler");
 const { getMode } = require("../modes/modeRegistry");
 const { buildBaseSetupModal, buildStartOptionsModal, CUSTOM_IDS } = require("../ui/modals");
-const { IDS: PANEL_IDS, buildLauncherPanelPayload, buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
+const {
+    IDS: PANEL_IDS,
+    buildLauncherPanelPayload,
+    buildPanelPayload,
+    resolveMessageBannerOptions,
+    editMessageWithBannerPayload
+} = require("../ui/panelBuilder");
 const { IDS: CONFIRM_IDS, buildConfirmActionRow } = require("../ui/confirmationBuilder");
 const { handleModalSubmit } = require("./modalSubmitHandler");
 const joinCampaignService = require("../services/joinCampaignService");
@@ -75,30 +81,104 @@ function _isPanelPastLauncherPhase(panel) {
     );
 }
 
-async function _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId) {
+function _canRestoreLauncherState(repository, interaction, existingPanel, messageId) {
     let latestPanel = existingPanel;
     if (typeof repository?.findPanelByChannelId === "function") {
         try {
             latestPanel = repository.findPanelByChannelId(interaction.channelId);
         } catch {
-            return;
+            return false;
         }
     }
-    if (latestPanel?.messageId && messageId && latestPanel.messageId !== messageId) return;
-    if (_isPanelPastLauncherPhase(latestPanel)) return;
-    if ((latestPanel?.mode ?? null) !== (existingPanel?.mode ?? null)) return;
+    if (latestPanel?.messageId && messageId && latestPanel.messageId !== messageId) return false;
+    if (_isPanelPastLauncherPhase(latestPanel)) return false;
+    if ((latestPanel?.mode ?? null) !== (existingPanel?.mode ?? null)) return false;
+    return true;
+}
+
+async function _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId) {
+    if (!_canRestoreLauncherState(repository, interaction, existingPanel, messageId)) return;
 
     const fallbackMode = getMode(existingPanel?.mode);
+    const bannerOpts = resolveMessageBannerOptions(interaction.message);
     const restorePayload = buildLauncherPanelPayload({
         mode: fallbackMode,
-        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
+        ...bannerOpts
     });
     if (typeof interaction.editReply === "function") {
-        await interaction.editReply(restorePayload).catch(() => {});
+        await interaction.editReply(restorePayload).catch(async (err) => {
+            const isMissingPerm = Number(err?.code) === 50013 || /missing permissions/i.test(String(err?.message || ""));
+            const usedAttachment = Boolean(
+                bannerOpts.includeFiles || bannerOpts.retainedAttachments || bannerOpts.bannerImageUrl
+            );
+            if (!usedAttachment || !isMissingPerm) return;
+            if (!_canRestoreLauncherState(repository, interaction, existingPanel, messageId)) return;
+            await interaction.editReply(buildLauncherPanelPayload({
+                mode: fallbackMode,
+                includeFiles: false,
+                allowAttachmentReference: false,
+                bannerImageUrl: null,
+                retainedAttachments: null
+            })).catch(() => {});
+        });
         return;
     }
     if (typeof interaction.message?.edit === "function") {
-        await interaction.message.edit(restorePayload).catch(() => {});
+        await editMessageWithBannerPayload(interaction.message, opts => buildLauncherPanelPayload({
+            mode: fallbackMode,
+            ...opts
+        })).catch(() => {});
+    }
+}
+
+async function _updateModeSelectMessage(interaction, mode) {
+    const initialBannerOpts = resolveMessageBannerOptions(interaction.message);
+    const payload = buildLauncherPanelPayload({
+        mode,
+        ...initialBannerOpts
+    });
+    if (typeof interaction.update === "function") {
+        try {
+            await interaction.update(payload);
+        } catch (err) {
+            const isMissingPerm = Number(err?.code) === 50013 || /missing permissions/i.test(String(err?.message || ""));
+            const usedAttachment = Boolean(
+                initialBannerOpts.includeFiles || initialBannerOpts.retainedAttachments || initialBannerOpts.bannerImageUrl
+            );
+            if (!usedAttachment || !isMissingPerm) {
+                throw err;
+            }
+            await interaction.update(buildLauncherPanelPayload({
+                mode,
+                includeFiles: false,
+                allowAttachmentReference: false,
+                bannerImageUrl: null,
+                retainedAttachments: null
+            }));
+        }
+        return;
+    }
+    if (typeof interaction.deferUpdate === "function") {
+        await interaction.deferUpdate();
+    }
+}
+
+async function _saveLauncherPanelSelection(interaction, repository, existingPanel, mode, messageId) {
+    if (!messageId) return;
+    try {
+        repository.savePanel({
+            messageId,
+            channelId: interaction.channelId,
+            guildId: existingPanel?.guildId || interaction.guildId || "",
+            mode: mode.id,
+            sourceGuildId: null,
+            targetGuildId: null,
+            lastReadyCount: null,
+            lastStatusSummary: null
+        });
+    } catch (saveErr) {
+        await _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId);
+        throw saveErr;
     }
 }
 
@@ -111,8 +191,7 @@ async function _handleModeSelect(interaction, repository) {
         return;
     }
 
-    const selectedModeId = interaction.values?.[0];
-    const mode = getMode(selectedModeId);
+    const mode = getMode(interaction.values?.[0]);
     const existingPanel = repository.findPanelByChannelId(interaction.channelId);
     if (existingPanel?.messageId && interaction.message?.id && existingPanel.messageId !== interaction.message.id) {
         await _replyEphemeralNotice(
@@ -128,35 +207,10 @@ async function _handleModeSelect(interaction, repository) {
         );
         return;
     }
+
     const messageId = interaction.message?.id || existingPanel?.messageId;
-
-    const payload = buildLauncherPanelPayload({
-        mode,
-        allowAttachmentReference: hasMessageBannerAttachment(interaction.message)
-    });
-    if (typeof interaction.update === "function") {
-        await interaction.update(payload);
-    } else if (typeof interaction.deferUpdate === "function") {
-        await interaction.deferUpdate();
-    }
-
-    if (messageId) {
-        try {
-            repository.savePanel({
-                messageId,
-                channelId: interaction.channelId,
-                guildId: existingPanel?.guildId || interaction.guildId || "",
-                mode: mode.id,
-                sourceGuildId: null,
-                targetGuildId: null,
-                lastReadyCount: null,
-                lastStatusSummary: null
-            });
-        } catch (saveErr) {
-            await _restoreLauncherAfterSaveFailure(interaction, repository, existingPanel, messageId);
-            throw saveErr;
-        }
-    }
+    await _updateModeSelectMessage(interaction, mode);
+    await _saveLauncherPanelSelection(interaction, repository, existingPanel, mode, messageId);
 }
 
 async function _handleSetupButton(interaction, repository) {
@@ -229,7 +283,7 @@ function _resolveActiveRunningPanel(repository, channelId, jobId, expectedMessag
     return _isStoredJobStillRunning(repository, targetJobId) ? { panel, targetJobId } : null;
 }
 
-function _buildRunningPanelEditPayload(client, panel, message, requestedAmount) {
+function _buildRunningPanelEditPayload(client, panel, requestedAmount, bannerOpts) {
     const mode = getMode(panel.mode);
     const targetGuild = client.guilds.cache.get(panel.targetGuildId);
     const sourceGuild = panel.sourceGuildId ? client.guilds.cache.get(panel.sourceGuildId) : null;
@@ -245,7 +299,7 @@ function _buildRunningPanelEditPayload(client, panel, message, requestedAmount) 
         },
         sourceGuildName: sourceGuild?.name || null,
         targetGuildName: targetGuild?.name || panel.targetGuildId,
-        allowAttachmentReference: hasMessageBannerAttachment(message)
+        ...bannerOpts
     });
 }
 
@@ -261,8 +315,19 @@ async function _updateMainPanelRunningState(client, repository, channelId, reque
         const latest = _resolveActiveRunningPanel(repository, channelId, initial.targetJobId, initial.panel.messageId);
         if (!latest) return;
 
-        const payload = _buildRunningPanelEditPayload(client, latest.panel, message, requestedAmount);
-        await message.edit(payload).catch(() => {});
+        await editMessageWithBannerPayload(
+            message,
+            bannerOpts => _buildRunningPanelEditPayload(client, latest.panel, requestedAmount, bannerOpts),
+            true,
+            {
+                beforeRetry: () => {
+                    const current = _resolveActiveRunningPanel(repository, channelId, initial.targetJobId, initial.panel.messageId);
+                    return current
+                        ? (bannerOpts => _buildRunningPanelEditPayload(client, current.panel, requestedAmount, bannerOpts))
+                        : null;
+                }
+            }
+        ).catch(() => {});
     } catch (_) {
         // Non-critical background message edit failure; panel refreshes on next worker update
     }

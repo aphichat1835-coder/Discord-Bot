@@ -1,0 +1,1 @@
+- [Replit Git push safeguards](replit-git-push-safeguards.md) — verify remote state directly if a post-push local ref update is blocked.

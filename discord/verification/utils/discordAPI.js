@@ -22,6 +22,7 @@ const { PermissionFlagsBits } = require("discord.js");
 const { MessageActionRow, MessageButton, MessageEmbed } = require("../../core/discordBuilders");
 
 const { sanitizeLogText } = require("./safeLogger");
+const { sharedHttpsAgent } = require("../../core/httpPool");
 const {
     sleep,
     parseRetryAfterMs,
@@ -48,10 +49,79 @@ const DISCORD_API_PERMISSION_OVERWRITE_MAX = readFiniteInteger(process.env.DISCO
 const requestDiagnostics = {
     total: 0,
     inFlight: 0,
+    queued: 0,
     responseTooLarge: 0,
     requestBodyTooLarge: 0,
     lastError: null
 };
+const DISCORD_API_SOCKET_LIMIT = readFiniteInteger(sharedHttpsAgent?.maxSockets, {
+    fallback: 64,
+    min: 1,
+    max: 512
+});
+let activeSocketSlots = 0;
+const socketSlotWaiters = [];
+
+function createAbortError(message = "This operation was aborted") {
+    const err = new Error(message);
+    err.name = "AbortError";
+    return err;
+}
+
+function acquireDiscordSocketSlot(signal, maxQueueWaitMs = 45000) {
+    if (signal?.aborted) {
+        return Promise.reject(createAbortError());
+    }
+    if (activeSocketSlots < DISCORD_API_SOCKET_LIMIT) {
+        activeSocketSlots += 1;
+        return Promise.resolve();
+    }
+    requestDiagnostics.queued += 1;
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let queueTimer = null;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(createAbortError());
+        };
+        const cleanup = () => {
+            requestDiagnostics.queued = Math.max(0, requestDiagnostics.queued - 1);
+            if (queueTimer) clearTimeout(queueTimer);
+            signal?.removeEventListener("abort", onAbort);
+            const idx = socketSlotWaiters.indexOf(entry);
+            if (idx !== -1) socketSlotWaiters.splice(idx, 1);
+        };
+        const entry = {
+            grant() {
+                if (settled) return false;
+                settled = true;
+                cleanup();
+                activeSocketSlots += 1;
+                resolve();
+                return true;
+            }
+        };
+        queueTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(createAbortError("Discord API request queue wait timed out"));
+        }, maxQueueWaitMs);
+        queueTimer.unref?.();
+        signal?.addEventListener("abort", onAbort, { once: true });
+        socketSlotWaiters.push(entry);
+    });
+}
+
+function releaseDiscordSocketSlot() {
+    activeSocketSlots = Math.max(0, activeSocketSlots - 1);
+    while (activeSocketSlots < DISCORD_API_SOCKET_LIMIT && socketSlotWaiters.length > 0) {
+        const nextWaiter = socketSlotWaiters.shift();
+        if (nextWaiter?.grant()) break;
+    }
+}
 
 const PERMISSIONS = Object.freeze({
     KickMembers: PermissionFlagsBits.KickMembers,
@@ -261,6 +331,7 @@ function requestDiscordApi(endpointPath, options = {}) {
             protocol: "https:",
             hostname: "discord.com",
             port: 443,
+            agent: sharedHttpsAgent,
             method: options.method || "GET",
             path: `/api/v10${endpointPath}`,
             headers,
@@ -290,6 +361,17 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
             await _awaitCoordinatorBotBackoff(fetchOptions.headers, fetchOptions.signal);
         }
 
+        const queueBudgetMs = Math.max(timeoutMs * 4, 40000);
+        let slotHeld = false;
+        const releaseSlotOnce = () => {
+            if (!slotHeld) return;
+            slotHeld = false;
+            releaseDiscordSocketSlot();
+        };
+
+        await acquireDiscordSocketSlot(fetchOptions.signal, queueBudgetMs);
+        slotHeld = true;
+
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         timer.unref?.();
@@ -308,6 +390,8 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
 
             const retryDelay = await _resolveHttpRetryDelay(res, attempt, attempts, fetchOptions.headers, subsystem);
             if (retryDelay !== null) {
+                clearTimeout(timer);
+                releaseSlotOnce();
                 await sleep(retryDelay, fetchOptions.signal);
                 return attemptRequest(attempt + 1);
             }
@@ -316,10 +400,13 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
         } catch (err) {
             if (fetchOptions.signal?.aborted || err?.name === "AbortError") throw err;
             if (err?.retryable === false || attempt >= attempts) throw err;
+            clearTimeout(timer);
+            releaseSlotOnce();
             await sleep(Math.min(250 * attempt, 1500), fetchOptions.signal);
             return attemptRequest(attempt + 1);
         } finally {
             clearTimeout(timer);
+            releaseSlotOnce();
             if (fetchOptions.signal && abortListener) {
                 fetchOptions.signal.removeEventListener("abort", abortListener);
             }
@@ -333,6 +420,8 @@ function getDiscordApiDiagnostics() {
     return {
         total: requestDiagnostics.total,
         inFlight: requestDiagnostics.inFlight,
+        activeSlots: activeSocketSlots,
+        queued: requestDiagnostics.queued,
         responseTooLarge: requestDiagnostics.responseTooLarge,
         requestBodyTooLarge: requestDiagnostics.requestBodyTooLarge,
         responseMaxBytes: DISCORD_API_RESPONSE_MAX_BYTES,

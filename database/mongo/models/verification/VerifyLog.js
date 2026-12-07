@@ -138,7 +138,9 @@ const schema = new mongoose.Schema({
 schema.index({ guildId: 1, userId: 1 });
 schema.index({ userId: 1, snapshotVersion: 1 });
 schema.index({ guildId: 1, verifiedAt: -1 });
+schema.index({ guildId: 1, deletedAt: 1, verifiedAt: -1 });
 schema.index({ guildId: 1, result: 1, verifiedAt: -1 });
+schema.index({ guildId: 1, result: 1, deletedAt: 1, verifiedAt: -1 });
 schema.index({ result: 1, 'webhookDelivery.status': 1, verifiedAt: -1 });
 schema.index({ 'ipInfo.ipHash': 1 });
 schema.index({ 'device.fingerprintHash': 1 });

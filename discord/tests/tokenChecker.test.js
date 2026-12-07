@@ -467,6 +467,50 @@ test('checkSingleToken auto-detects Bot Token on 401 fallback and auto-unquarant
     }
 });
 
+test('checkSingleToken with forceRefresh clears quarantine on validated user token for subsequent checks', async () => {
+    const { checkSingleToken } = require('../features/tokenChecker');
+    const tokenCoordinator = require('../tokens/tokenCoordinator');
+
+    const userToken = 'MTUzMDk5OTk5OTk5OTk5OTk5.G_USER.YYYYZZZZ12345678';
+    const originalFetch = global.fetch;
+
+    tokenCoordinator.quarantineToken(userToken, '401 Unauthorized Account Terminated');
+    assert.equal(tokenCoordinator.isQuarantined(userToken), true);
+
+    global.fetch = async (url) => {
+        if (String(url).includes('/users/@me')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                json: async () => ({
+                    id: '153099999999999999',
+                    username: 'RecoveredUser',
+                    discriminator: '0',
+                    premium_type: 0,
+                    verified: true,
+                    flags: 0
+                })
+            };
+        }
+        return { ok: false, status: 404, headers: new Headers(), json: async () => ({}) };
+    };
+
+    try {
+        const forced = await checkSingleToken(userToken, { forceRefresh: true });
+        assert.equal(forced.valid, true);
+        assert.equal(forced.username, 'RecoveredUser');
+        assert.equal(tokenCoordinator.isQuarantined(userToken), false);
+
+        const ordinary = await checkSingleToken(userToken);
+        assert.equal(ordinary.valid, true);
+        assert.equal(ordinary.username, 'RecoveredUser');
+    } finally {
+        global.fetch = originalFetch;
+        tokenCoordinator.reset();
+    }
+});
+
 test('handleTokenCheckModal processes single token and batch tokens successfully', async () => {
     const tcModule = require('../features/tokenChecker');
     const originalCheckSingle = tcModule.checkSingleToken;
@@ -550,5 +594,53 @@ test('_fetchDiscordResponse rejects unsupported Discord API endpoint keys', asyn
         () => tcModule._test._fetchDiscordResponse('https://evil.example/users/@me', {}, 100),
         (err) => err instanceof TypeError && /Unsupported Discord API endpoint key/.test(err.message)
     );
+});
+
+test('checkSingleToken preserves concurrent quarantine created mid-validation and skips release side effects when unquarantined', async () => {
+    const { checkSingleToken } = require('../features/tokenChecker');
+    const tokenCoordinator = require('../tokens/tokenCoordinator');
+    const originalFetch = global.fetch;
+
+    const raceToken = 'MTUzMDk5OTk5OTk5OTk5OTk5.G_RACE.YYYYZZZZ12345678';
+    const coldToken = 'MTUzMDk5OTk5OTk5OTk5OTk5.G_COLD.YYYYZZZZ12345678';
+    let releasedEvents = 0;
+    const onReleased = () => { releasedEvents += 1; };
+    tokenCoordinator.on('token:released', onReleased);
+
+    try {
+        // 1. Cold check on never-quarantined token does NOT emit token:released
+        global.fetch = async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({ id: '153000000000000001', username: 'ColdUser', discriminator: '0', premium_type: 0, verified: true, flags: 0 })
+        });
+        const coldResult = await checkSingleToken(coldToken);
+        assert.equal(coldResult.valid, true);
+        assert.equal(releasedEvents, 0);
+
+        // 2. Concurrent quarantine during billing probe must NOT be cleared by stale validation response
+        tokenCoordinator.quarantineToken(raceToken, 'Initial 401');
+        global.fetch = async (url) => {
+            if (String(url).includes('/users/@me/billing/subscriptions')) {
+                tokenCoordinator.quarantineToken(raceToken, 'Concurrent Quest 401');
+                return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+            }
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                json: async () => ({ id: '153000000000000002', username: 'RaceUser', discriminator: '0', premium_type: 2, verified: true, flags: 0 })
+            };
+        };
+        await checkSingleToken(raceToken, { forceRefresh: true });
+        assert.equal(tokenCoordinator.isQuarantined(raceToken), true);
+        assert.equal(tokenCoordinator.getQuarantineDetails(raceToken)?.reason, 'Concurrent Quest 401');
+        assert.equal(tokenCoordinator.getCachedTokenProfile(raceToken), null);
+    } finally {
+        tokenCoordinator.off('token:released', onReleased);
+        global.fetch = originalFetch;
+        tokenCoordinator.reset();
+    }
 });
 

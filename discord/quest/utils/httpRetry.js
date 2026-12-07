@@ -1,6 +1,9 @@
 'use strict';
 
 const { abortableDelay, abortFailure } = require('./abortableDelay');
+const { RouteRateLimitTracker } = require('../../core/httpPool');
+
+const questRouteBucketTracker = new RouteRateLimitTracker(1000);
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_RETRIES = 3;
@@ -24,20 +27,33 @@ async function waitForRetry(ms, signal, waitFn) {
     return wait(ms, signal);
 }
 
-async function retryAfterMs(response) {
-    const header = response.headers?.get?.('retry-after')
-        ?? response.headers?.get?.('x-ratelimit-reset-after');
+function parseRetryAfterFromHeadersAndData(headers, body, { maxDelayMs = MAX_RETRY_DELAY_MS } = {}) {
+    const capMs = Number.isFinite(maxDelayMs) && maxDelayMs > 0 ? maxDelayMs : MAX_RETRY_DELAY_MS;
+    const header = headers?.get?.('retry-after')
+        ?? headers?.get?.('x-ratelimit-reset-after')
+        ?? headers?.['retry-after']
+        ?? headers?.['Retry-After']
+        ?? headers?.['x-ratelimit-reset-after']
+        ?? headers?.['X-RateLimit-Reset-After'];
     const headerSeconds = Number.parseFloat(header);
     if (Number.isFinite(headerSeconds) && headerSeconds >= 0) {
-        return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(headerSeconds * 1000));
+        return Math.min(capMs, Math.ceil(headerSeconds * 1000));
     }
+
+    const seconds = Number(body?.retry_after);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+        return Math.min(capMs, Math.ceil(seconds * 1000));
+    }
+    return null;
+}
+
+async function retryAfterMs(response) {
+    const fromHeaders = parseRetryAfterFromHeadersAndData(response.headers, null);
+    if (fromHeaders !== null) return fromHeaders;
 
     try {
         const body = await response.clone().json();
-        const seconds = Number(body?.retry_after);
-        if (Number.isFinite(seconds) && seconds >= 0) {
-            return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(seconds * 1000));
-        }
+        return parseRetryAfterFromHeadersAndData(null, body);
     } catch {}
     return null;
 }
@@ -94,7 +110,10 @@ async function consumeRetryableResponse(response, context) {
         random,
         signal,
         waitFn,
+        bucketScope,
+        routeKey,
     } = context;
+    questRouteBucketTracker.recordHeaders(bucketScope, routeKey, response?.headers);
     if (!shouldRetryResponse(response, method, policy) || attempt === maxRetries) {
         return true;
     }
@@ -136,6 +155,20 @@ async function fetchWithRetry(url, options = {}, policy = {}) {
         waitFn = null,
     } = policy;
     const method = String(options.method ?? 'GET').toUpperCase();
+    const bucketScope = options.headers?.Authorization || options.headers?.authorization || 'global';
+    let routeKey = policy.rateLimitBucketKey || null;
+    if (!routeKey) {
+        try {
+            routeKey = `${method}:${new URL(url).pathname}`;
+        } catch {
+            routeKey = null;
+        }
+    }
+    const proactiveDelayMs = questRouteBucketTracker.getDelayMs(bucketScope, routeKey);
+    if (proactiveDelayMs > 0) {
+        await waitForRetry(proactiveDelayMs, options.signal, waitFn);
+    }
+
     const retryContext = {
         maxRetries,
         method,
@@ -144,6 +177,8 @@ async function fetchWithRetry(url, options = {}, policy = {}) {
         random,
         signal: options.signal,
         waitFn,
+        bucketScope,
+        routeKey,
     };
 
     let lastError;
@@ -161,6 +196,8 @@ async function fetchWithRetry(url, options = {}, policy = {}) {
 
 module.exports = {
     fetchWithRetry,
+    parseRetryAfterFromHeadersAndData,
+    retryAfterMs,
     RequestTimeoutError,
     wait
 };

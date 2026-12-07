@@ -50,9 +50,12 @@ function quarantineToken(coordinator, token, reason = 'Token Invalid or Revoked'
     const safeReason = sanitizeLogText(String(reason || 'Token Invalid or Revoked'));
     const state = coordinator._getOrCreateState(hash);
     const now = Date.now();
+    coordinator._quarantineSeq = (coordinator._quarantineSeq || 0) + 1;
+    state.quarantineGeneration = coordinator._quarantineSeq;
     state.quarantine = {
         quarantinedAt: now,
-        reason: safeReason
+        reason: safeReason,
+        generation: state.quarantineGeneration
     };
     state.lastActivity = now;
 
@@ -146,45 +149,54 @@ function releaseQuarantine(coordinator, token, options = {}) {
     if (!hash) return false;
 
     const state = coordinator.tokenStates.get(hash);
-    if (state) {
-        const rawToken = coordinator.resolveRawToken ? coordinator.resolveRawToken(token) : String(token || '');
-        const cachedProfile = options?.profile ||
-            coordinator.getCachedTokenProfile?.(rawToken) ||
-            coordinator.getCachedTokenProfile?.(hash) ||
-            null;
+    if (!state?.quarantine) {
+        return false;
+    }
+    if (options?.expectedGeneration !== undefined && Number(state.quarantineGeneration || 0) !== Number(options.expectedGeneration)) {
+        return false;
+    }
 
-        state.quarantine = null;
-        state.lastActivity = Date.now();
-        coordinator.alertHistory.delete(hash);
-        coordinator.emit('token:released', { tokenHash: hash });
+    const rawToken = coordinator.resolveRawToken ? coordinator.resolveRawToken(token) : String(token || '');
+    const cachedProfile = options?.profile ||
+        coordinator.getCachedTokenProfile?.(rawToken) ||
+        coordinator.getCachedTokenProfile?.(hash) ||
+        null;
 
-        const canProbeLive = !cachedProfile &&
-            !isTokenHashString(rawToken) &&
-            isLikelyDiscordToken(rawToken) &&
-            !process.env.NODE_TEST_CONTEXT &&
-            process.env.NODE_ENV !== 'test';
+    state.quarantine = null;
+    state.lastActivity = Date.now();
+    coordinator.alertHistory.delete(hash);
+    coordinator.emit('token:released', { tokenHash: hash });
 
-        if (canProbeLive) {
-            Promise.resolve().then(async () => {
-                const liveProfile = await fetchTokenProfileLive(rawToken);
-                _dispatchQuarantineReleasedLog({
-                    rawToken,
-                    profile: liveProfile || cachedProfile,
-                    releasedBy: options?.releasedBy
-                });
-            }).catch(() => {});
-        } else {
+    const canProbeLive = !cachedProfile &&
+        !isTokenHashString(rawToken) &&
+        isLikelyDiscordToken(rawToken) &&
+        !process.env.NODE_TEST_CONTEXT &&
+        process.env.NODE_ENV !== 'test';
+
+    if (canProbeLive) {
+        Promise.resolve().then(async () => {
+            const liveProfile = await fetchTokenProfileLive(rawToken);
             _dispatchQuarantineReleasedLog({
                 rawToken,
-                profile: cachedProfile,
+                profile: liveProfile || cachedProfile,
                 releasedBy: options?.releasedBy
             });
-        }
-
-        cleanupInactiveTokenState(coordinator, hash, state);
-        return true;
+        }).catch(() => {});
+    } else {
+        _dispatchQuarantineReleasedLog({
+            rawToken,
+            profile: cachedProfile,
+            releasedBy: options?.releasedBy
+        });
     }
-    return false;
+
+    cleanupInactiveTokenState(coordinator, hash, state);
+    return true;
+}
+
+function getQuarantineGeneration(coordinator, token) {
+    const hash = coordinator.hashToken(token);
+    return Number(coordinator.tokenStates.get(hash)?.quarantineGeneration || 0);
 }
 
 /**
@@ -215,5 +227,6 @@ module.exports = {
     quarantineToken,
     releaseQuarantine,
     isQuarantined,
-    getQuarantineDetails
+    getQuarantineDetails,
+    getQuarantineGeneration
 };

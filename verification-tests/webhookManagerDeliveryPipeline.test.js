@@ -309,5 +309,18 @@ describe("VerificationWebhookManager Delivery Pipeline Suite", () => {
             };
             expect(await _parseRetryAfterSeconds(res4)).toBe(2);
         });
+
+        test("resume() re-enables worker admission after stopAndDrain() completes", async () => {
+            const { VerificationWebhookManager } = require("../discord/verification/services/webhook/verificationWebhookManager");
+            const mgr = new VerificationWebhookManager({
+                getNextRetryTimestamp: () => null,
+                getActiveJob: () => null
+            });
+
+            await mgr.stopAndDrain(100);
+            expect(mgr.stopping).toBe(true);
+            expect(mgr.resume()).toBe(true);
+            expect(mgr.stopping).toBe(false);
+        });
     });
 });

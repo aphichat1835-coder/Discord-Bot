@@ -6,7 +6,8 @@ const { buildDmEmbed, profileFromUser, safeText, markdownText, code } = dmServic
 const { withTimeoutValue } = require('../../core/timers');
 const {
     buildQuestErrorEmbed,
-    buildOneShotCompletedEmbed
+    buildOneShotCompletedEmbed,
+    deliverQuestLogPayload
 } = require('./runnerStatusHeader');
 
 const FETCH_RECIPIENT_TIMEOUT_MS = 3000;
@@ -29,11 +30,21 @@ async function resolveUserDMChannel(client, userId, timeoutMs = FETCH_RECIPIENT_
     }
 }
 
+const PERMANENT_LIVE_MESSAGE_CODES = new Set([10008, 10003, 10013, 50007, 404]);
+
 /**
  * Determines if a Discord API error is a permanent DM delivery failure (e.g. 50007, 10013).
  */
 function isPermanentDmError(error) {
     return dmService.isPermanent(error);
+}
+
+/**
+ * Determines if editing a live channel/DM message failed permanently (deleted message/channel or blocked DM).
+ */
+function isPermanentLiveMessageError(error) {
+    const code = Number(error?.code || error?.rawError?.code || error?.status || 0);
+    return PERMANENT_LIVE_MESSAGE_CODES.has(code) || isPermanentDmError(error);
 }
 
 /**
@@ -120,6 +131,8 @@ function buildQuestSummaryEmbed({
     jobKey = '',
     profile = null,
     avatarUrl = null,
+    hasImageAttachment,
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     const resolvedAvatarUrl = avatarUrl || profile?.avatarUrl || profile?.avatar || null;
@@ -129,6 +142,8 @@ function buildQuestSummaryEmbed({
             ownerId: ownerId || (accountId !== 'ไม่ทราบ' ? accountId : null),
             username,
             avatarUrl: resolvedAvatarUrl,
+            hasImageAttachment,
+            imageUrl,
             timestamp
         });
     }
@@ -139,6 +154,8 @@ function buildQuestSummaryEmbed({
             ownerId: ownerId || (accountId !== 'ไม่ทราบ' ? accountId : null),
             username,
             avatarUrl: resolvedAvatarUrl,
+            hasImageAttachment,
+            imageUrl,
             timestamp
         });
     }
@@ -151,6 +168,8 @@ function buildQuestSummaryEmbed({
         completedQuestList,
         issues,
         avatarUrl: resolvedAvatarUrl,
+        hasImageAttachment,
+        imageUrl,
         timestamp
     });
 }
@@ -165,6 +184,8 @@ function buildQuestAuthFailureEmbed({
     jobKey = '',
     profile = null,
     avatarUrl = null,
+    hasImageAttachment,
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     return buildQuestErrorEmbed({
@@ -172,6 +193,8 @@ function buildQuestAuthFailureEmbed({
         ownerId: ownerId || (accountId !== 'ไม่ทราบ' ? accountId : null),
         username,
         avatarUrl: avatarUrl || profile?.avatarUrl || profile?.avatar || null,
+        hasImageAttachment,
+        imageUrl,
         timestamp
     });
 }
@@ -187,6 +210,8 @@ function buildQuestStoppedEmbed({
     jobKey = '',
     profile = null,
     avatarUrl = null,
+    hasImageAttachment,
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     return buildQuestErrorEmbed({
@@ -195,14 +220,16 @@ function buildQuestStoppedEmbed({
         ownerId: ownerId || (accountId !== 'ไม่ทราบ' ? accountId : null),
         username,
         avatarUrl: avatarUrl || profile?.avatarUrl || profile?.avatar || null,
+        hasImageAttachment,
+        imageUrl,
         timestamp
     });
 }
 
-async function tryEditExistingSummaryMessage(targetMessage, embed, ownerId) {
+async function tryEditExistingSummaryMessage(targetMessage, makeEmbed, ownerId) {
     if (!targetMessage || typeof targetMessage.edit !== 'function') return null;
     try {
-        await targetMessage.edit({ embeds: [embed] });
+        await deliverQuestLogPayload((payload) => targetMessage.edit(payload), makeEmbed, { existingMessage: targetMessage });
         return { status: 'delivered', target: 'message_edit' };
     } catch (editErr) {
         console.warn(`[Quest DM] Failed to edit existing message into summary: ${editErr.message}`);
@@ -213,13 +240,13 @@ async function tryEditExistingSummaryMessage(targetMessage, embed, ownerId) {
     }
 }
 
-async function trySendSummaryToChannel(client, channelId, embed) {
+async function trySendSummaryToChannel(client, channelId, makeEmbed) {
     if (!channelId || !client) return false;
     try {
         const targetCh = client.channels?.cache?.get?.(channelId)
             || await client.channels?.fetch?.(channelId).catch(() => null);
         if (targetCh?.isTextBased?.()) {
-            await targetCh.send({ embeds: [embed] });
+            await deliverQuestLogPayload((payload) => targetCh.send(payload), makeEmbed);
             return true;
         }
     } catch (chErr) {
@@ -250,7 +277,8 @@ async function sendQuestSummaryDM({
     if (!ownerId && !targetMessage) return { status: 'skipped', reason: 'owner_missing' };
 
     try {
-        const embed = buildQuestSummaryEmbed({
+        const timestamp = Date.now();
+        const makeSummaryEmbed = ({ hasImageAttachment, imageUrl } = {}) => buildQuestSummaryEmbed({
             mode,
             username,
             accountId,
@@ -261,15 +289,19 @@ async function sendQuestSummaryDM({
             completedQuestList,
             issues,
             jobKey,
-            timestamp: Date.now()
+            hasImageAttachment,
+            imageUrl,
+            timestamp
         });
 
-        const editResult = await tryEditExistingSummaryMessage(targetMessage, embed, ownerId);
+        const editResult = await tryEditExistingSummaryMessage(targetMessage, makeSummaryEmbed, ownerId);
         if (editResult) return editResult;
 
-        if (await trySendSummaryToChannel(client, channelId, embed)) {
+        if (await trySendSummaryToChannel(client, channelId, makeSummaryEmbed)) {
             return { status: 'delivered', target: 'channel' };
         }
+
+        const embed = makeSummaryEmbed({ hasImageAttachment: false });
 
         const tone = questSummaryTone({ totalQuests, completedQuests, issues });
         const priority = tone === 'danger' ? 'high' : 'normal';
@@ -314,6 +346,7 @@ async function sendQuestAuthFailureDM({
             jobKey,
             profile,
             avatarUrl,
+            hasImageAttachment: false,
             timestamp: Date.now()
         });
 
@@ -335,6 +368,7 @@ async function sendQuestAuthFailureDM({
 module.exports = {
     resolveUserDMChannel,
     isPermanentDmError,
+    isPermanentLiveMessageError,
     questSummaryTone,
     buildQuestSummaryEmbed,
     buildQuestAuthFailureEmbed,

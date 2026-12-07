@@ -27,11 +27,11 @@ require a new explicit owner decision.
 - **Transient Gateway Error Shielding** (`discord/index/system.js`):
   Added `isTransientGatewayError` classifier in Crash Shield to intercept Cloudflare 520–525/502–504 responses, socket blips, and WebSocket handshake timeouts. Keeps the process alive for auto-reconnect and `shardResume` instead of fatal exit.
 - **Discord Quest Automation Subsystem** (`discord/quest/`):
-  Full parity with reference architecture: `/quest` slash command, interactive panel, Bangkok time (UTC+7) recurring scheduler with jitter, MongoDB `ScheduledRunner`, admission control locks, live channel codeblock progress, and Owner Dashboard controls.
+  Full parity with reference architecture: `/quest` slash command, interactive panel, Bangkok time (UTC+7) recurring scheduler with jitter, SQLite persistence (`quest_logs`, `scheduled_runners`), admission control locks, live channel codeblock progress, and Owner Dashboard controls.
 - **Voice Lean Mode & Memory Monitoring** (`discord/index/memoryMonitor.js`):
   Bounded cache limits (`SELF_CLIENT_CACHE_LIMITS`), aggressive pruning of non-target guild channels/members/states, and 1:1 paired AutoDeaf and Natural timers, keeping production RSS steady at ~210–230MB under 13+ concurrent sessions.
 - **Comprehensive Test Suite & Quality Gates**:
-  2,039 automated tests across 4 suites (201 test files) passing 100%, with 11 automated safety, architecture, and AST compatibility checks (`npm run check`).
+  4 automated test suites across 204 test files, with 11 automated safety, architecture, and AST compatibility checks (`npm run check`).
 - Moved active verification models/routes/utilities/views/assets into
   `discord/verification/`.
 - Mounted `/auth/callback`, `/verification`, and guild management APIs on the

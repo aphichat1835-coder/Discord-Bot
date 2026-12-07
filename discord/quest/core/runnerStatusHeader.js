@@ -1,8 +1,117 @@
 'use strict';
 
-const { MessageEmbed } = require('../../core/discordBuilders');
+const fs = require('node:fs');
+const { AttachmentBuilder, MessageEmbed } = require('../../core/discordBuilders');
 const config = require('../../config.json');
 const { formatScheduleTime } = require('./runnerSchedule');
+
+const QUEST_LOG_LINE_ATTACHMENT_NAME = 'line.png';
+let cachedLinePath;
+let cachedLineBuffer;
+
+function getQuestLogLinePath() {
+    if (cachedLinePath !== undefined) return cachedLinePath;
+    try {
+        cachedLinePath = require.resolve('../assets/line.png');
+    } catch {
+        cachedLinePath = null;
+    }
+    return cachedLinePath;
+}
+
+function getQuestLogLineBuffer() {
+    if (cachedLineBuffer !== undefined) return cachedLineBuffer;
+    const linePath = getQuestLogLinePath();
+    if (!linePath) {
+        cachedLineBuffer = null;
+        return null;
+    }
+    try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename -- linePath is resolved statically from ../assets/line.png
+        cachedLineBuffer = fs.readFileSync(linePath); // nosemgrep -- linePath is resolved statically from ../assets/line.png
+    } catch {
+        cachedLineBuffer = null;
+    }
+    return cachedLineBuffer;
+}
+
+// Pre-warm 1 KB line asset into RAM once at module load so log dispatches avoid disk I/O
+getQuestLogLineBuffer();
+
+function findQuestLineAttachment(message) {
+    const attachments = message?.attachments;
+    if (!attachments) return null;
+    let found = null;
+    if (typeof attachments.find === 'function') {
+        found = attachments.find((att) => att?.name === QUEST_LOG_LINE_ATTACHMENT_NAME) || null;
+    } else if (Array.isArray(attachments)) {
+        found = attachments.find((att) => att?.name === QUEST_LOG_LINE_ATTACHMENT_NAME) || null;
+    } else if (typeof attachments.values === 'function') {
+        for (const att of attachments.values()) {
+            if (att?.name === QUEST_LOG_LINE_ATTACHMENT_NAME) {
+                found = att;
+                break;
+            }
+        }
+    }
+    if (!found?.id) return null;
+    return { id: String(found.id), url: found.url || null };
+}
+
+function applyQuestLogLineImage(embed, { hasImageAttachment = Boolean(getQuestLogLinePath()), imageUrl = null } = {}) {
+    if (imageUrl) {
+        embed.setImage(imageUrl);
+    } else if (hasImageAttachment) {
+        embed.setImage(`attachment://${QUEST_LOG_LINE_ATTACHMENT_NAME}`);
+    }
+    return embed;
+}
+
+function buildQuestLogPayload(embed, {
+    includeLineAttachment = Boolean(getQuestLogLinePath()),
+    existingAttachment = null,
+    ...extra
+} = {}) {
+    const payload = { ...extra, embeds: [embed] };
+    if (existingAttachment?.id) {
+        payload.attachments = [{ id: existingAttachment.id }];
+        return payload;
+    }
+    if (includeLineAttachment) {
+        const lineSource = getQuestLogLineBuffer() || getQuestLogLinePath();
+        if (lineSource) {
+            payload.files = [new AttachmentBuilder(lineSource, { name: QUEST_LOG_LINE_ATTACHMENT_NAME })];
+        }
+    }
+    return payload;
+}
+
+async function deliverQuestLogPayload(deliverFn, makeEmbed, { existingMessage = null, ...extra } = {}) {
+    const existingAttachment = findQuestLineAttachment(existingMessage);
+    if (existingAttachment) {
+        const embed = makeEmbed({
+            hasImageAttachment: true,
+            imageUrl: existingAttachment.url || `attachment://${QUEST_LOG_LINE_ATTACHMENT_NAME}`
+        });
+        return deliverFn(buildQuestLogPayload(embed, {
+            includeLineAttachment: false,
+            existingAttachment,
+            ...extra
+        }));
+    }
+
+    const hasLine = Boolean(getQuestLogLinePath());
+    try {
+        const embed = makeEmbed({ hasImageAttachment: hasLine });
+        return await deliverFn(buildQuestLogPayload(embed, { includeLineAttachment: hasLine, ...extra }));
+    } catch (err) {
+        if (hasLine && Number(err?.code) === 50013) {
+            const fallbackEmbed = makeEmbed({ hasImageAttachment: false });
+            return await deliverFn(buildQuestLogPayload(fallbackEmbed, { includeLineAttachment: false, ...extra }));
+        }
+        throw err;
+    }
+}
 
 const QUEST_EMOJIS = Object.freeze({
     bell: config.emojis?.bell_pmt || config.emojis?.bell || '<a:bell_pmt:1559247893343248438>',
@@ -55,6 +164,11 @@ const QUEST_ERRORS = Object.freeze({
     RATE_LIMIT_429: {
         icon: QUEST_EMOJIS.cross,
         status: 'ติด Rate Limit ชั่วคราว (HTTP 429) / เครือข่ายหน่วง กรุณา ลองอีกครั้ง',
+        color: config.system?.themeColors?.error || '#FF9999'
+    },
+    NETWORK_ERROR: {
+        icon: QUEST_EMOJIS.cross,
+        status: 'เครือข่ายหรือ Discord ขัดข้องชั่วคราว (Token ปกติ) กรุณาลองใหม่อีกครั้ง',
         color: config.system?.themeColors?.error || '#FF9999'
     }
 });
@@ -191,6 +305,8 @@ function buildQuestErrorEmbed({
     ownerId = null,
     username = 'ไม่ทราบชื่อ',
     avatarUrl = null,
+    hasImageAttachment = Boolean(getQuestLogLinePath()),
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     const errorDef = QUEST_ERRORS[errorType] || {
@@ -211,12 +327,14 @@ function buildQuestErrorEmbed({
     if (avatarUrl) {
         embed.setThumbnail(avatarUrl);
     }
-    return embed;
+    return applyQuestLogLineImage(embed, { hasImageAttachment, imageUrl });
 }
 
 function buildOneShotCheckingEmbed({
     username = 'ไม่ทราบชื่อ',
     avatarUrl = null,
+    hasImageAttachment = Boolean(getQuestLogLinePath()),
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     const description = [
@@ -236,7 +354,7 @@ function buildOneShotCheckingEmbed({
     if (avatarUrl) {
         embed.setThumbnail(avatarUrl);
     }
-    return embed;
+    return applyQuestLogLineImage(embed, { hasImageAttachment, imageUrl });
 }
 
 function buildOneShotProgressEmbed({
@@ -245,6 +363,8 @@ function buildOneShotProgressEmbed({
     completedQuests = 0,
     currentTaskText = '-',
     avatarUrl = null,
+    hasImageAttachment = Boolean(getQuestLogLinePath()),
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     const totalDisplay = typeof totalQuests === 'number' ? `${totalQuests} รายการ` : (totalQuests || 'กำลังตรวจสอบ..');
@@ -268,7 +388,7 @@ function buildOneShotProgressEmbed({
     if (avatarUrl) {
         embed.setThumbnail(avatarUrl);
     }
-    return embed;
+    return applyQuestLogLineImage(embed, { hasImageAttachment, imageUrl });
 }
 
 function buildOneShotCompletedEmbed({
@@ -279,6 +399,8 @@ function buildOneShotCompletedEmbed({
     completedQuestList = [],
     issues = [],
     avatarUrl = null,
+    hasImageAttachment = Boolean(getQuestLogLinePath()),
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     const ownerLine = ownerId ? `${QUEST_EMOJIS.kroles} : <@${ownerId}>\n` : '';
@@ -318,16 +440,22 @@ function buildOneShotCompletedEmbed({
         });
     }
 
+    let descriptionText = lines.join('\n');
+    if (descriptionText.length > 4096) {
+        const suffix = '\n…(มีรายการเพิ่มเติม)';
+        descriptionText = `${descriptionText.slice(0, 4096 - suffix.length)}${suffix}`;
+    }
+
     const embed = new MessageEmbed()
         .setColor(config.system?.themeColors?.success || '#CC66FF')
         .setTitle(`${QUEST_EMOJIS.bell} Log ระบบทำเควส`)
-        .setDescription(lines.join('\n'))
+        .setDescription(descriptionText)
         .setTimestamp(Number(timestamp));
 
     if (avatarUrl) {
         embed.setThumbnail(avatarUrl);
     }
-    return embed;
+    return applyQuestLogLineImage(embed, { hasImageAttachment, imageUrl });
 }
 
 function buildAutoDailyEmbed({
@@ -339,6 +467,8 @@ function buildAutoDailyEmbed({
     todayCompleted = null,
     currentTaskText = null,
     avatarUrl = null,
+    hasImageAttachment = Boolean(getQuestLogLinePath()),
+    imageUrl = null,
     timestamp = Date.now()
 } = {}) {
     let statusIcon = QUEST_EMOJIS.loadingBar;
@@ -384,7 +514,7 @@ function buildAutoDailyEmbed({
     if (avatarUrl) {
         embed.setThumbnail(avatarUrl);
     }
-    return embed;
+    return applyQuestLogLineImage(embed, { hasImageAttachment, imageUrl });
 }
 
 function resolveRunnerUsername(state) {
@@ -439,7 +569,7 @@ function extractCurrentTaskFromLines(activityLines) {
 }
 
 function resolveRunnerErrorEmbed(state, activityLines, context) {
-    const { ownerId, username, avatarUrl } = context;
+    const { ownerId, username, avatarUrl, hasImageAttachment, imageUrl } = context;
     if (state.errorType) {
         return buildQuestErrorEmbed({
             errorType: state.errorType,
@@ -447,6 +577,8 @@ function resolveRunnerErrorEmbed(state, activityLines, context) {
             ownerId,
             username,
             avatarUrl,
+            hasImageAttachment,
+            imageUrl,
             timestamp: state.timestamp
         });
     }
@@ -458,6 +590,8 @@ function resolveRunnerErrorEmbed(state, activityLines, context) {
             ownerId,
             username,
             avatarUrl,
+            hasImageAttachment,
+            imageUrl,
             timestamp: state.timestamp
         });
     }
@@ -469,6 +603,8 @@ function resolveRunnerErrorEmbed(state, activityLines, context) {
             ownerId,
             username,
             avatarUrl,
+            hasImageAttachment,
+            imageUrl,
             timestamp: state.timestamp
         });
     }
@@ -477,7 +613,7 @@ function resolveRunnerErrorEmbed(state, activityLines, context) {
 }
 
 function buildOneShotEmbed(state, activityLines, context) {
-    const { ownerId, username, avatarUrl } = context;
+    const { ownerId, username, avatarUrl, hasImageAttachment, imageUrl } = context;
     const total = state.totalQuests ?? state.totalQuestCount;
     const completed = state.completedQuests ?? state.completedQuestCount ?? 0;
     const completedList = state.completedQuestList || [];
@@ -493,6 +629,8 @@ function buildOneShotEmbed(state, activityLines, context) {
             completedQuestList: completedList,
             issues,
             avatarUrl,
+            hasImageAttachment,
+            imageUrl,
             timestamp: state.timestamp
         });
     }
@@ -501,6 +639,8 @@ function buildOneShotEmbed(state, activityLines, context) {
         return buildOneShotCheckingEmbed({
             username,
             avatarUrl,
+            hasImageAttachment,
+            imageUrl,
             timestamp: state.timestamp
         });
     }
@@ -512,6 +652,8 @@ function buildOneShotEmbed(state, activityLines, context) {
         completedQuests: completed,
         currentTaskText: taskText,
         avatarUrl,
+        hasImageAttachment,
+        imageUrl,
         timestamp: state.timestamp
     });
 }
@@ -534,6 +676,8 @@ function resolveAutoDailyLiveEmbed(state, activityLines, context) {
         todayCompleted: state.todayCompleted ?? null,
         currentTaskText: taskText,
         avatarUrl: context.avatarUrl,
+        hasImageAttachment: context.hasImageAttachment,
+        imageUrl: context.imageUrl,
         timestamp: state.timestamp
     });
 }
@@ -542,7 +686,9 @@ function buildRunnerLiveEmbed(state = {}, activityLines = []) {
     const username = resolveRunnerUsername(state);
     const ownerId = state.ownerId || null;
     const avatarUrl = state.avatarUrl || null;
-    const context = { username, ownerId, avatarUrl };
+    const hasImageAttachment = state.hasImageAttachment ?? Boolean(getQuestLogLinePath());
+    const imageUrl = state.imageUrl || null;
+    const context = { username, ownerId, avatarUrl, hasImageAttachment, imageUrl };
 
     const errorEmbed = resolveRunnerErrorEmbed(state, activityLines, context);
     if (errorEmbed) return errorEmbed;
@@ -572,6 +718,11 @@ function formatRunnerStatusEmbed(content, state = {}) {
 module.exports = {
     QUEST_EMOJIS,
     QUEST_ERRORS,
+    QUEST_LOG_LINE_ATTACHMENT_NAME,
+    getQuestLogLinePath,
+    getQuestLogLineBuffer,
+    buildQuestLogPayload,
+    deliverQuestLogPayload,
     resolveDiscordAvatarUrl,
     buildQuestErrorEmbed,
     buildOneShotCheckingEmbed,

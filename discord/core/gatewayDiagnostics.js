@@ -28,6 +28,7 @@ function registerGatewayDiagnostics(client, options = {}) {
     const context = safeLabel(options.context, "runtime");
     const prefix = `[GATEWAY] client=${clientName} context=${context}`;
     const openShardAlerts = new Map();
+    const latestShardIncidents = new Map();
     let shardIncidentSeq = 0;
 
     function markShardAlertOpen(sId) {
@@ -37,7 +38,15 @@ function registerGatewayDiagnostics(client, options = {}) {
                 const oldest = openShardAlerts.keys().next().value;
                 if (oldest !== undefined) openShardAlerts.delete(oldest);
             }
-            openShardAlerts.set(key, { openedAt: Date.now(), incidentId: ++shardIncidentSeq });
+            const incidentId = ++shardIncidentSeq;
+            if (latestShardIncidents.has(key)) {
+                latestShardIncidents.delete(key);
+            } else if (latestShardIncidents.size >= OPEN_ALERT_SHARDS_MAX) {
+                const oldest = latestShardIncidents.keys().next().value;
+                if (oldest !== undefined) latestShardIncidents.delete(oldest);
+            }
+            latestShardIncidents.set(key, incidentId);
+            openShardAlerts.set(key, { openedAt: Date.now(), incidentId });
         }
     }
 
@@ -46,6 +55,15 @@ function registerGatewayDiagnostics(client, options = {}) {
         const entry = openShardAlerts.get(key) || null;
         openShardAlerts.delete(key);
         return entry;
+    }
+
+    function restoreShardAlertOpen(sId, entry) {
+        if (!entry) return;
+        const key = `${clientName}:${sId}`;
+        if (latestShardIncidents.get(key) !== entry.incidentId) return;
+        if (!openShardAlerts.has(key)) {
+            openShardAlerts.set(key, entry);
+        }
     }
 
     client.on("error", error => {
@@ -119,7 +137,7 @@ function registerGatewayDiagnostics(client, options = {}) {
         const sId = safeLabel(shardId, "unknown");
         console.warn(`${prefix} event=shardReconnecting shard=${sId}`);
         webhooks.sendWebhookEvent({
-            target: "ALERT",
+            target: "LOG",
             severity: "INFO",
             category: "GATEWAY",
             code: "gateway.shard_reconnecting",
@@ -141,8 +159,8 @@ function registerGatewayDiagnostics(client, options = {}) {
         const hadOpenAlert = alertEntry !== null;
         console.log(`${prefix} event=shardResume shard=${sId} replayed=${replayed}`);
         const downtimeText = hadOpenAlert ? ` (ใช้เวลา ${formatElapsedDuration(Date.now() - alertEntry.openedAt)})` : "";
-        webhooks.sendWebhookEvent({
-            target: "ALERT",
+        Promise.resolve(webhooks.sendWebhookEvent({
+            target: hadOpenAlert ? "ALERT" : "LOG",
             severity: "SUCCESS",
             category: "GATEWAY",
             code: "gateway.shard_resumed",
@@ -158,7 +176,17 @@ function registerGatewayDiagnostics(client, options = {}) {
                 ? `gateway-shard-resume:${clientName}:${sId}:${alertEntry.incidentId}`
                 : `gateway-shard-resume:${clientName}:${sId}`,
             dedupeMs: 2 * 60 * 1000
-        }).catch(() => {});
+        }))
+            .then((delivered) => {
+                if (hadOpenAlert && delivered === false) {
+                    restoreShardAlertOpen(sId, alertEntry);
+                }
+            })
+            .catch(() => {
+                if (hadOpenAlert) {
+                    restoreShardAlertOpen(sId, alertEntry);
+                }
+            });
     });
 
     return true;

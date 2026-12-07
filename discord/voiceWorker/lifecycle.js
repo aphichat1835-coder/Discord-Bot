@@ -28,28 +28,12 @@ const {
     withTimeoutReject,
 } = require("./config");
 const {
-    validateToken,
-    sanitizeLifecycleError,
-    isSessionRunnable,
-    shouldResumeSession,
-    sha256,
-    getSessionToken,
-    getSessionTokenHash,
-    lockSession,
-    unlockSession,
-    isSessionLocked,
-    addReconnect,
-    clearReconnect,
-    getSessionShortId,
-    getSessionClientFromPool,
-    setSessionClientInPool,
-    destroySessionClient,
-    countOtherActiveSessionsForClient,
-    cleanupSessionClientIfUnused,
-    countActiveSessionsForAccountId,
-    waitForTokenLoginCooldown,
-    debugVoiceSession,
-    disposeSelfClient,
+    validateToken, sanitizeLifecycleError, isSessionRunnable, shouldResumeSession, sha256,
+    getSessionToken, getSessionTokenHash, lockSession, unlockSession, isSessionLocked,
+    addReconnect, clearReconnect, getSessionShortId, getSessionClientFromPool,
+    setSessionClientInPool, destroySessionClient, countOtherActiveSessionsForClient,
+    cleanupSessionClientIfUnused, countActiveSessionsForAccountId, waitForTokenLoginCooldown,
+    debugVoiceSession, disposeSelfClient, beginDisconnectGuard, isDisconnectGuardCurrent, endDisconnectGuard
 } = require("./session");
 const {
     buildSelfClientOptions,
@@ -97,7 +81,10 @@ const {
     syncSessionClientFromPool,
     processSessionHealthCheck,
     forceReconnectSession,
-    cleanupIdleSessions: recoveryCleanupIdleSessions
+    cleanupIdleSessions: recoveryCleanupIdleSessions,
+    isPassiveAttemptOwner,
+    clearPassiveAttemptOwner,
+    handlePassiveReconnectTimeout
 } = require("./lifecycleRecovery");
 
 const ensureSessionFlights = new Map();
@@ -143,7 +130,11 @@ const {
     waitForTargetVoice,
     attemptSelfVoiceDisconnect,
     verifyCleanupState,
-    cleanupSessionVoiceConnection
+    cleanupSessionVoiceConnection,
+    logVoiceDependencyStatusOnce,
+    classifyStartFailure,
+    attachNetworking4017Listener,
+    isConnectOwnerCurrent
 } = require("./lifecycleCleanup");
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -221,16 +212,8 @@ async function notifyStartFailure(sessionId, error) {
     const message = String(error?.message || "UNKNOWN");
     if (message.includes("TOKEN_INVALID")) return;
     if (/SYSTEM_SHUTTING_DOWN|SESSION_LOCKED|VOICE_QUEUE_BUSY|OPERATION_QUEUE_FULL/.test(message)) return;
-    let type = EVENTS.LOGIN_FAILED;
-    if (message.includes("GUILD_NOT_FOUND")) type = EVENTS.GUILD_NOT_FOUND;
-    else if (message.includes("CHANNEL_NOT_FOUND")) type = EVENTS.CHANNEL_NOT_FOUND;
-    else if (/Missing Permissions|VOICE_PERMISSION|403/i.test(message)) type = EVENTS.VOICE_PERMISSION_DENIED;
-    else if (/VOICE_TARGET_NOT_CONFIRMED|VOICE_CONNECTION|AbortError|aborted/i.test(message)) type = EVENTS.VOICE_CONNECTION_FAILED;
-    await notifications.markTerminal(sessionId, type, {
-        action: type === EVENTS.LOGIN_FAILED
-            ? "รอสักครู่แล้วลองเริ่มใหม่ หากยังไม่สำเร็จให้ตรวจสอบบัญชีและ Token"
-            : "ตรวจสอบว่าเซิร์ฟเวอร์ ช่องเสียง และสิทธิ์ของบัญชียังถูกต้อง"
-    }).catch(() => {});
+    const { type, action } = classifyStartFailure(message, EVENTS);
+    await notifications.markTerminal(sessionId, type, { action }).catch(() => {});
 }
 
 function setupClientEventHandlers(newClient, sessionId) {
@@ -406,11 +389,13 @@ async function startSession(sessionId, tokenString, options = {}) {
 
     validateToken(tokenString);
 
-    if (!lockSession(sessionId)) {
+    const startupToken = Symbol("startup_lock");
+    if (!lockSession(sessionId, startupToken, "startup")) {
         console.warn(`[WORKER] ⚠️ Session ${sanitizeLogText(sessionId)} is locked. Skipping.`);
         throw new Error("SESSION_LOCKED");
     }
 
+    session._startupLockOwner = startupToken;
     let tokenHash = null;
     const startupDeps = options.startupDeps || {};
 
@@ -471,7 +456,10 @@ async function startSession(sessionId, tokenString, options = {}) {
 
         throw err;
     } finally {
-        unlockSession(sessionId);
+        if (session._startupLockOwner === startupToken) {
+            session._startupLockOwner = null;
+        }
+        unlockSession(sessionId, startupToken);
     }
 }
 
@@ -553,23 +541,16 @@ async function handlePreflightFailure(sessionId, tokenHash, session, clientRef, 
 
 function cleanupStaleConnectionIfPresent(session, guildId, channelId, sessionId, deps = {}) {
     const existingConn = session.connection;
-    if (!existingConn || existingConn.state?.status === VoiceConnectionStatus.Destroyed) {
-        return false;
-    }
+    if (!existingConn || existingConn.state?.status === VoiceConnectionStatus.Destroyed) return false;
     const sameGuild = String(existingConn.joinConfig?.guildId) === String(guildId);
     const sameChannel = String(existingConn.joinConfig?.channelId) === String(channelId);
-
     const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
     const voiceInfo = inspectVoice(session?.client, session);
     const ghostSuspected = Boolean(voiceInfo?.inspectable && !voiceInfo.inTargetGuild);
-
     if (sameGuild && sameChannel && existingConn.state.status === VoiceConnectionStatus.Ready && !ghostSuspected) {
         console.log(`[WORKER] ♻️ Reusing own ready connection for ${sanitizeLogText(sessionId)}`);
         return true;
     }
-
-    // Fix #4: destroy ทุก state ที่ไม่ใช่ Ready (Connecting, Signalling, ฯลฯ)
-    // และ clear session.connection ทันทีเพื่อป้องกัน stale listener ยิงซ้ำ
     try {
         console.log(`[WORKER] 🧹 Destroying own stale ${existingConn.state?.status || "unknown"} connection for ${sanitizeLogText(sessionId)}`);
         existingConn.destroy();
@@ -637,6 +618,12 @@ async function handleMaxReconnectReached({ sessionId, tokenHash, connection, gui
 
 async function executePassiveReconnect({ connection, sessionId, client, session, reconnectAttempts }) {
     const backoffMs = Math.min(1500 + (reconnectAttempts - 1) * 500, 3000);
+    const activeSession = sessionManager.getSession(sessionId) || session;
+    const passiveAttemptToken = Symbol("passive_reconnect");
+    if (activeSession) {
+        activeSession._passiveReconnectToken = passiveAttemptToken;
+        activeSession._passiveReconnectStartedAt = Date.now();
+    }
 
     try {
         // Fix #1: ใช้ entersState() แทน connection.once() เพื่อป้องกัน race condition
@@ -647,16 +634,18 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
             "TIMEOUT"
         );
 
+        const preConfirmSession = sessionManager.getSession(sessionId) || session;
+        if (!isPassiveAttemptOwner(preConfirmSession, activeSession, passiveAttemptToken)) return;
         clearReconnect(sessionId);
         console.log(`[WORKER] ✅ Passive reconnect OK for ${sanitizeLogText(sessionId)}.`);
 
-        const voiceInfo = await waitForTargetVoice(client, session, 3000, connection);
+        const voiceInfo = await waitForTargetVoice(client, preConfirmSession, 3000, connection);
         if (!voiceInfo.inTargetChannel) throw new Error("VOICE_TARGET_NOT_CONFIRMED");
 
-        // Fix #5: ตรวจ session ยังอยู่ก่อน markReady ป้องกัน notification ค้างหลัง delete
+        // Fix #5: ตรวจ session ยังอยู่และ attempt นี้ยังเป็นเจ้าของก่อน markReady
         const currentSession = sessionManager.getSession(sessionId);
-        if (!currentSession) {
-            console.log(`[WORKER] ℹ️ Session ${sanitizeLogText(sessionId)} deleted during passive reconnect — skipping markReady.`);
+        if (!isPassiveAttemptOwner(currentSession, activeSession, passiveAttemptToken)) {
+            console.log(`[WORKER] ℹ️ Session ${sanitizeLogText(sessionId)} superseded/deleted during passive reconnect — skipping markReady.`);
             return;
         }
 
@@ -667,17 +656,16 @@ async function executePassiveReconnect({ connection, sessionId, client, session,
             reason: "การเชื่อมต่อกลับมาปกติและตรวจพบในช่องเป้าหมายแล้ว"
         });
     } catch {
-        console.warn(`[WORKER] ⚡ Passive reconnect timed out for ${sanitizeLogText(sessionId)} — triggering urgent recovery.`);
-        if (connection.state?.status !== VoiceConnectionStatus.Destroyed) {
-            try { connection.destroy(); } catch {}
-        }
-        const sess = sessionManager.getSession(sessionId) || session;
-        if (sess) {
-            sess.connection = null;
-            sess.urgentRecovery = true;
-        }
-        const recoveryTimer = setTimeout(() => healthCheck().catch(() => {}), 1000);
-        recoveryTimer.unref?.();
+        handlePassiveReconnectTimeout({
+            connection,
+            sessionId,
+            session,
+            activeSession,
+            passiveAttemptToken,
+            triggerHealthCheck: healthCheck
+        });
+    } finally {
+        clearPassiveAttemptOwner(sessionId, session, activeSession, passiveAttemptToken);
     }
 }
 
@@ -695,31 +683,43 @@ async function handleVoiceDisconnectionEvent({
         return;
     }
 
-    const currentSession = sessionManager.getSession(sessionId) || session;
-    const preflight = await verifyTargetVoiceChannel(client, currentSession);
-    if (!preflight.ok && preflight.reason !== "CLIENT_NOT_READY") {
-        console.warn(`[WORKER] 🛑 Pre-flight failed on disconnect for ${sanitizeLogText(sessionId)}: ${preflight.reason}`);
-        await handlePreflightFailure(sessionId, tokenHash, currentSession, client, "channel_not_found");
-        return;
-    }
+    const { target: currentSession, token: disconnectToken } = beginDisconnectGuard(sessionId, session);
+    let delegatedToPassive = false;
 
-    const recovery = await notifications.recordRecoveryAttempt(sessionId, { cause: "voice_disconnected" });
-    const reconnectAttempts = Number(recovery?.attempts || 0);
-    const hibernateCycle = Number(recovery?.hibernateCycle || 0);
-    addReconnect(sessionId);
-
-    console.log(`[WORKER] ⚠️ Voice dropped for ${sanitizeLogText(sessionId)}. Attempt ${reconnectAttempts}/${CONFIG.MAX_RECONNECT_ATTEMPTS} (Hibernate cycle ${hibernateCycle}/2)`);
-
-    if (reconnectAttempts >= CONFIG.MAX_RECONNECT_ATTEMPTS) {
-        if (hibernateCycle < 2) {
-            await handleHibernateTransition(sessionId, tokenHash, currentSession, hibernateCycle);
+    try {
+        const preflight = await verifyTargetVoiceChannel(client, currentSession);
+        if (!isDisconnectGuardCurrent(sessionId, currentSession, disconnectToken)) return;
+        if (!preflight.ok && preflight.reason !== "CLIENT_NOT_READY") {
+            console.warn(`[WORKER] 🛑 Pre-flight failed on disconnect for ${sanitizeLogText(sessionId)}: ${preflight.reason}`);
+            await handlePreflightFailure(sessionId, tokenHash, currentSession, client, "channel_not_found");
             return;
         }
-        await handleMaxReconnectReached({ sessionId, tokenHash, connection, guild, guildId });
-        return;
-    }
 
-    await executePassiveReconnect({ connection, sessionId, client, session: currentSession, reconnectAttempts });
+        const recovery = await notifications.recordRecoveryAttempt(sessionId, { cause: "voice_disconnected" });
+        if (!isDisconnectGuardCurrent(sessionId, currentSession, disconnectToken)) return;
+        const reconnectAttempts = Number(recovery?.attempts || 0);
+        const hibernateCycle = Number(recovery?.hibernateCycle || 0);
+        addReconnect(sessionId);
+
+        console.log(`[WORKER] ⚠️ Voice dropped for ${sanitizeLogText(sessionId)}. Attempt ${reconnectAttempts}/${CONFIG.MAX_RECONNECT_ATTEMPTS} (Hibernate cycle ${hibernateCycle}/2)`);
+
+        if (reconnectAttempts >= CONFIG.MAX_RECONNECT_ATTEMPTS) {
+            if (hibernateCycle < 2) {
+                await handleHibernateTransition(sessionId, tokenHash, currentSession, hibernateCycle);
+                return;
+            }
+            await handleMaxReconnectReached({ sessionId, tokenHash, connection, guild, guildId });
+            return;
+        }
+
+        delegatedToPassive = true;
+        await executePassiveReconnect({ connection, sessionId, client, session: currentSession, reconnectAttempts });
+    } catch (err) {
+        endDisconnectGuard(sessionId, currentSession, disconnectToken, { clearReconnecting: true });
+        throw err;
+    } finally {
+        endDisconnectGuard(sessionId, currentSession, disconnectToken, { preserveTimestamp: delegatedToPassive });
+    }
 }
 
 function setupVoiceConnectionListeners({ connection, client, guild, guildId, tokenHash, sessionId, session }) {
@@ -752,8 +752,23 @@ function setupVoiceConnectionListeners({ connection, client, guild, guildId, tok
         tokenCoordinator.unregisterVoiceActivity(tokenHash, { sessionId, guildId });
     });
 
+    let last4017WarnAt = 0;
+    const warnDAVE4017 = () => {
+        const now = Date.now();
+        if (now - last4017WarnAt < 2000) return;
+        last4017WarnAt = now;
+        console.warn(`[WORKER] 🔐 Voice DAVE/E2EE protocol rejection (close 4017) for ${sanitizeLogText(sessionId)}`);
+    };
+    attachNetworking4017Listener(connection, warnDAVE4017);
+
     let disconnectHandling = false;
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    connection.on(VoiceConnectionStatus.Disconnected, async (_oldState, newState) => {
+        const closeCode = Number(newState?.closeCode || 0);
+        if (closeCode === 4017) {
+            warnDAVE4017();
+        } else if (closeCode > 0) {
+            console.log(`[WORKER] 🔌 Voice WS disconnected (code=${closeCode}) for ${sanitizeLogText(sessionId)}`);
+        }
         if (disconnectHandling) return;
         disconnectHandling = true;
         try {
@@ -764,7 +779,8 @@ function setupVoiceConnectionListeners({ connection, client, guild, guildId, tok
                 client,
                 connection,
                 guild,
-                guildId
+                guildId,
+                closeCode
             });
         } finally {
             disconnectHandling = false;
@@ -775,7 +791,13 @@ function setupVoiceConnectionListeners({ connection, client, guild, guildId, tok
 async function confirmVoiceConnectionReady(connection, client, session, sessionId) {
     try {
         await entersState(connection, VoiceConnectionStatus.Ready, CONFIG.CONNECTION_TIMEOUT);
-        const voiceInfo = await waitForTargetVoice(client, session, Math.min(CONFIG.CONNECTION_TIMEOUT, 5000), connection);
+        const voiceInfo = await waitForTargetVoice(
+            client,
+            session,
+            Math.min(CONFIG.CONNECTION_TIMEOUT, 2500),
+            connection,
+            { inspectableTimeoutMs: Math.min(CONFIG.CONNECTION_TIMEOUT, 5000) }
+        );
         if (!voiceInfo.inTargetChannel) throw new Error("VOICE_TARGET_NOT_CONFIRMED");
     } catch (error) {
         try {
@@ -798,8 +820,19 @@ function debugVoiceJoinState(phase, sessionId, session, client, guild, connectio
     });
 }
 
+function isConnectionClaimCurrent(sessionId, session, deps) {
+    return isConnectOwnerCurrent(
+        sessionId,
+        session,
+        deps,
+        sessionManager.getSession.bind(sessionManager),
+        st.isShuttingDown
+    );
+}
+
 async function connectToVoice(client, guildId, channelId, tokenHash, sessionId, deps = {}) {
-    const session = sessionManager.getSession(sessionId);
+    const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
+    const session = getSession(sessionId);
     if (!session) throw new Error("SESSION_NOT_FOUND");
 
     const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId).catch(() => null);
@@ -809,20 +842,33 @@ async function connectToVoice(client, guildId, channelId, tokenHash, sessionId, 
     if (!channel?.isVoice()) throw new Error("CHANNEL_NOT_FOUND");
 
     await refreshSessionMetadata(sessionId, client, guild, channel).catch(() => {});
+    if ((deps._recoveryOwnerToken || deps._expectedEpoch != null) && !isConnectionClaimCurrent(sessionId, session, deps)) {
+        throw new Error("RECOVERY_SUPERSEDED");
+    }
     debugVoiceJoinState("beforeJoin", sessionId, session, client, guild);
 
     if (cleanupStaleConnectionIfPresent(session, guildId, channelId, sessionId, deps)) {
         return session.connection;
     }
 
-    const connection = joinVoiceChannel({
+    if ((deps._recoveryOwnerToken || deps._expectedEpoch != null) && !isConnectionClaimCurrent(sessionId, session, deps)) {
+        throw new Error("RECOVERY_SUPERSEDED");
+    }
+
+    logVoiceDependencyStatusOnce();
+    const join = deps.joinVoiceChannel || joinVoiceChannel;
+    const connection = join({
         channelId: channel.id,
         guildId: guild.id,
         adapterCreator: guild.voiceAdapterCreator,
         selfDeaf: true,
         selfMute: true,
+        daveEncryption: true,
         group: `${client.user.id}:${guild.id}`
     });
+    if (connection && deps?._recoveryOwnerToken && isConnectionClaimCurrent(sessionId, session, deps)) {
+        connection._recoveryOwnerToken = deps._recoveryOwnerToken;
+    }
 
     connection.setMaxListeners(20);
     debugVoiceJoinState("afterJoinRequested", sessionId, session, client, guild, connection);
@@ -1086,23 +1132,29 @@ async function repairFailedStopSessionForTokenGuild(tokenString, serverId) {
     return { repaired, blocked };
 }
 
-async function persistStopFailure(sessionId, options, cleanup) {
-    const markResult = await sessionManager.markSessionFailed?.(
-        sessionId,
-        "stop_cleanup_failed",
-        options.stoppedBy || null,
-        cleanup.safeError || cleanup.reason
-    );
+async function persistTerminalStopFailure(sessionId, options, {
+    code, detail, okMessage = null, failPrefix, reason, action
+}) {
+    const markResult = await sessionManager.markSessionFailed?.(sessionId, code, options.stoppedBy || null, detail);
     const markOk = markResult?.ok ?? markResult;
-    if (markOk) {
-        console.warn(`[WORKER] ⚠️ Stop cleanup failed for ${sanitizeLogText(sessionId)}: ${cleanup.safeError || cleanup.reason}`);
-    } else {
-        console.warn(`[WORKER] ⚠️ Stop cleanup failed and failed state was not persisted for ${sanitizeLogText(sessionId)}: ${sanitizeLogText(markResult?.safeError || "UNKNOWN")}`);
+    if (markOk && okMessage) {
+        console.warn(okMessage);
+    } else if (!markOk) {
+        console.warn(`${failPrefix} ${sanitizeLogText(sessionId)}: ${sanitizeLogText(markResult?.safeError || "UNKNOWN")}`);
     }
-    await notifications.markTerminal(sessionId, EVENTS.STOP_FAILED, {
+    await notifications.markTerminal(sessionId, EVENTS.STOP_FAILED, { reason, action }).catch(() => {});
+}
+
+async function persistStopFailure(sessionId, options, cleanup) {
+    const detail = cleanup.safeError || cleanup.reason;
+    return persistTerminalStopFailure(sessionId, options, {
+        code: "stop_cleanup_failed",
+        detail,
+        okMessage: `[WORKER] ⚠️ Stop cleanup failed for ${sanitizeLogText(sessionId)}: ${detail}`,
+        failPrefix: "[WORKER] ⚠️ Stop cleanup failed and failed state was not persisted for",
         reason: "ระบบสั่งหยุดแล้ว แต่ยังตรวจพบว่าการเชื่อมต่ออาจค้างอยู่",
         action: "ตรวจสอบบัญชีในช่องเสียง และลองสั่งหยุดอีกครั้ง"
-    }).catch(() => {});
+    });
 }
 
 async function notifySessionStopped(sessionId, options) {
@@ -1123,22 +1175,16 @@ async function notifySessionStopped(sessionId, options) {
 }
 
 async function persistSessionDeleteFailure(sessionId, options) {
-    const markResult = await sessionManager.markSessionFailed?.(
-        sessionId,
-        "session_delete_failed",
-        options.stoppedBy || null,
-        "session delete failed after voice cleanup"
-    );
-    if (!(markResult?.ok ?? markResult)) {
-        console.warn(`[WORKER] ⚠️ Session delete failed and failed state was not persisted for ${sanitizeLogText(sessionId)}: ${sanitizeLogText(markResult?.safeError || "UNKNOWN")}`);
-    }
-    await notifications.markTerminal(sessionId, EVENTS.STOP_FAILED, {
+    return persistTerminalStopFailure(sessionId, options, {
+        code: "session_delete_failed",
+        detail: "session delete failed after voice cleanup",
+        failPrefix: "[WORKER] ⚠️ Session delete failed and failed state was not persisted for",
         reason: "บัญชีออกจากช่องเสียงแล้ว แต่ระบบลบข้อมูลการออนรายการนี้ไม่สำเร็จ",
         action: "ลองกดหยุดอีกครั้ง หากรายการยังค้างอยู่ให้ตรวจสอบฐานข้อมูล"
-    }).catch(() => {});
+    });
 }
 
-function canSessionStop(sessionId) {
+function canSessionStop(sessionId, options = {}) {
     if (st._isProtected?.(sessionId)) {
         console.warn(`[WORKER] 🛡️ Session ${sanitizeLogText(sessionId)} is PROTECTED — stop rejected by Shadow Protocol`);
         return { allowed: false, returnVal: false };
@@ -1148,11 +1194,16 @@ function canSessionStop(sessionId) {
         console.warn(`[WORKER] ⚠️ Attempted to stop non-existent session: ${sanitizeLogText(sessionId)}`);
         return { allowed: false, returnVal: true };
     }
-    if (!lockSession(sessionId)) {
+    if (options.expectedGeneration && session.lifecycleGeneration !== options.expectedGeneration) {
+        console.warn(`[WORKER] ⚠️ Refused stale stop for ${sanitizeLogText(sessionId)}; lifecycle generation changed.`);
+        return { allowed: false, returnVal: false };
+    }
+    const stopLockToken = options.stopLockToken || Symbol("stop_lock");
+    if (!lockSession(sessionId, stopLockToken, "stop")) {
         console.warn(`[WORKER] ⚠️ Session ${sanitizeLogText(sessionId)} is locked during stop — skipping`);
         return { allowed: false, returnVal: false };
     }
-    return { allowed: true, session };
+    return { allowed: true, session, stopLockToken };
 }
 
 function stopSessionTimersAndTracking(sessionId) {
@@ -1169,7 +1220,9 @@ async function handleUncleanVoiceStop(sessionId, session, tokenHash, clientRef, 
             cleanupSessionClientIfUnused(tokenHash, clientRef, sessionId, session, "failed-session-stop");
         }
         notifications.cleanupSession(sessionId);
-        const deleted = await sessionManager.deleteSession(sessionId).catch(() => false);
+        const deleted = await sessionManager.deleteSession(sessionId, {
+            expectedGeneration: options.expectedGeneration || session.lifecycleGeneration || null
+        }).catch(() => false);
         return !!deleted;
     }
     await persistStopFailure(sessionId, options, cleanup);
@@ -1177,9 +1230,11 @@ async function handleUncleanVoiceStop(sessionId, session, tokenHash, clientRef, 
 }
 
 async function stopSession(sessionId, options = {}) {
-    const check = canSessionStop(sessionId);
+    const stopLockToken = Symbol("stop_lock");
+    const check = canSessionStop(sessionId, { ...options, stopLockToken });
     if (!check.allowed) return check.returnVal;
     const session = check.session;
+    session._stopLockOwner = check.stopLockToken;
 
     try {
         const tokenHash = getSessionTokenHash(sessionId, session);
@@ -1202,7 +1257,9 @@ async function stopSession(sessionId, options = {}) {
             cleanupSessionClientIfUnused(tokenHash, clientRef, sessionId, session, "manual-stop");
         }
 
-        const deleted = await sessionManager.deleteSession(sessionId);
+        const deleted = await sessionManager.deleteSession(sessionId, {
+            expectedGeneration: options.expectedGeneration || session.lifecycleGeneration || null
+        });
         if (!deleted) {
             await persistSessionDeleteFailure(sessionId, options);
             return false;
@@ -1213,7 +1270,10 @@ async function stopSession(sessionId, options = {}) {
 
         return true;
     } finally {
-        unlockSession(sessionId);
+        if (session._stopLockOwner === check.stopLockToken) {
+            session._stopLockOwner = null;
+        }
+        unlockSession(sessionId, check.stopLockToken);
     }
 }
 
@@ -1274,55 +1334,64 @@ async function pauseAll() {
 // ════════════════════════════════════════════════════════════════════════════
 //  🔄  REGION 10: AUTO RESUME & HEALTH CHECK
 // ════════════════════════════════════════════════════════════════════════════
+async function _markMissingResumeToken(id) {
+    await sessionManager.markSessionFailed?.(
+        id,
+        "token_unavailable",
+        null,
+        "stored token could not be decrypted or was missing"
+    ).catch(() => false);
+    await notifications.markTerminal(id, EVENTS.LOGIN_FAILED, {
+        source: "auto_resume",
+        reason: "ไม่พบ Token ที่อ่านได้สำหรับเริ่มการออนเดิมหลังระบบเปิดใหม่",
+        action: "เปิดรายละเอียดบัญชีแล้วใส่ Token ใหม่ จากนั้นเริ่มออนอีกครั้ง"
+    }).catch(() => {});
+}
+
+async function _resumeSingleSessionEntry(id, stats) {
+    if (st.isShuttingDown) return;
+    try {
+        const session = sessionManager.getSession(id);
+        if (!shouldResumeSession(session)) {
+            stats.skipped++;
+            return;
+        }
+        stats.activeToResume++;
+        const token = getSessionToken(id);
+        if (!token) {
+            stats.skipped++;
+            await _markMissingResumeToken(id);
+            return;
+        }
+        await startSession(id, token, { notifyInitial: false, source: "auto_resume" });
+        stats.resumed++;
+        await delay(randomInt(2000, 3500));
+    } catch (err) {
+        stats.failed++;
+        console.error(`[WORKER] ❌ Failed to auto-resume ${id}: ${err.message}`);
+        const sess = sessionManager.getSession(id);
+        if (sess && isSessionRunnable(sess) && !isInvalidTokenError(err)) {
+            sess.reconnecting = false;
+            sess.urgentRecovery = true;
+        }
+    }
+}
+
 async function autoResume() {
     const sessions = sessionManager.getAllSessions();
     console.log(`[WORKER] 🔄 Auto-resume scan: ${sessions.size} stored sessions...`);
+    const stats = { activeToResume: 0, resumed: 0, failed: 0, skipped: 0 };
 
-    let activeToResume = 0;
-    let resumed = 0;
-    let failed = 0;
-    let skipped = 0;
+    await Array.from(sessions.keys()).reduce(
+        (chain, id) => chain.then(() => _resumeSingleSessionEntry(id, stats)),
+        Promise.resolve()
+    );
 
-    for (const [id] of sessions) {
-        if (st.isShuttingDown) break;
-
-        try {
-            const session = sessionManager.getSession(id);
-            if (!shouldResumeSession(session)) {
-                skipped++;
-                continue;
-            }
-
-            activeToResume++;
-
-            const token = getSessionToken(id);
-            if (token) {
-                await startSession(id, token, { notifyInitial: false, source: "auto_resume" });
-                resumed++;
-
-                const warmUpJitter = randomInt(2000, 3500);
-                await delay(warmUpJitter);
-            } else {
-                skipped++;
-                await sessionManager.markSessionFailed?.(
-                    id,
-                    "token_unavailable",
-                    null,
-                    "stored token could not be decrypted or was missing"
-                ).catch(() => false);
-                await notifications.markTerminal(id, EVENTS.LOGIN_FAILED, {
-                    source: "auto_resume",
-                    reason: "ไม่พบ Token ที่อ่านได้สำหรับเริ่มการออนเดิมหลังระบบเปิดใหม่",
-                    action: "เปิดรายละเอียดบัญชีแล้วใส่ Token ใหม่ จากนั้นเริ่มออนอีกครั้ง"
-                }).catch(() => {});
-            }
-        } catch (err) {
-            failed++;
-            console.error(`[WORKER] ❌ Failed to auto-resume ${id}: ${err.message}`);
-        }
+    console.log(`[WORKER] ✅ Auto-resume complete: active=${stats.activeToResume} resumed=${stats.resumed} failed=${stats.failed} skipped=${stats.skipped} total=${sessions.size}`);
+    if (stats.failed > 0 && !st.isShuttingDown) {
+        const resumeRetryTimer = setTimeout(() => healthCheck().catch(() => {}), 15000);
+        resumeRetryTimer.unref?.();
     }
-
-    console.log(`[WORKER] ✅ Auto-resume complete: active=${activeToResume} resumed=${resumed} failed=${failed} skipped=${skipped} total=${sessions.size}`);
 }
 
 function withDefaultRecoveryDeps(deps = {}) {
@@ -1375,54 +1444,21 @@ async function cleanupIdleSessions() {
 }
 
 module.exports = {
-    getSelfVoiceStateInfo,
-    waitForSelfVoiceExit,
-    attemptSelfVoiceDisconnect,
-    getVoiceGroup,
-    destroyConnectionObject,
-    cleanupSessionVoiceConnection,
-    repairFailedStopSessionForTokenGuild,
-    startExistingSession,
-    cleanupFailedEnsureSession,
-    startSession,
-    connectToVoice,
-    ensureVoiceSession,
-    stopSession,
-    stopAll,
-    pauseAll,
-    autoResume,
+    getSelfVoiceStateInfo, waitForSelfVoiceExit, attemptSelfVoiceDisconnect, getVoiceGroup,
+    destroyConnectionObject, cleanupSessionVoiceConnection, repairFailedStopSessionForTokenGuild,
+    startExistingSession, cleanupFailedEnsureSession, startSession, connectToVoice, ensureVoiceSession,
+    stopSession, stopAll, pauseAll, autoResume,
     recoverSessionConnection: recoverSessionConnectionWithDefaults,
     forceReconnectSession: forceReconnectSessionWithDefaults,
     scheduleHealthRecovery: scheduleHealthRecoveryWithDefaults,
-    healthCheck,
-    cleanupIdleSessions,
-    clearHibernateTimer,
-    isInvalidTokenError,
-    channelLock,
+    healthCheck, cleanupIdleSessions, clearHibernateTimer, isInvalidTokenError, channelLock,
     _test: {
-        ensureSessionFlights,
-        ensureVoiceSessionInternal,
-        replaceExistingVoiceSession,
-        createVoiceSessionWithDuplicateRecovery,
-        startCreatedVoiceSession,
-        handleRecoveryExhaustion,
-        resolveRecoveryClient,
-        restoreRecoveryVoiceConnection,
-        releaseRecoveryOwnership,
-        supersededVoiceResult,
-        assertVoiceStartupAllowed,
-        performClientLogin,
-        processSessionHealthCheck,
-        advanceHibernationState,
-        handleWrongChannelState,
-        isSessionConnectionReady,
-        safeRejoinConnection,
-        verifyTargetVoiceChannel,
-        handlePreflightFailure,
-        handleHibernateTransition,
-        resolveHibernatePauseMs,
-        cleanupStaleConnectionIfPresent,
-        executePassiveReconnect,
-        setupVoiceConnectionListeners
+        ensureSessionFlights, ensureVoiceSessionInternal, replaceExistingVoiceSession,
+        createVoiceSessionWithDuplicateRecovery, startCreatedVoiceSession, handleRecoveryExhaustion,
+        resolveRecoveryClient, restoreRecoveryVoiceConnection, releaseRecoveryOwnership,
+        supersededVoiceResult, assertVoiceStartupAllowed, performClientLogin, processSessionHealthCheck,
+        advanceHibernationState, handleWrongChannelState, isSessionConnectionReady, safeRejoinConnection,
+        verifyTargetVoiceChannel, handlePreflightFailure, handleHibernateTransition, resolveHibernatePauseMs,
+        cleanupStaleConnectionIfPresent, executePassiveReconnect, setupVoiceConnectionListeners, notifyStartFailure
     }
 };

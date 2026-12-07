@@ -6,7 +6,13 @@ function toTimestamp(value) {
 }
 
 const UPDATE_FIELD_MAPPINGS = [
+    { key: "guildId", col: "guild_id", transform: (v) => (v ? String(v) : null) },
     { key: "username", col: "username", transform: String },
+    { key: "token_ciphertext", col: "token_ciphertext", transform: String },
+    { key: "token_iv", col: "token_iv", transform: String },
+    { key: "token_tag", col: "token_tag", transform: String },
+    { key: "token_salt", col: "token_salt", transform: String },
+    { key: "mode", col: "mode", transform: (v) => String(v || "scheduled") },
     { key: "channelId", col: "channel_id", transform: (v) => (v ? String(v) : "dm") },
     { key: "enabled", col: "enabled", transform: (v) => (v ? 1 : 0) },
     { key: "nextCheckAt", col: "next_check_at", transform: toTimestamp },

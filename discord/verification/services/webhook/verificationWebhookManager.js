@@ -811,6 +811,8 @@ class VerificationWebhookManager {
         this.pendingWakeups = new Set(); // guildId set for lost-wakeup prevention
         this.isRecovering = false;
         this.startupRecoveryCompleted = false;
+        this.stopping = false;
+        this.draining = false;
 
         // Startup recovery is now explicitly invoked by verificationLifecycle.startVerificationRuntime()
         // after MongoDB and SQLite connections are fully open and ready (P1-2).
@@ -1281,6 +1283,7 @@ class VerificationWebhookManager {
      * Prevents lost wake-ups with a pendingWakeups loop (P1-7).
      */
     triggerWorker(guildId, backfillJobId = null) {
+        if (this.stopping) return;
         const safeGuildId = String(guildId);
         if (!this.startupRecoveryCompleted) {
             this.performStartupRecovery().catch(() => {});
@@ -1312,6 +1315,7 @@ class VerificationWebhookManager {
      * Schedules automatic retry wake-up for a guild when the next retry timestamp arrives (P1-7).
      */
     scheduleNextRetry(guildId) {
+        if (this.stopping) return;
         const safeGuildId = String(guildId);
         if (this.retryTimers.has(safeGuildId)) {
             clearTimeout(this.retryTimers.get(safeGuildId));
@@ -1330,11 +1334,45 @@ class VerificationWebhookManager {
         this.retryTimers.set(safeGuildId, timer);
     }
 
+    resume() {
+        if (this.draining) return false;
+        this.stopping = false;
+        this.startupRecoveryCompleted = false;
+        return true;
+    }
+
+    async stopAndDrain(timeoutMs = 3000) {
+        this.stopping = true;
+        this.draining = true;
+        this.pendingWakeups.clear();
+        for (const timer of this.retryTimers.values()) {
+            clearTimeout(timer);
+        }
+        this.retryTimers.clear();
+
+        let timeoutId = null;
+        try {
+            const pendingWorkers = [...this.activeWorkers.values()];
+            if (pendingWorkers.length === 0) return;
+
+            await Promise.race([
+                Promise.allSettled(pendingWorkers),
+                new Promise((resolve) => {
+                    timeoutId = setTimeout(resolve, timeoutMs);
+                    timeoutId.unref?.();
+                })
+            ]);
+        } finally {
+            if (timeoutId !== null) clearTimeout(timeoutId);
+            this.draining = false;
+        }
+    }
+
     /**
      * Worker execution loop handling backfill draining followed by live event delivery.
      */
     async runWorker(guildId, backfillJobId = null) {
-        if (mongoose.connection?.readyState !== 1) {
+        if (this.stopping || mongoose.connection?.readyState !== 1) {
             return;
         }
 
