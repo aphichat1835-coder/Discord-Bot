@@ -516,6 +516,48 @@ describe("Audit Follow-up Architecture & Invariants Suite", () => {
             const surviving = JSON.parse(fs.readFileSync(lockFile, "utf8")); // nosemgrep -- lockFile inside os.tmpdir()
             assert.equal(surviving.instanceId, "live-replacement-2");
             fs.unlinkSync(lockFile); // nosemgrep -- lockFile inside os.tmpdir()
+
+            // 3. Unreadable lock (non-ENOENT e.g. EISDIR) must propagate error and NEVER be deleted as stale
+            const bDirUnreadable = path.join(tempDir, "backups-unreadable-lock");
+            fs.mkdirSync(bDirUnreadable, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const dirAsLock = path.join(bDirUnreadable, ".backup.lock");
+            fs.mkdirSync(dirAsLock); // nosemgrep -- directory at lock path triggers EISDIR on readFileSync after statSync succeeds
+            const oldTime = new Date(Date.now() - 60_000);
+            fs.utimesSync(dirAsLock, oldTime, oldTime); // nosemgrep -- inside os.tmpdir()
+            assert.throws(
+                () => backupTest.inspectBackupLock(dirAsLock, { incompleteLockGraceMs: 5000 }),
+                (err) => err && err.code && err.code !== "ENOENT"
+            );
+            assert.equal(fs.existsSync(dirAsLock), true); // nosemgrep -- inside os.tmpdir()
+            fs.rmdirSync(dirAsLock); // nosemgrep -- inside os.tmpdir()
+        });
+
+        test("DmNotificationRepository preserves explicit numeric zero values on upsert insert", () => {
+            const DmNotificationRepository = require("../../database/sqlite/repositories/core/DmNotificationRepository");
+            const repo = new DmNotificationRepository(testDb);
+            const upsertRes = repo.updateOne(
+                { eventKey: "zero-preserve-key-1" },
+                {
+                    $setOnInsert: {
+                        eventKey: "zero-preserve-key-1",
+                        recipientId: "user-zero-1",
+                        category: "voice_alert",
+                        priority: "critical",
+                        priorityRank: 0,
+                        payload: { content: "hi" },
+                        nextAttemptAt: 0,
+                        expiresAt: 0
+                    },
+                    $set: { status: "pending" }
+                },
+                { upsert: true }
+            );
+            assert.equal(upsertRes.upsertedCount, 1);
+            const row = repo.findOne({ eventKey: "zero-preserve-key-1" });
+            assert.equal(row.expiresAt.getTime(), 0);
+            assert.equal(row.priorityRank, 0);
+            const due = repo.claimDueCandidates(10, 1000);
+            assert.equal(due.some(r => r.eventKey === "zero-preserve-key-1"), false);
         });
     });
 });

@@ -91,14 +91,41 @@ test("editMessageWithBannerPayload re-attaches banner file so attachment:// stay
     assert.equal(fallbackCalls.length, 2);
     assert.equal(fallbackCalls[1].files, undefined);
     assert.equal(fallbackCalls[1].embeds[0].toJSON().image, undefined);
+
+    // Aborts 50013 fallback edit cleanly when beforeRetry returns null (e.g., job already finished)
+    const guardedCalls = [];
+    const guardedMsg = {
+        attachments: new Map([["1", { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME }]]),
+        edit: async payload => {
+            guardedCalls.push(payload);
+            const err = new Error("Missing Permissions");
+            err.code = 50013;
+            throw err;
+        }
+    };
+    const skippedRes = await editMessageWithBannerPayload(
+        guardedMsg,
+        bannerOpts => buildPanelPayload({
+            mode,
+            panelState: { targetGuildId: "123456789012345678" },
+            readyCount: 10,
+            targetGuildName: "Target",
+            ...bannerOpts
+        }),
+        true,
+        { beforeRetry: () => null }
+    );
+    assert.equal(skippedRes, null);
+    assert.equal(guardedCalls.length, 1);
 });
 
-test("Panel 2 modal sync and finished panel sync both include banner file with embed attachment:// reference", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+test("Panel 2 modal sync and finished panel sync reuse retained attachments with id and fall back to upload without id", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     const mode = getMode("ALL_TO_TARGET");
     const edits = [];
+    const retainedAttachment = { id: "att-1", name: JOIN_PANEL_BANNER_ATTACHMENT_NAME };
     const panelMessage = {
         id: "msg-1",
-        attachments: new Map([["att-1", { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME }]]),
+        attachments: new Map([["att-1", retainedAttachment]]),
         edit: async payload => {
             edits.push(payload);
             return panelMessage;
@@ -126,8 +153,8 @@ test("Panel 2 modal sync and finished panel sync both include banner file with e
     );
 
     assert.equal(edits.length, 1);
-    assert.equal(edits[0].files?.length, 1);
-    assert.equal(edits[0].files[0].name, JOIN_PANEL_BANNER_ATTACHMENT_NAME);
+    assert.equal(edits[0].files, undefined);
+    assert.deepEqual(edits[0].attachments, [retainedAttachment]);
     assert.equal(edits[0].embeds[0].toJSON().image?.url, `attachment://${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`);
 
     await syncFinishedPanelMessage({
@@ -142,9 +169,23 @@ test("Panel 2 modal sync and finished panel sync both include banner file with e
     });
 
     assert.equal(edits.length, 2);
-    assert.equal(edits[1].files?.length, 1);
-    assert.equal(edits[1].files[0].name, JOIN_PANEL_BANNER_ATTACHMENT_NAME);
+    assert.equal(edits[1].files, undefined);
+    assert.deepEqual(edits[1].attachments, [retainedAttachment]);
     assert.equal(edits[1].embeds[0].toJSON().image?.url, `attachment://${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`);
+
+    panelMessage.attachments = new Map([["att-no-id", { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME }]]);
+    await modalTest._syncPanelMessage(
+        fakeClient,
+        "chan-1",
+        "msg-1",
+        mode,
+        { targetGuildId: "123456789012345678", mode: mode.id },
+        25,
+        { sourceGuildName: null, targetGuildName: "Target Guild" }
+    );
+    assert.equal(edits.length, 3);
+    assert.equal(edits[2].files?.length, 1);
+    assert.equal(edits[2].files[0].name, JOIN_PANEL_BANNER_ATTACHMENT_NAME);
 });
 
 test("Launcher mode select update preserves banner file inside embed", async () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.

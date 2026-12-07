@@ -527,6 +527,36 @@ function categorizeSessions(sessionList) {
 }
 
 const ownerLogTrackers = new Map();
+const VOICE_LOG_RETRY_DELAY_MS = 5000;
+const MAX_VOICE_LOG_RETRY_ATTEMPTS = 3;
+
+function clearOwnerTrackerRetryTimer(tracker) {
+    if (tracker?.retryTimer) {
+        clearTimeout(tracker.retryTimer);
+        tracker.retryTimer = null;
+    }
+}
+
+function scheduleVoiceLogRetry(tracker, strOwnerId, options = {}) {
+    if (!tracker || tracker.retryTimer || tracker.timer || (tracker.waiters?.length > 0)) return;
+    const currentRetries = Number(tracker.retryCount || 0);
+    if (currentRetries >= MAX_VOICE_LOG_RETRY_ATTEMPTS) return;
+    if (getOwnerActiveSessions(strOwnerId, options.allSessions).length === 0) return;
+
+    tracker.retryCount = currentRetries + 1;
+    const delayMs = Number.isFinite(Number(options.retryDelayMs))
+        ? Math.max(0, Number(options.retryDelayMs))
+        : VOICE_LOG_RETRY_DELAY_MS;
+    tracker.retryTimer = setTimeout(() => {
+        tracker.retryTimer = null;
+        syncVoiceLogDM(strOwnerId, {
+            ...options,
+            immediate: true,
+            isRetry: true
+        }).catch(() => {});
+    }, delayMs);
+    tracker.retryTimer?.unref?.();
+}
 
 function syncVoiceLogDM(ownerId, options = {}) {
     if (!ownerId) return Promise.resolve({ status: "skipped", reason: "owner_missing" });
@@ -537,6 +567,8 @@ function syncVoiceLogDM(ownerId, options = {}) {
             ownerId: strOwnerId,
             message: null,
             timer: null,
+            retryTimer: null,
+            retryCount: 0,
             inFlight: null,
             waiters: []
         };
@@ -544,6 +576,10 @@ function syncVoiceLogDM(ownerId, options = {}) {
     }
 
     if (!tracker.waiters) tracker.waiters = [];
+    if (!options.isRetry) {
+        tracker.retryCount = 0;
+    }
+    clearOwnerTrackerRetryTimer(tracker);
 
     if (tracker.timer) {
         clearTimeout(tracker.timer);
@@ -561,6 +597,15 @@ function syncVoiceLogDM(ownerId, options = {}) {
             tracker.firstQueuedAt = null;
             const waiters = tracker.waiters.splice(0);
             const done = (r) => {
+                const activeTracker = ownerLogTrackers.get(strOwnerId);
+                if (activeTracker) {
+                    if (r?.status === "updated" || r?.status === "sent" || r?.status === "deleted" || r?.status === "skipped") {
+                        activeTracker.retryCount = 0;
+                        clearOwnerTrackerRetryTimer(activeTracker);
+                    } else if (r?.retryDeferred || r?.status === "failed") {
+                        scheduleVoiceLogRetry(activeTracker, strOwnerId, options);
+                    }
+                }
                 for (const w of waiters) {
                     try {
                         w(r);
@@ -579,13 +624,14 @@ function syncVoiceLogDM(ownerId, options = {}) {
 }
 
 async function cleanUpEmptyOwnerTracker(tracker, strOwnerId) {
+    clearOwnerTrackerRetryTimer(tracker);
     if (tracker?.message && typeof tracker.message.delete === "function") {
         try {
             await tracker.message.delete().catch(() => {});
         } catch {}
         tracker.message = null;
     }
-    if (!tracker?.timer && !(tracker?.waiters?.length)) {
+    if (!tracker?.timer && !tracker?.retryTimer && !(tracker?.waiters?.length)) {
         ownerLogTrackers.delete(strOwnerId);
     }
     return { status: "deleted" };

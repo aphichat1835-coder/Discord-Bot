@@ -20,6 +20,7 @@ const {
     getUserJobs,
     stopJob,
     stopScheduledJob,
+    stopScheduledJobAndDelete,
     stopAllForUser,
     listScheduledRunners,
     deleteScheduledRunner,
@@ -138,7 +139,50 @@ async function showQuestModal(interaction, mode = 'oneshot', targetChannelId = n
     return interaction.showModal(modal);
 }
 
-async function buildStopPanelPayload(ownerId) {
+const STOP_PANEL_PAGE_SIZE = 25;
+
+function buildStopPanelActionRow({ page = 0, totalPages = 1 } = {}) {
+    const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '<a:CROSS_pmt:1553833049135906816>';
+    const refreshId = totalPages > 1 ? `${IDS.BTN_QUEST_REFRESH}:${page}` : IDS.BTN_QUEST_REFRESH;
+    const buttons = [];
+
+    if (totalPages > 1) {
+        buttons.push(
+            new MessageButton()
+                .setCustomId(`${IDS.BTN_QUEST_REFRESH}:prev:${Math.max(0, page - 1)}`)
+                .setLabel('◀️')
+                .setStyle('SECONDARY')
+                .setDisabled(page <= 0)
+        );
+    }
+
+    buttons.push(
+        new MessageButton()
+            .setCustomId(refreshId)
+            .setLabel('รีเฟรช')
+            .setEmoji(config.emojis?.loading_circle || '🔄')
+            .setStyle('SECONDARY'),
+        new MessageButton()
+            .setCustomId(IDS.BTN_QUEST_STOP_ALL)
+            .setLabel('หยุดทั้งหมด')
+            .setEmoji(crossEmoji)
+            .setStyle('DANGER')
+    );
+
+    if (totalPages > 1) {
+        buttons.push(
+            new MessageButton()
+                .setCustomId(`${IDS.BTN_QUEST_REFRESH}:next:${Math.min(totalPages - 1, page + 1)}`)
+                .setLabel('▶️')
+                .setStyle('SECONDARY')
+                .setDisabled(page >= totalPages - 1)
+        );
+    }
+
+    return new MessageActionRow().addComponents(...buttons);
+}
+
+async function buildStopPanelPayload(ownerId, { page = 0 } = {}) {
     let rows = [];
     try {
         rows = await listScheduledRunners(ownerId);
@@ -160,8 +204,31 @@ async function buildStopPanelPayload(ownerId) {
         };
     }
 
+    const allOptions = [
+        ...oneShotJobs.map(job => ({
+            label: (job.username || job.accountId || 'Unknown').slice(0, 100),
+            description: 'โหมดทำรอบเดียว (One-Shot)',
+            value: `job:${job.key}`,
+            emoji: discordEmoji
+        })),
+        ...rows.map(row => ({
+            label: (row.username || 'Unknown').slice(0, 100),
+            description: `${shortStatus(row)} (Auto Daily)`.slice(0, 100),
+            value: String(row._id),
+            emoji: discordEmoji
+        }))
+    ];
+
+    const totalPages = Math.max(1, Math.ceil(allOptions.length / STOP_PANEL_PAGE_SIZE));
+    const safePage = Math.max(0, Math.min(totalPages - 1, Number(page) || 0));
+    const selectOptions = allOptions.slice(
+        safePage * STOP_PANEL_PAGE_SIZE,
+        (safePage + 1) * STOP_PANEL_PAGE_SIZE
+    );
+    const pageSuffix = totalPages > 1 ? ` (หน้า ${safePage + 1}/${totalPages})` : '';
+
     const embed = new MessageEmbed()
-        .setTitle(`${bellEmoji} : หยุดการทำเควส`)
+        .setTitle(`${bellEmoji} : หยุดการทำเควส${pageSuffix}`)
         .setColor(config.system?.themeColors?.error || '#FF9999')
         .setDescription(
             `${crossEmoji} กำลังทำงาน : **${totalActive}** บัญชี\n` +
@@ -169,28 +236,6 @@ async function buildStopPanelPayload(ownerId) {
         );
 
     const components = [];
-    const selectOptions = [];
-
-    for (const row of rows) {
-        if (selectOptions.length >= 25) break;
-        selectOptions.push({
-            label: (row.username || 'Unknown').slice(0, 100),
-            description: `${shortStatus(row)} (Auto Daily)`.slice(0, 100),
-            value: String(row._id),
-            emoji: discordEmoji
-        });
-    }
-
-    for (const job of oneShotJobs) {
-        if (selectOptions.length >= 25) break;
-        selectOptions.push({
-            label: (job.username || job.accountId || 'Unknown').slice(0, 100),
-            description: 'โหมดทำรอบเดียว (One-Shot)',
-            value: `job:${job.key}`,
-            emoji: discordEmoji
-        });
-    }
-
     if (selectOptions.length > 0) {
         const select = new MessageSelectMenu()
             .setCustomId(IDS.SELECT_QUEST_STOP)
@@ -201,19 +246,7 @@ async function buildStopPanelPayload(ownerId) {
         components.push(new MessageActionRow().addComponents(select));
     }
 
-    const buttonRow = new MessageActionRow().addComponents(
-        new MessageButton()
-            .setCustomId(IDS.BTN_QUEST_REFRESH)
-            .setLabel('รีเฟรช')
-            .setEmoji(config.emojis?.loading_circle || '🔄')
-            .setStyle('SECONDARY'),
-        new MessageButton()
-            .setCustomId(IDS.BTN_QUEST_STOP_ALL)
-            .setLabel('หยุดทั้งหมด')
-            .setEmoji(crossEmoji)
-            .setStyle('DANGER')
-    );
-    components.push(buttonRow);
+    components.push(buildStopPanelActionRow({ page: safePage, totalPages }));
 
     return { content: null, embeds: [embed], components };
 }
@@ -238,7 +271,7 @@ async function sendQuestPanelWithFallback(interaction, { showDaily, channelId })
     } catch (err) {
         if (hasAttachment && Number(err?.code) === 50013) {
             const fallbackEmbed = buildQuestPanelEmbed(interaction, { hasAttachment: false });
-            return safeReply(interaction, { embeds: [fallbackEmbed], components: [row] });
+            return dispatchQuestPanelPayload(interaction, { embeds: [fallbackEmbed], components: [row] });
         }
         throw err;
     }
@@ -277,14 +310,35 @@ async function handleQuestStopAction(interaction) {
     return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
 }
 
-async function handleQuestRefreshAction(interaction) {
+function parseStopPanelRefreshPage(customId) {
+    if (!customId || customId === IDS.BTN_QUEST_REFRESH) return 0;
+    const parts = customId.split(':');
+    const rawPage = parts[parts.length - 1];
+    const parsed = Number.parseInt(rawPage, 10);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+async function handleQuestRefreshAction(interaction, { page = 0 } = {}) {
     if (typeof interaction.deferUpdate === 'function') {
         await interaction.deferUpdate();
-        const payload = await buildStopPanelPayload(interaction.user.id);
+        const payload = await buildStopPanelPayload(interaction.user.id, { page });
         return interaction.editReply(payload);
     }
-    const payload = await buildStopPanelPayload(interaction.user.id);
+    const payload = await buildStopPanelPayload(interaction.user.id, { page });
     return interaction.update(payload);
+}
+
+async function stopSingleScheduleSafely(ownerId, scheduleId) {
+    if (typeof stopScheduledJobAndDelete === 'function') {
+        return stopScheduledJobAndDelete(ownerId, scheduleId);
+    }
+    const stopped = stopScheduledJob(ownerId, scheduleId);
+    try {
+        const deleted = await deleteScheduledRunner(scheduleId, ownerId);
+        return { stopped, ok: true, deleted: Boolean(deleted), missing: !deleted };
+    } catch (error) {
+        return { stopped, ok: false, deleted: false, missing: false, error };
+    }
 }
 
 async function handleQuestStopAllAction(interaction) {
@@ -292,21 +346,36 @@ async function handleQuestStopAllAction(interaction) {
         await interaction.deferUpdate();
     }
     const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '<a:CROSS_pmt:1553833049135906816>';
-    stopAllForUser(interaction.user.id);
-    const scheduledList = await listScheduledRunners(interaction.user.id).catch(() => []);
-    await Promise.allSettled(
-        scheduledList.map(async (r) => {
-            const schedId = String(r._id);
-            if (!stopScheduledJob(interaction.user.id, schedId)) {
-                await deleteScheduledRunner(schedId, interaction.user.id).catch(() => {});
-            }
-        })
+    const warnEmoji = config.emojis?.warning || '⚠️';
+    stopAllForUser(interaction.user.id, { removeSchedule: false });
+
+    let scheduledList = [];
+    let listFailed = false;
+    try {
+        scheduledList = await listScheduledRunners(interaction.user.id);
+    } catch {
+        listFailed = true;
+    }
+
+    const removalOutcomes = await Promise.all(
+        scheduledList.map(r => stopSingleScheduleSafely(interaction.user.id, String(r._id)))
     );
-    const payload = {
-        content: `> ${crossEmoji} สั่งหยุดการทำเควสทั้งหมดเรียบร้อยแล้ว`,
-        embeds: [],
-        components: []
-    };
+    const failedRemovals = removalOutcomes.filter(outcome => !outcome?.ok).length;
+    const incomplete = listFailed || failedRemovals > 0;
+
+    const payload = incomplete
+        ? {
+            content: listFailed
+                ? `> ${warnEmoji} สั่งหยุดงานที่กำลังรันอยู่แล้ว แต่ไม่สามารถดึงรายการ Auto Daily เพื่อลบได้ กรุณากด **รีเฟรช** หรือ **หยุดทั้งหมด** อีกครั้ง`
+                : `> ${warnEmoji} สั่งหยุดเควสแล้ว แต่ยังมีตาราง Auto Daily ลบไม่สำเร็จ (${failedRemovals} รายการ) กรุณากด **รีเฟรช** หรือ **หยุดทั้งหมด** อีกครั้ง`,
+            embeds: [],
+            components: [buildStopPanelActionRow()]
+        }
+        : {
+            content: `> ${crossEmoji} สั่งหยุดการทำเควสทั้งหมดเรียบร้อยแล้ว`,
+            embeds: [],
+            components: []
+        };
     if (typeof interaction.editReply === 'function' && interaction.deferred) {
         return interaction.editReply(payload);
     }
@@ -332,8 +401,8 @@ async function handleQuestButton(interaction) {
         return handleQuestStopAction(interaction);
     }
 
-    if (customId === IDS.BTN_QUEST_REFRESH) {
-        return handleQuestRefreshAction(interaction);
+    if (customId === IDS.BTN_QUEST_REFRESH || customId.startsWith(`${IDS.BTN_QUEST_REFRESH}:`)) {
+        return handleQuestRefreshAction(interaction, { page: parseStopPanelRefreshPage(customId) });
     }
 
     if (customId === IDS.BTN_QUEST_STOP_ALL) {
@@ -425,18 +494,30 @@ async function handleQuestModalSubmit(interaction) {
     }
 
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    await interaction.editReply({ content: `${config.emojis?.loading || '⏳'} กำลังตรวจสอบและเริ่มต้นระบบ...` }).catch(() => null);
+
+    let batchFinished = false;
+    let editChain = interaction.editReply({
+        content: `${config.emojis?.loading || '⏳'} กำลังตรวจสอบและเริ่มต้นระบบ...`
+    }).catch(() => null);
+
+    const queueSerializedEdit = (content, { isFinal = false } = {}) => {
+        editChain = editChain.catch(() => null).then(() => {
+            if (!isFinal && batchFinished) return null;
+            return interaction.editReply({ content });
+        });
+        return editChain;
+    };
 
     let lastProgressAt = Date.now();
     const onProgress = tokens.length > 1
-        ? async (done, total) => {
-            if (done >= total) return;
+        ? (done, total) => {
+            if (batchFinished || done >= total) return;
             const now = Date.now();
             if (now - lastProgressAt < 1800) return;
             lastProgressAt = now;
-            await interaction.editReply({
-                content: `${config.emojis?.loading || '⏳'} กำลังตรวจสอบและเริ่ม Quest ${done}/${total} บัญชี...`
-            }).catch(() => {});
+            queueSerializedEdit(
+                `${config.emojis?.loading || '⏳'} กำลังตรวจสอบและเริ่ม Quest ${done}/${total} บัญชี...`
+            ).catch(() => {});
         }
         : null;
 
@@ -444,25 +525,30 @@ async function handleQuestModalSubmit(interaction) {
         ? buildDiscordMessageUrl(interaction.guildId, interaction.channelId, interaction.message.id)
         : buildDiscordChannelUrl(interaction.guildId, interaction.channelId);
 
-    const results = await startUserQuestSession({
-        client: interaction.client,
-        invokerId: interaction.user?.id,
-        invokerTag: interaction.user?.tag || interaction.user?.username,
-        invokerAvatarUrl: getDiscordAvatarUrl(interaction.user),
-        guildId: interaction.guildId,
-        guildName: interaction.guild?.name || null,
-        guildIconUrl: getDiscordGuildIconUrl(interaction.guild),
-        channelId: interaction.channelId,
-        channelName: interaction.channel?.name || null,
-        panelUrl,
-        logChannelId: targetChannelId || null,
-        tokens,
-        mode,
-        onProgress
-    });
+    let results;
+    try {
+        results = await startUserQuestSession({
+            client: interaction.client,
+            invokerId: interaction.user?.id,
+            invokerTag: interaction.user?.tag || interaction.user?.username,
+            invokerAvatarUrl: getDiscordAvatarUrl(interaction.user),
+            guildId: interaction.guildId,
+            guildName: interaction.guild?.name || null,
+            guildIconUrl: getDiscordGuildIconUrl(interaction.guild),
+            channelId: interaction.channelId,
+            channelName: interaction.channel?.name || null,
+            panelUrl,
+            logChannelId: targetChannelId || null,
+            tokens,
+            mode,
+            onProgress
+        });
+    } finally {
+        batchFinished = true;
+    }
 
     const finalContent = formatModalSubmitResponse(results, isDaily, targetChannelId);
-    return interaction.editReply({ content: finalContent });
+    return queueSerializedEdit(finalContent, { isFinal: true });
 }
 
 module.exports = {

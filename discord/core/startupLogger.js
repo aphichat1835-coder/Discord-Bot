@@ -72,7 +72,26 @@ function formatStartupLine({ prefix = "BOOT", level = "info", scope = "GENERAL",
     return `[${safeLabel(prefix, "BOOT", 20)}] [${levelLabel}] [${safeLabel(scope)}] ${safeMessage(message)}${formatDetails(details)}`;
 }
 
+function tryPreserveStructuredJsonRecord(value) {
+    if (String(process.env.LOG_FORMAT || "").trim().toLowerCase() !== "json") return null;
+    const raw = typeof value === "string" ? value.trim() : "";
+    if (!raw.startsWith("{") || !raw.endsWith("}")) return null;
+    try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        if (typeof parsed.level !== "string" || (typeof parsed.event !== "string" && typeof parsed.ts !== "string")) {
+            return null;
+        }
+        return JSON.stringify(parsed);
+    } catch {
+        return null;
+    }
+}
+
 function normalizeRuntimeLine(type, value) {
+    const jsonRecord = tryPreserveStructuredJsonRecord(value);
+    if (jsonRecord) return jsonRecord;
+
     const message = safeMessage(value);
     if (FORMATTED_LINE_PATTERN.test(message) || RAW_LINE_PATTERN.test(message)) return message;
 

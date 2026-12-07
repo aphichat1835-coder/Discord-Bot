@@ -690,3 +690,112 @@ test("viewHelpers: logStreamSyncScript enters recovery status on SSE error, rest
     assert.equal(liveEl.textContent, "● polling");
     assert.equal(intervals.length, 1);
 });
+
+test("telemetryEndpoints & safeLogger: /api/events no-store + shutdown 503, metrics runnable count, pageLogs order, JSON console capture", async () => {
+    const { EventEmitter } = require("node:events");
+    const { registerRealtimeAndMetricsRoutes } = require("../index/telemetryEndpoints");
+    const views = require("../index/views");
+    const safeLogger = require("../core/safeLogger");
+
+    const routes = new Map();
+    const fakeApp = { get: (routePath, handler) => routes.set(routePath, handler) };
+    const sessions = new Map([
+        ["s-active", { state: "active", tokenInvalid: false }],
+        ["s-failed", { state: "failed", tokenInvalid: false }]
+    ]);
+    const stopController = registerRealtimeAndMetricsRoutes({
+        app: fakeApp,
+        checkAuth: () => true,
+        sessionManager: {
+            getAllSessions: () => sessions,
+            isSessionRunnable: (s) => Boolean(s && s.state !== "failed" && !s.tokenInvalid),
+            systemMetrics: {}
+        },
+        voiceWorker: { getVoiceLogs: () => [] },
+        webLogs: [],
+        MAX_LOGS: 100,
+        client: { guilds: { cache: new Map() } },
+        config: {},
+        botReadyAt: Date.now(),
+        serializeVoiceSession: (s) => s,
+        getSessionToken: () => null,
+        buildRuntimeStatusPayload: () => ({ ok: true })
+    });
+
+    try {
+        // 1. /metrics counts only runnable sessions
+        let metricsBody = "";
+        await routes.get("/metrics")({}, {
+            setHeader() {},
+            send(body) { metricsBody = String(body); }
+        });
+        assert.match(metricsBody, /voice_sessions_active 1\b/);
+
+        // 2. /api/events uses no-store, no-transform and rejects during shutdown with 503
+        const eventsReq = new EventEmitter();
+        eventsReq.headers = {};
+        const eventsHeaders = {};
+        const eventsRes = new EventEmitter();
+        eventsRes.setHeader = (k, v) => { eventsHeaders[String(k).toLowerCase()] = v; };
+        eventsRes.flushHeaders = () => {};
+        eventsRes.write = () => true;
+        eventsRes.end = () => {};
+        routes.get("/api/events")(eventsReq, eventsRes);
+        assert.equal(eventsHeaders["cache-control"], "no-store, no-transform");
+        eventsRes.emit("close");
+
+        const prevShutdown = global.__APP_SHUTTING_DOWN;
+        global.__APP_SHUTTING_DOWN = true;
+        try {
+            let shutdownStatus = 200;
+            let shutdownBody = null;
+            routes.get("/api/events")(new EventEmitter(), {
+                status(code) {
+                    shutdownStatus = code;
+                    return { json(body) { shutdownBody = body; } };
+                }
+            });
+            assert.equal(shutdownStatus, 503);
+            assert.equal(shutdownBody?.success, false);
+        } finally {
+            global.__APP_SHUTTING_DOWN = prevShutdown;
+        }
+    } finally {
+        stopController.closeAllStreams();
+    }
+
+    // 3. pageLogs does not reverse already-newest-first payload inside client render(items)
+    const html = views._test.pageLogs([{ type: "info", time: "01", msg: "older" }, { type: "info", time: "02", msg: "newer" }], 100);
+    assert.ok(html.includes("items.forEach(function(l)"));
+    assert.ok(!html.includes("items.slice().reverse().forEach"));
+
+    // 4. LOG_FORMAT=json preserves valid JSON through initLogCapture
+    const origLog = console.log;
+    const origWarn = console.warn;
+    const origErr = console.error;
+    const origFormat = process.env.LOG_FORMAT;
+    const systemPath = require.resolve("../index/system");
+    const origSystemModule = require.cache[systemPath];
+    const emittedLines = [];
+    console.log = (line) => emittedLines.push(line);
+    process.env.LOG_FORMAT = "json";
+    delete require.cache[systemPath];
+    try {
+        const freshSystem = require("../index/system");
+        freshSystem.initLogCapture();
+        safeLogger.info("json.capture.test", { count: 42, ok: true });
+        assert.ok(emittedLines.length >= 1);
+        const last = emittedLines[emittedLines.length - 1];
+        const parsed = JSON.parse(last);
+        assert.equal(parsed.event, "json.capture.test");
+        assert.equal(parsed.count, 42);
+    } finally {
+        if (origSystemModule) require.cache[systemPath] = origSystemModule;
+        else delete require.cache[systemPath];
+        console.log = origLog;
+        console.warn = origWarn;
+        console.error = origErr;
+        if (origFormat === undefined) delete process.env.LOG_FORMAT;
+        else process.env.LOG_FORMAT = origFormat;
+    }
+});

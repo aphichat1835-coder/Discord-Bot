@@ -73,24 +73,39 @@ function getSessionTokenHash(sessionId, session) {
     return null;
 }
 
-function lockSession(sessionId) {
+function lockSession(sessionId, owner = undefined, kind = undefined) {
     if (typeof sessionManager.lockSession === "function") {
-        return sessionManager.lockSession(sessionId);
+        return owner === undefined
+            ? sessionManager.lockSession(sessionId)
+            : sessionManager.lockSession(sessionId, owner, kind);
     }
     if (typeof sessionManager.acquireSessionLock === "function") {
-        return sessionManager.acquireSessionLock(sessionId);
+        return owner === undefined
+            ? sessionManager.acquireSessionLock(sessionId)
+            : sessionManager.acquireSessionLock(sessionId, owner, kind);
     }
     return true;
 }
 
-function unlockSession(sessionId) {
+function unlockSession(sessionId, expectedOwner = undefined) {
     if (typeof sessionManager.unlockSession === "function") {
-        return sessionManager.unlockSession(sessionId);
+        return expectedOwner === undefined
+            ? sessionManager.unlockSession(sessionId)
+            : sessionManager.unlockSession(sessionId, expectedOwner);
     }
     if (typeof sessionManager.releaseSessionLock === "function") {
-        return sessionManager.releaseSessionLock(sessionId);
+        return expectedOwner === undefined
+            ? sessionManager.releaseSessionLock(sessionId)
+            : sessionManager.releaseSessionLock(sessionId, expectedOwner);
     }
     return true;
+}
+
+function getSessionLockOwner(sessionId) {
+    if (typeof sessionManager.getSessionLockOwner === "function") {
+        return sessionManager.getSessionLockOwner(sessionId);
+    }
+    return null;
 }
 
 function isSessionLocked(sessionId) {
@@ -413,6 +428,7 @@ module.exports = {
     getSessionTokenHash,
     lockSession,
     unlockSession,
+    getSessionLockOwner,
     isSessionLocked,
     addReconnect,
     clearReconnect,

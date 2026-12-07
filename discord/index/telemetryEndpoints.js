@@ -63,6 +63,18 @@ function resolveStreamExpiryMs(req, res) {
     return expiry > 0 ? expiry : Date.now();
 }
 
+function countActiveVoiceSessions(sessionManager, sessions) {
+    if (!sessions) return 0;
+    if (typeof sessionManager.isSessionRunnable === "function") {
+        let activeCount = 0;
+        for (const s of sessions.values()) {
+            if (sessionManager.isSessionRunnable(s)) activeCount += 1;
+        }
+        return activeCount;
+    }
+    return sessions.size ?? 0;
+}
+
 function buildPrometheusMetricsText({ sessionManager, client, dmService, tokenCoordinator }) {
     const mem = process.memoryUsage();
     const sessions = sessionManager.getAllSessions?.();
@@ -74,7 +86,7 @@ function buildPrometheusMetricsText({ sessionManager, client, dmService, tokenCo
         formatPrometheusMetric("process_heap_used_bytes", "V8 heap used bytes", "gauge", mem.heapUsed),
         formatPrometheusMetric("nodejs_uptime_seconds", "Process uptime in seconds", "gauge", Math.floor(process.uptime())),
         formatPrometheusMetric("discord_guilds_total", "Connected Discord guilds", "gauge", client?.guilds?.cache?.size ?? 0),
-        formatPrometheusMetric("voice_sessions_active", "Active managed voice sessions", "gauge", sessions?.size ?? 0),
+        formatPrometheusMetric("voice_sessions_active", "Active managed voice sessions", "gauge", countActiveVoiceSessions(sessionManager, sessions)),
         formatPrometheusMetric("bot_requests_total", "Total runtime handled operations", "counter", sessionManager.systemMetrics?.requests || 0),
         formatPrometheusMetric("bot_errors_total", "Total runtime error events", "counter", sessionManager.systemMetrics?.errors || 0),
         formatPrometheusMetric("bot_reconnects_total", "Total voice session reconnects", "counter", sessionManager.systemMetrics?.reconnects || 0),
@@ -233,6 +245,9 @@ function registerRealtimeAndMetricsRoutes({
 
     app.get("/api/events", (req, res) => {
         if (!checkAuth(req, res)) return;
+        if (global.__APP_SHUTTING_DOWN === true) {
+            return res.status(503).json({ success: false, error: "Server is shutting down" });
+        }
         if (sseClients.size >= MAX_SSE_CLIENTS) {
             return res.status(429).json({ success: false, error: "Too many active event streams" });
         }
@@ -243,7 +258,7 @@ function registerRealtimeAndMetricsRoutes({
         }
 
         res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Cache-Control", "no-store, no-transform");
         res.setHeader("Connection", "keep-alive");
         res.setHeader("X-Accel-Buffering", "no");
         res.flushHeaders?.();

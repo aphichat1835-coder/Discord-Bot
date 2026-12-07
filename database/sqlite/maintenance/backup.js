@@ -151,7 +151,7 @@ function inspectBackupLock(lockPath, lockOptions) {
         if (err?.code === "ENOENT") {
             return { missing: true, stale: false, identity: null, parsed: null, stat: null };
         }
-        // Unreadable lock with existing stat falls through to mtime-grace check below.
+        throw err;
     }
 
     let parsed = null;

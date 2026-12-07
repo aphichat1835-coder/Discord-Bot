@@ -363,6 +363,8 @@ test('PHASE 4 (P0-03): criticalRetryQueue is strictly bounded at 500 items and r
         const sessionRepo = new SessionEventRepository(db);
         sessionRepo.stopFlusher();
 
+        console.info('[EXPECTED FAILURE-INJECTION LOGS] The upcoming CRITICAL P0 errors are expected: this test forces both SQLite writes and journal spooling to fail.');
+
         // Simulate double failure: SQLite insert fails AND spool fails
         sessionRepo._insertSingle = () => { throw new Error('DB write fail'); };
         const origSpool = p0Journal.spoolP0Event;

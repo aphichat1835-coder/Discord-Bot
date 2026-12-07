@@ -54,6 +54,7 @@ class TokenCoordinator extends EventEmitter {
         this.profileCache = new Map(); // tokenHash -> { profile, cachedAt, expiresAt }
         this.rawTokens = new Map(); // tokenHash -> rawToken (in-memory for private owner logs)
         this.alertHistory = new Map(); // tokenHash -> lastAlertTimestamp (throttling duplicate alerts)
+        this._quarantineSeq = 0;
         this.alertCooldownMs = Number.isFinite(options.alertCooldownMs) ? options.alertCooldownMs : 5 * 60 * 1000;
         this.rateLimitConfig = {
             capacity: Number.isFinite(options.capacity) ? options.capacity : 4,
@@ -401,6 +402,10 @@ class TokenCoordinator extends EventEmitter {
         return quarantine.getQuarantineDetails(this, token);
     }
 
+    getQuarantineGeneration(token) {
+        return quarantine.getQuarantineGeneration(this, token);
+    }
+
     /**
      * Cache a token profile in memory with a TTL and bounded pruning
      * @param {string} token
@@ -523,6 +528,7 @@ class TokenCoordinator extends EventEmitter {
         this.profileCache.clear();
         this.rawTokens.clear();
         this.alertHistory.clear();
+        this._quarantineSeq = 0;
         this.removeAllListeners();
         telemetry.attachTelemetryListeners(this);
     }

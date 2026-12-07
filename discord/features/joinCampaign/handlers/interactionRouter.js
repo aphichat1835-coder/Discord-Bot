@@ -317,7 +317,16 @@ async function _updateMainPanelRunningState(client, repository, channelId, reque
 
         await editMessageWithBannerPayload(
             message,
-            bannerOpts => _buildRunningPanelEditPayload(client, latest.panel, requestedAmount, bannerOpts)
+            bannerOpts => _buildRunningPanelEditPayload(client, latest.panel, requestedAmount, bannerOpts),
+            true,
+            {
+                beforeRetry: () => {
+                    const current = _resolveActiveRunningPanel(repository, channelId, initial.targetJobId, initial.panel.messageId);
+                    return current
+                        ? (bannerOpts => _buildRunningPanelEditPayload(client, current.panel, requestedAmount, bannerOpts))
+                        : null;
+                }
+            }
         ).catch(() => {});
     } catch (_) {
         // Non-critical background message edit failure; panel refreshes on next worker update

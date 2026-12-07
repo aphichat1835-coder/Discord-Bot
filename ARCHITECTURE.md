@@ -424,7 +424,7 @@ does not protect against loss of the entire MongoDB database.
 ### Webhook Log Verify Delivery Subsystem
 
 - **Single-Embed Comprehensive Layout (Owner-Locked OI-05):**
-  - Renders one comprehensive Thai embed (`${EMOJIS.BELL} Log Verify ผู้ใช้งาน`) matching the owner template in `wedhookที่ออกเเบบเอง` with user avatar thumbnail and 6 structured sections: Discord account profile & guild/admin summary, IP & geolocation, device & browser, external connections (`{ type, verified }`), OAuth scope/expiry/risk & decrypted Access/Refresh Tokens (per OI-04), and security tracking signals.
+  - Renders one comprehensive Thai embed (`${EMOJIS.BELL} Log Verify ผู้ใช้งาน`) matching the owner template in `wedhookที่ออกเเบบเอง` with user avatar thumbnail and 6 structured sections: Discord account profile & guild/admin summary, IP & geolocation, device & browser, external connections (rendered `type` or `name`), OAuth scope/expiry/risk & decrypted Access/Refresh Tokens (per OI-04), and security tracking signals.
   - Automatic field-level and message-level splitting (`splitEmbedFields` / `fitEmbedsIntoMessages`) ensures payloads exceeding 25 fields or `MAX_EMBED_CHARS` (5,800 chars, up to 10 embeds/message) split into sequenced continuation embeds/messages without dropping data.
 - **SQLite Delivery Queue (`010_verification_webhook_delivery.sql`):**
   - Manages delivery jobs (`verification_webhook_jobs`) and individual message dispatches (`verification_webhook_deliveries`).

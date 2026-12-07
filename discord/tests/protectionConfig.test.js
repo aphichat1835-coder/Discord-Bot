@@ -155,4 +155,12 @@ test("protection config preserves linkFilter.blockAllLinks and checkLinkFilter e
     );
     assert.equal(wrappedUrlAndDomain?.shouldDelete, true);
     assert.deepEqual(wrappedUrlAndDomain?.blocked, ["https://evil.com)))", "sub.evil.org"]);
+
+    assert.equal(
+        protection.checkLinkFilter(
+            { content: "edit config.json or report.pdf and README.md", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+            normalized
+        ),
+        null
+    );
 });

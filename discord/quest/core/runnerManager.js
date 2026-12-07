@@ -184,15 +184,25 @@ function stopScheduledJob(ownerId, scheduleId, { asAdmin = false } = {}) {
     return stopped;
 }
 
+async function stopScheduledJobAndDelete(ownerId, scheduleId, { asAdmin = false } = {}) {
+    const stopped = stopJob(ownerId, `scheduled:${scheduleId}`, { removeSchedule: false, asAdmin });
+    try {
+        const deleted = await deleteScheduledRunner(scheduleId, asAdmin ? null : ownerId);
+        return { stopped, ok: true, deleted: Boolean(deleted), missing: !deleted };
+    } catch (error) {
+        return { stopped, ok: false, deleted: false, missing: false, error };
+    }
+}
+
 function stopScheduledJobAsAdmin(scheduleId) {
     return stopScheduledJob(null, scheduleId, { asAdmin: true });
 }
 
-function stopAllForUser(ownerId, { mode = null } = {}) {
+function stopAllForUser(ownerId, { mode = null, removeSchedule = true } = {}) {
     let count = 0;
     for (const [key, job] of jobs) {
         if (job.ownerId !== ownerId || (mode && job.mode !== mode)) continue;
-        if (stopJob(ownerId, key)) count++;
+        if (stopJob(ownerId, key, { removeSchedule })) count++;
     }
     return count;
 }
@@ -488,7 +498,7 @@ async function startRunner({
         if (mode !== 'oneshot' || logoutReported) return;
         logoutReported = true;
         addLog(`🔒 LOGOUT : ${username}`);
-        if (!oneShotSummaryReported || !liveMsg) {
+        if (signal.aborted || !oneShotSummaryReported || !liveMsg) {
             await flush();
         }
     }
@@ -1346,12 +1356,16 @@ async function _runAdmittedAccountStart(ctx, me) {
     });
 }
 
+function _emitBatchProgressNonBlocking(onProgress, index, total) {
+    if (typeof onProgress === 'function') Promise.resolve(onProgress(index + 1, total)).catch(() => {});
+}
+
 async function _processQuestSessionToken(ctx, token, index) {
     const { total, onProgress, results, accountSummaries } = ctx;
     if (!validateTokenFormat(token)) {
         results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} Token ลำดับที่ ${index + 1} รูปแบบไม่ถูกต้อง` });
         accountSummaries.push({ index: index + 1, started: false, statusText: 'รูปแบบ Token ไม่ถูกต้อง', token });
-        if (typeof onProgress === 'function') await onProgress(index + 1, total).catch(() => {});
+        _emitBatchProgressNonBlocking(onProgress, index, total);
         return;
     }
     let me;
@@ -1361,7 +1375,7 @@ async function _processQuestSessionToken(ctx, token, index) {
         const errInfo = classifyQuestStartupFetchError(index, authErr, config.emojis);
         results.push({ started: false, line: errInfo.line });
         accountSummaries.push({ index: index + 1, started: false, statusText: errInfo.statusText, token });
-        if (typeof onProgress === 'function') await onProgress(index + 1, total).catch(() => {});
+        _emitBatchProgressNonBlocking(onProgress, index, total);
         return;
     }
     try {
@@ -1370,76 +1384,29 @@ async function _processQuestSessionToken(ctx, token, index) {
         results.push({ started: false, line: `${config.emojis?.red_card || config.emojis?.error || '❌'} บัญชีลำดับที่ ${index + 1} ไม่สำเร็จ: ${err.message}` });
         accountSummaries.push({ index: index + 1, started: false, statusText: `ล้มเหลว: ${err.message}`, token });
     }
-    if (typeof onProgress === 'function') await onProgress(index + 1, total).catch(() => {});
+    _emitBatchProgressNonBlocking(onProgress, index, total);
 }
 
 // Compatibility wrapper for user quest session batch
 async function startUserQuestSession({
-    client,
-    invokerId,
-    invokerTag,
-    invokerAvatarUrl = null,
-    guildId = null,
-    guildName = null,
-    guildIconUrl = null,
-    channelId = null,
-    channelName = null,
-    panelUrl = null,
-    logChannelId = null,
-    tokens = [],
-    mode = 'oneshot',
-    onProgress = null
+    client, invokerId, invokerTag, invokerAvatarUrl = null, guildId = null, guildName = null,
+    guildIconUrl = null, channelId = null, channelName = null, panelUrl = null,
+    logChannelId = null, tokens = [], mode = 'oneshot', onProgress = null
 }) {
     return withOwnerAdmissionLock(invokerId, async () => {
         const results = [];
         const accountSummaries = [];
         let startIndex = Date.now();
         _createInitialQuestLogRecord({ invokerId, invokerTag, guildId, channelId, tokens });
-
-        const tokenCtx = {
-            invokerId, guildId, channelId, logChannelId, client, mode, onProgress,
-            total: tokens.length, results, accountSummaries, allocStartIndex: () => startIndex++
-        };
-        await tokens.reduce(
-            (chain, token, idx) => chain.then(() => _processQuestSessionToken(tokenCtx, token, idx)),
-            Promise.resolve()
-        );
-
-        dispatchQuestSessionStartedLog({
-            client,
-            invokerId,
-            invokerTag,
-            invokerAvatarUrl,
-            guildId,
-            guildName,
-            guildIconUrl,
-            channelId,
-            channelName,
-            panelUrl,
-            logChannelId,
-            tokens,
-            mode,
-            startIndex,
-            accountSummaries
-        });
-
+        const tokenCtx = { invokerId, guildId, channelId, logChannelId, client, mode, onProgress, total: tokens.length, results, accountSummaries, allocStartIndex: () => startIndex++ };
+        await tokens.reduce((chain, token, idx) => chain.then(() => _processQuestSessionToken(tokenCtx, token, idx)), Promise.resolve());
+        dispatchQuestSessionStartedLog({ client, invokerId, invokerTag, invokerAvatarUrl, guildId, guildName, guildIconUrl, channelId, channelName, panelUrl, logChannelId, tokens, mode, startIndex, accountSummaries });
         return results;
     });
 }
 
 module.exports = {
-    startRunner,
-    getJob,
-    listJobs,
-    getUserJobs,
-    findUserJobByAccount,
-    findAnyJobByAccount,
-    stopJob,
-    stopScheduledJob,
-    stopScheduledJobAsAdmin,
-    stopAllForUser,
-    stopRunner,
-    shutdownRunners,
-    restoreScheduledRunners,
-    startUserQuestSession
+    startRunner, getJob, listJobs, getUserJobs, findUserJobByAccount, findAnyJobByAccount,
+    stopJob, stopScheduledJob, stopScheduledJobAndDelete, stopScheduledJobAsAdmin, stopAllForUser,
+    stopRunner, shutdownRunners, restoreScheduledRunners, startUserQuestSession
 };

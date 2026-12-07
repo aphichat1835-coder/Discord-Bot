@@ -133,7 +133,7 @@ function resolveMessageBannerOptions(message, fallback = true) {
 /**
  * Edits an existing panel message with banner attachment re-bound to the embed, falling back on 50013.
  */
-async function editMessageWithBannerPayload(message, buildPayload, fallback = true) {
+async function editMessageWithBannerPayload(message, buildPayload, fallback = true, { beforeRetry = null } = {}) {
     const initialOptions = resolveMessageBannerOptions(message, fallback);
     try {
         return await message.edit(buildPayload(initialOptions));
@@ -143,7 +143,14 @@ async function editMessageWithBannerPayload(message, buildPayload, fallback = tr
             initialOptions.includeFiles || initialOptions.retainedAttachments || initialOptions.bannerImageUrl
         );
         if (usedAttachmentOptions && isMissingPerm) {
-            return message.edit(buildPayload({
+            const retryBuilder = typeof beforeRetry === "function"
+                ? await beforeRetry()
+                : buildPayload;
+            if (!retryBuilder) {
+                return null;
+            }
+            const nextBuilder = typeof retryBuilder === "function" ? retryBuilder : buildPayload;
+            return message.edit(nextBuilder({
                 includeFiles: false,
                 allowAttachmentReference: false,
                 bannerImageUrl: null,

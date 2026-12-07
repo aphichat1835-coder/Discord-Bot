@@ -32,6 +32,7 @@ const {
     isSessionRunnable,
     lockSession,
     unlockSession,
+    getSessionLockOwner,
     isSessionLocked,
     getSessionToken,
     getSessionTokenHash,
@@ -203,11 +204,15 @@ async function _publishRestoredVoiceSession(sessionId, session, conn, deps) {
     const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
     const voiceInfo = inspectVoice(session.client, session);
     const markReady = deps.markReady || notifications.markReady;
+    const expectedEpoch = deps._expectedEpoch;
+    const expectedOwnerToken = deps._recoveryOwnerToken || null;
     await markReady(sessionId, {
         actualChannelId: voiceInfo.channelId || conn?.joinConfig?.channelId,
         actualChannelSource: voiceInfo.channelSource || "connection_state",
         verifiedAt: Date.now(),
-        reason: "ระบบกู้คืนสำเร็จและยืนยันตำแหน่งในช่องเสียงแล้ว"
+        reason: "ระบบกู้คืนสำเร็จและยืนยันตำแหน่งในช่องเสียงแล้ว",
+        ...(expectedEpoch !== undefined && expectedEpoch !== null ? { expectedEpoch } : {}),
+        ...(expectedOwnerToken ? { expectedOwnerToken } : {})
     });
 
     (deps.startNaturalTimer || startNaturalTimer)(sessionId);
@@ -258,7 +263,7 @@ function releaseRecoveryOwnership(sessionId, deps = {}, ownerCheck = null) {
             latest._recoveryOwnerToken = null;
         }
     }
-    unlock(sessionId);
+    unlock(sessionId, ownerCheck?.expectedOwnerToken || undefined);
     return true;
 }
 
@@ -398,10 +403,10 @@ async function recoverSessionConnection(sessionId, tokenHash, deps = {}) {
 
 function scheduleHealthRecovery(sessionId, session, tokenHash, now, deps = {}) {
     const lock = deps.lockSession || lockSession;
-    if (!lock(sessionId)) return false;
+    const ownerToken = Symbol("health_recovery");
+    if (!lock(sessionId, ownerToken, "recovery")) return false;
 
     const enqueueEpoch = Number(session?._recoveryEpoch || 0);
-    const ownerToken = Symbol("health_recovery");
     session.reconnecting = true;
     session._recoveryOwnerToken = ownerToken;
     const recoveryMap = deps.recoveryTimestamps || recoveryTimestamps;
@@ -548,16 +553,30 @@ function processSessionHealthCheck(sessionId, session, now, deps = {}) {
     return false;
 }
 
-function _acquireForceReconnectLock(sessionId, session, deps = {}) {
+function _acquireForceReconnectLock(sessionId, session, forceOwnerToken, deps = {}) {
     const lock = deps.lockSession || lockSession;
     const unlock = deps.unlockSession || unlockSession;
-    if (lock(sessionId)) return { ok: true };
+    const getLockOwner = deps.getSessionLockOwner || (typeof deps.lockSession === "function" ? null : getSessionLockOwner);
+    if (lock(sessionId, forceOwnerToken, "force_reconnect")) return { ok: true };
     if (session._startupLockOwner || session.loginGeneration) {
         return { ok: false, error: "Session กำลังเริ่มเชื่อมต่ออยู่ กรุณารอสักครู่แล้วลองใหม่" };
     }
-    // Override any stale recovery lock only to re-acquire exclusivity under the new epoch.
-    unlock(sessionId);
-    if (!lock(sessionId)) {
+    if (session._stopLockOwner) {
+        return { ok: false, error: "Session กำลังหยุดการทำงานอยู่ กรุณารอสักครู่แล้วลองใหม่" };
+    }
+    const holder = typeof getLockOwner === "function" ? getLockOwner(sessionId) : null;
+    if (holder) {
+        if (holder.kind !== "recovery") {
+            return { ok: false, error: "ไม่สามารถล็อก Session สำหรับเชื่อมใหม่ได้ในขณะนี้" };
+        }
+        // Override only a verified recovery lock so active stop/startup/other locks remain intact.
+        unlock(sessionId, holder.owner);
+    } else if (session._recoveryOwnerToken || session.reconnecting) {
+        unlock(sessionId);
+    } else {
+        return { ok: false, error: "ไม่สามารถล็อก Session สำหรับเชื่อมใหม่ได้ในขณะนี้" };
+    }
+    if (!lock(sessionId, forceOwnerToken, "force_reconnect")) {
         return { ok: false, error: "ไม่สามารถล็อก Session สำหรับเชื่อมใหม่ได้ในขณะนี้" };
     }
     return { ok: true };
@@ -598,11 +617,11 @@ async function runExclusiveForceReconnect(sessionId, tokenHash, deps = {}) {
     const session = getSession(sessionId);
     if (!session) return { ok: false, error: "ไม่พบ Session ในระบบ" };
 
-    const lockResult = _acquireForceReconnectLock(sessionId, session, deps);
+    const forceOwnerToken = Symbol("force_reconnect");
+    const lockResult = _acquireForceReconnectLock(sessionId, session, forceOwnerToken, deps);
     if (!lockResult.ok) return lockResult;
 
     const nextEpoch = Number(session._recoveryEpoch || 0) + 1;
-    const forceOwnerToken = Symbol("force_reconnect");
     _prepareSessionForForceReconnect(sessionId, session, nextEpoch, forceOwnerToken);
 
     console.log(`[WORKER] 🚀 Force reconnect triggered for ${sanitizeLogText(sessionId)}`);

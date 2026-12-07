@@ -189,6 +189,17 @@ function checkAntiSpam(member, msgHistory, protConfig) {
 const INVITE_REGEX = /discord(?:app)?\.(?:com\/invite|gg)\/[a-z0-9-]+/i;
 const DISCORD_MENTION_OR_EMOJI_RE = /^<(?:@!?|@&|#|a?:\w+:)\d+>$/;
 const VALID_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/i;
+const COMMON_FILENAME_EXTENSIONS = new Set([
+    "json", "pdf", "txt", "md", "js", "ts", "jsx", "tsx", "mjs", "cjs",
+    "css", "scss", "html", "htm", "xml", "yaml", "yml", "toml", "ini", "env",
+    "log", "csv", "tsv", "sql", "sqlite", "sqlite3", "db", "bak", "tmp", "lock",
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp",
+    "mp3", "mp4", "mov", "avi", "mkv", "wav", "ogg", "webm",
+    "zip", "rar", "7z", "tar", "gz", "exe", "msi", "dmg", "apk", "iso", "bin",
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "py", "rb", "go", "rs", "java", "class", "jar", "c", "cpp", "h", "hpp",
+    "cs", "php", "sh", "bat", "ps1", "dll", "so", "dylib", "local", "internal"
+]);
 const TRAILING_PUNCTUATION_CHARS = new Set([")", "]", ">", "\"", "'", ".", ",", ";", "!", "?"]);
 const LEADING_WRAPPER_CHARS = new Set(["<", "(", "[", "\"", "'"]);
 
@@ -250,8 +261,8 @@ function parseBareDomainToken(rawToken) {
 
     const hostname = normalizeDomain(hostOnly);
     if (!hostname) return null;
-    const tld = hostname.slice(hostname.lastIndexOf(".") + 1);
-    if (!VALID_TLD_RE.test(tld)) return null;
+    const tld = hostname.slice(hostname.lastIndexOf(".") + 1).toLowerCase();
+    if (!VALID_TLD_RE.test(tld) || COMMON_FILENAME_EXTENSIONS.has(tld)) return null;
     return { candidate: cleaned, hostname };
 }
 

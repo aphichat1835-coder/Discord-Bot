@@ -178,12 +178,18 @@ test("lifecycle stopVerificationRuntime during startVerificationRuntime maintena
         assert.equal(drainCalled, true);
         assert.equal(getVerificationDiagnostics().timerActive, false);
     } finally {
-        releaseMaintenance?.();
-        await stopVerificationRuntime({
-            oauthTokenManager: { start: async () => {}, stop: async () => {} }
-        }).catch(() => {});
-        webhookManager.resume = origResume;
-        webhookManager.performStartupRecovery = origStartupRecovery;
-        webhookManager.stopAndDrain = origStopAndDrain;
+        try {
+            releaseMaintenance?.();
+            await Promise.race([
+                stopVerificationRuntime({
+                    oauthTokenManager: { start: async () => {}, stop: async () => {} }
+                }).catch(() => {}),
+                new Promise((resolve) => setTimeout(resolve, 250))
+            ]);
+        } finally {
+            webhookManager.resume = origResume;
+            webhookManager.performStartupRecovery = origStartupRecovery;
+            webhookManager.stopAndDrain = origStopAndDrain;
+        }
     }
 });

@@ -773,7 +773,7 @@ ${navBar("/logs")}
         const nearBottom=term.scrollHeight-term.scrollTop-term.clientHeight<80;
         const clsMap={info:'info',ok:'ok',warn:'warn',error:'error'};
         const frag=document.createDocumentFragment();
-        items.slice().reverse().forEach(function(l){
+        items.forEach(function(l){
             const d=document.createElement('div');
             d.className='log-line '+(clsMap[l.type]||'info');
             d.textContent='['+(l.time||'')+'] '+(l.msg||'');
@@ -2563,6 +2563,7 @@ module.exports = {
     escapeHtml,
     BASE_CSS,
     _test: {
-        pageApproved
+        pageApproved,
+        pageLogs
     }
 };

@@ -107,7 +107,7 @@ async function discordFetch(token, path, options = {}, policy = {}) {
         let data;
         try { data = JSON.parse(text); } catch { data = text; }
         if (!res.ok) {
-            const retryAfterMs = parseRetryAfterFromHeadersAndData(res.headers, data);
+            const retryAfterMs = parseRetryAfterFromHeadersAndData(res.headers, data, { maxDelayMs: 600000 });
             throw new DiscordApiError(res.status, path, data, { headers: res.headers, retryAfterMs });
         }
         return data;
@@ -704,5 +704,6 @@ module.exports = {
     QuestCompatibilityError,
     isFatalAuthError,
     isTransientNetworkError,
-    classifyQuestStartupFetchError
+    classifyQuestStartupFetchError,
+    _test: { discordFetch }
 };

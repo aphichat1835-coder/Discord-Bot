@@ -249,5 +249,75 @@ describe('Discord API memory guards', () => {
             }
         }
     });
+
+    test('fetchWithRetry balances socket slots across retries and queues excess concurrency without burning request timeout', async () => {
+        const https = require('node:https');
+        const { EventEmitter } = require('node:events');
+        const origHttpsRequest = https.request;
+
+        let calls = 0;
+        let maxConcurrent = 0;
+        let currentConcurrent = 0;
+        const pendingResolvers = [];
+
+        https.request = (_opts, cb) => {
+            calls += 1;
+            const callIdx = calls;
+            currentConcurrent += 1;
+            if (currentConcurrent > maxConcurrent) maxConcurrent = currentConcurrent;
+
+            const req = new EventEmitter();
+            req.write = () => {};
+            req.destroy = (err) => {
+                currentConcurrent = Math.max(0, currentConcurrent - 1);
+                req.emit('error', err || new Error('destroyed'));
+            };
+            req.end = () => {
+                pendingResolvers.push(() => {
+                    currentConcurrent = Math.max(0, currentConcurrent - 1);
+                    const res = new EventEmitter();
+                    res.statusCode = callIdx === 1 ? 500 : 200;
+                    res.headers = { 'content-type': 'application/json' };
+                    cb(res);
+                    res.emit('data', Buffer.from('{"ok":true}'));
+                    res.emit('end');
+                });
+            };
+            return req;
+        };
+
+        try {
+            // 1. Retry case releases slot once per attempt
+            const retryPromise = discordAPI.apiFetch('/users/@me', { retries: 2, timeoutMs: 1000 });
+            await new Promise((r) => setTimeout(r, 10));
+            pendingResolvers.shift()?.();
+            await new Promise((r) => setTimeout(r, 300));
+            pendingResolvers.shift()?.();
+            const retryRes = await retryPromise;
+            expect(retryRes.status).toBe(200);
+            expect(discordAPI.getDiscordApiDiagnostics().activeSlots).toBe(0);
+
+            // 2. Burst of 70 requests caps active slots at 64 and queues the extra 6 cleanly
+            const burstPromises = Array.from({ length: 70 }, () =>
+                discordAPI.apiFetch('/users/@me', { retries: 1, timeoutMs: 1000 })
+            );
+            await new Promise((r) => setTimeout(r, 15));
+            const midDiag = discordAPI.getDiscordApiDiagnostics();
+            expect(midDiag.activeSlots).toBe(64);
+            expect(midDiag.queued).toBe(6);
+
+            while (pendingResolvers.length > 0) {
+                pendingResolvers.shift()?.();
+                await new Promise((r) => setTimeout(r, 2));
+            }
+            const burstResults = await Promise.all(burstPromises);
+            expect(burstResults.every((r) => r.status === 200)).toBe(true);
+            expect(maxConcurrent).toBeLessThanOrEqual(64);
+            expect(discordAPI.getDiscordApiDiagnostics().activeSlots).toBe(0);
+            expect(discordAPI.getDiscordApiDiagnostics().queued).toBe(0);
+        } finally {
+            https.request = origHttpsRequest;
+        }
+    });
 });
 

@@ -870,7 +870,8 @@ function makeFakeDiscordToken(idSeed) {
 }
 
 test("checkProtectedCommandAccess rejects non-owner on quest and allows owner", async () => {
-    const ownerId = config.system?.ownerId || "661415152146710558";
+    const { getConfiguredOwnerIds } = require("../core/env");
+    const ownerId = getConfiguredOwnerIds(config)[0] || "661415152146710558";
     const replies = [];
     const nonOwnerInteraction = {
         guild: { id: "g-test-1" },
@@ -1149,7 +1150,8 @@ test("commands/quest handles 50013 banner fallback, stop panel listing active on
     const origStopJob = runnerManager.stopJob;
     const origListScheduled = scheduledRunnerStore.listScheduledRunners;
     const origStartUserSession = runnerManager.startUserQuestSession;
-    const ownerId = config.system?.ownerId || "661415152146710558";
+    const { getConfiguredOwnerIds } = require("../core/env");
+    const ownerId = getConfiguredOwnerIds(config)[0] || "661415152146710558";
 
     try {
         runnerManager.getUserJobs = () => [
@@ -2224,5 +2226,152 @@ test("runnerManager: non-transient QuestCompatibilityError propagates without ma
         questDm.sendQuestSummaryDM = origSendSummaryDm;
         questDm.sendNoQuestsDM = origSendNoQuestsDm;
         questDm.sendQuestAuthFailureDM = origSendAuthFailDm;
+    }
+});
+
+test("commands/quest pagination keeps one-shot jobs selectable beyond 25 schedules, stopAll reports deletion failures, 50013 propagates, progress does not block admission, and questSession preserves >60s 429 cooldown", async () => {
+    const origGetUserJobs = runnerManager.getUserJobs;
+    const origStopJob = runnerManager.stopJob;
+    const origStopAllForUser = runnerManager.stopAllForUser;
+    const origStopScheduledAndDelete = runnerManager.stopScheduledJobAndDelete;
+    const origListScheduled = scheduledRunnerStore.listScheduledRunners;
+    const origDeleteScheduled = scheduledRunnerStore.deleteScheduledRunner;
+    const origStartUserSession = runnerManager.startUserQuestSession;
+    const { getConfiguredOwnerIds } = require("../core/env");
+    const ownerId = getConfiguredOwnerIds(config)[0] || "661415152146710558";
+
+    try {
+        runnerManager.getUserJobs = () => [
+            { key: "oneshot_full_menu", mode: "oneshot", username: "one_shot_vip", accountId: "acc-os" }
+        ];
+        scheduledRunnerStore.listScheduledRunners = async () => Array.from({ length: 25 }, (_, i) => ({
+            _id: i + 1,
+            username: `sched_${i + 1}`,
+            nextCheckAt: null
+        }));
+        runnerManager.stopAllForUser = () => 1;
+        runnerManager.stopJob = () => false;
+        let stopDeleteCalls = 0;
+        runnerManager.stopScheduledJobAndDelete = async (_owner, schedId) => {
+            stopDeleteCalls += 1;
+            if (schedId === "2") return { stopped: false, ok: false, deleted: false, missing: false, error: new Error("DB_BUSY") };
+            return { stopped: false, ok: true, deleted: true, missing: false };
+        };
+
+        await withFreshModules(["../quest", "../commands/quest"], async ([_freshQuestIdx, freshQuestCommand]) => {
+            // 1. 25 Auto Daily + 1 active One-Shot renders paginated stop menu with One-Shot selectable
+            const pageReplies = [];
+            await freshQuestCommand.handleQuestButton({
+                customId: IDS.BTN_QUEST_STOP,
+                user: { id: "u-full" },
+                deferred: true,
+                replied: false,
+                deferReply: async () => {},
+                editReply: async (payload) => pageReplies.push(payload)
+            });
+            const page0Menu = pageReplies[0].components[0].components[0].toJSON();
+            assert.equal(page0Menu.options.some((o) => o.value === "job:oneshot_full_menu"), true);
+            const page0Buttons = pageReplies[0].components[1].components.map((c) => c.toJSON().custom_id);
+            assert.ok(page0Buttons.some((id) => id.includes(":next:1")));
+
+            // 2. Stop All reports incomplete work and keeps Refresh/Stop All buttons when deletion fails
+            const stopAllUpdates = [];
+            await freshQuestCommand.handleQuestButton({
+                customId: IDS.BTN_QUEST_STOP_ALL,
+                user: { id: "u-full" },
+                deferred: true,
+                replied: false,
+                deferUpdate: async () => {},
+                editReply: async (payload) => stopAllUpdates.push(payload)
+            });
+            assert.equal(stopDeleteCalls, 25);
+            assert.match(stopAllUpdates[0].content, /ตาราง Auto Daily ลบไม่สำเร็จ/);
+            assert.equal(stopAllUpdates[0].components.length, 1);
+
+            // 3. Failed 50013 bannerless retry propagates to error handler
+            await assert.rejects(
+                freshQuestCommand.handleQuestCommand({
+                    user: { id: ownerId },
+                    options: { getSubcommand: () => "panel", getBoolean: () => false, getChannel: () => null },
+                    deferred: true,
+                    replied: false,
+                    deferReply: async () => {},
+                    editReply: async (payload) => {
+                        if (payload.files) throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+                        throw new Error("Discord outage during fallback");
+                    }
+                }),
+                /Discord outage during fallback/
+            );
+
+            // 4. Slow progress edit does not overwrite final modal reply
+            let releaseSlowProgress;
+            const slowProgressGate = new Promise((resolve) => { releaseSlowProgress = resolve; });
+            const modalEdits = [];
+            let progressInvoked = false;
+            const origDateNow = Date.now;
+            let virtualNow = origDateNow();
+            Date.now = () => virtualNow;
+            runnerManager.startUserQuestSession = async ({ onProgress }) => {
+                virtualNow += 2500;
+                onProgress?.(1, 2);
+                progressInvoked = true;
+                return [{ started: true, line: "FINAL_OK" }];
+            };
+            try {
+                await withFreshModules(["../quest", "../commands/quest"], async ([_qIdx2, modalQuestCmd]) => {
+                    const submitPromise = modalQuestCmd.handleQuestModalSubmit({
+                        customId: IDS.MODAL_QUEST_RUN,
+                        guildId: "g-1",
+                        channelId: "c-1",
+                        user: { id: ownerId, username: "owner" },
+                        fields: { getTextInputValue: () => `${makeFakeDiscordToken("1")}\n${makeFakeDiscordToken("2")}` },
+                        deferReply: async () => {},
+                        editReply: async (payload) => {
+                            if (String(payload.content).includes("1/2")) {
+                                await slowProgressGate;
+                            }
+                            modalEdits.push(payload.content);
+                        }
+                    });
+                    await new Promise((r) => setTimeout(r, 20));
+                    assert.equal(progressInvoked, true);
+                    releaseSlowProgress();
+                    await submitPromise;
+                });
+                assert.match(modalEdits[modalEdits.length - 1], /FINAL_OK/);
+            } finally {
+                Date.now = origDateNow;
+            }
+        });
+
+        // 5. questSession._test.discordFetch preserves 65s retryAfterMs metadata on POST 429
+        const tokenCoordinator = require("../tokens/tokenCoordinator");
+        const origExecute = tokenCoordinator.executeWithToken;
+        const originalFetch = global.fetch;
+        try {
+            tokenCoordinator.executeWithToken = async (_t, _s, fn) => fn();
+            global.fetch = async () => ({
+                ok: false,
+                status: 429,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: async () => JSON.stringify({ retry_after: 65 })
+            });
+            await assert.rejects(
+                () => questSession._test.discordFetch(makeFakeDiscordToken("65"), "/quests/1/heartbeat", { method: "POST" }),
+                (err) => Number(err?.retryAfterMs) === 65000
+            );
+        } finally {
+            tokenCoordinator.executeWithToken = origExecute;
+            global.fetch = originalFetch;
+        }
+    } finally {
+        runnerManager.getUserJobs = origGetUserJobs;
+        runnerManager.stopJob = origStopJob;
+        runnerManager.stopAllForUser = origStopAllForUser;
+        runnerManager.stopScheduledJobAndDelete = origStopScheduledAndDelete;
+        scheduledRunnerStore.listScheduledRunners = origListScheduled;
+        scheduledRunnerStore.deleteScheduledRunner = origDeleteScheduled;
+        runnerManager.startUserQuestSession = origStartUserSession;
     }
 });

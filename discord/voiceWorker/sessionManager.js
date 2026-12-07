@@ -20,15 +20,9 @@ const webhooks = require("../core/webhooks");
 // ════════════════════════════════════════════════════════════════════════════
 const sessions = new Map();
 const reconnectTracking = new Map();
-const sessionLocks = new Set();
+const sessionLocks = new Map();
+const DEFAULT_LOCK_OWNER = Symbol("generic_session_lock");
 const settingsCache = new Map();
-let createSessionAdmissionQueue = Promise.resolve();
-
-function withCreateSessionAdmissionLock(task) {
-    const next = createSessionAdmissionQueue.then(task, task);
-    createSessionAdmissionQueue = next.catch(() => {});
-    return next;
-}
 const RETIRED_ENTERPRISE_AUDIT_SETTINGS = /^(?:audit_|logChannelMapExtra_)/;
 const INTERNAL_EVENT_SETTINGS = /^internal_event_/;
 const RETIRED_ENTERPRISE_AUDIT_PREFIXES = ["audit_", "logChannelMapExtra_"];
@@ -949,7 +943,7 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
         }
     }
 
-    const sessionData = await withCreateSessionAdmissionLock(async () => {
+    const sessionData = (() => {
 
         /*
          * Defensive invariant:
@@ -1041,7 +1035,7 @@ async function createSession(token, serverId, voiceId, serverName, ownerId, owne
             client: null
         });
         return nextSessionData;
-    });
+    })();
 
     console.log(`[SESSION] ✅ Voice session created: ${sanitizeLogText(getSafeSessionId(sessionId))} guild=${sanitizeLogText(serverId)} owner=${sanitizeLogText(ownerId || "unknown")}`);
     systemMetrics.increment("requests");
@@ -1467,14 +1461,22 @@ async function pauseSession(sessionId) {
 // ════════════════════════════════════════════════════════════════════════════
 //  🛡️ REGION 9: RECONNECT TRACKING / LOCKS
 // ════════════════════════════════════════════════════════════════════════════
-function acquireSessionLock(sessionId) {
+function acquireSessionLock(sessionId, owner = DEFAULT_LOCK_OWNER, kind = typeof owner === "string" ? owner : "generic") {
     if (sessionLocks.has(sessionId)) return false;
-    sessionLocks.add(sessionId);
+    sessionLocks.set(sessionId, { owner, kind });
     return true;
 }
 
-function releaseSessionLock(sessionId) {
-    sessionLocks.delete(sessionId);
+function releaseSessionLock(sessionId, expectedOwner = null) {
+    if (expectedOwner != null) {
+        const entry = sessionLocks.get(sessionId);
+        if (!entry || entry.owner !== expectedOwner) return false;
+    }
+    return sessionLocks.delete(sessionId);
+}
+
+function getSessionLockOwner(sessionId) {
+    return sessionLocks.get(sessionId) || null;
 }
 
 function isSessionLocked(sessionId) {
@@ -2064,6 +2066,7 @@ module.exports = {
     // Reconnect / locks
     acquireSessionLock,
     releaseSessionLock,
+    getSessionLockOwner,
     isSessionLocked,
     getReconnectInfo,
     resetReconnectInfo,
@@ -2146,7 +2149,6 @@ module.exports = {
         setSettingCacheForTest: (key, value) => settingsCache.set(key, value),
         clearSettingCacheForTest: (key) => (key === undefined ? settingsCache.clear() : settingsCache.delete(key)),
         resetDbAlertState: () => { lastConnectionLostAlertAt = 0; },
-        withCreateSessionAdmissionLock,
         setDbConnectedForTest: (v) => { dbConnected = Boolean(v); },
         sessions
     }

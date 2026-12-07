@@ -353,8 +353,18 @@ function handleUnsuccessfulTokenResponse(userRes, cleanToken) {
     return classifyUserResponseError(userRes.status, cleanToken);
 }
 
-async function resolveBotTokenProfile(user, cleanToken) {
-    tokenCoordinator.releaseQuarantine(cleanToken);
+function completeValidatedTokenState(cleanToken, profile, { wasQuarantined, initialGen }) {
+    const currentGen = Number(tokenCoordinator.getQuarantineGeneration?.(cleanToken) || 0);
+    if (currentGen !== initialGen) {
+        return;
+    }
+    if (wasQuarantined) {
+        tokenCoordinator.releaseQuarantine(cleanToken, { profile, expectedGeneration: initialGen });
+    }
+    tokenCoordinator.cacheTokenProfile(cleanToken, profile);
+}
+
+async function resolveBotTokenProfile(user, cleanToken, validationSnapshot) {
     tokenCoordinator.setTokenType(cleanToken, 'bot');
     let appData = null;
     let guilds = null;
@@ -367,13 +377,26 @@ async function resolveBotTokenProfile(user, cleanToken) {
         // Fallback to basic profile if extra probes fail
     }
     const botProfile = buildValidBotProfile(user, cleanToken, { appData, guilds });
-    if (guilds !== null) {
-        tokenCoordinator.cacheTokenProfile(cleanToken, botProfile);
+    const currentGen = Number(tokenCoordinator.getQuarantineGeneration?.(cleanToken) || 0);
+    if (currentGen === validationSnapshot.initialGen) {
+        if (validationSnapshot.wasQuarantined) {
+            tokenCoordinator.releaseQuarantine(cleanToken, {
+                profile: botProfile,
+                expectedGeneration: validationSnapshot.initialGen
+            });
+        }
+        if (guilds !== null) {
+            tokenCoordinator.cacheTokenProfile(cleanToken, botProfile);
+        }
     }
     return botProfile;
 }
 
 async function resolveTokenProfileUnderLock(cleanToken) {
+    const validationSnapshot = {
+        wasQuarantined: Boolean(tokenCoordinator.isQuarantined?.(cleanToken)),
+        initialGen: Number(tokenCoordinator.getQuarantineGeneration?.(cleanToken) || 0)
+    };
     const { userRes, isBot } = await fetchUserOrBotResponse(cleanToken);
     if (!userRes.ok) {
         return handleUnsuccessfulTokenResponse(userRes, cleanToken);
@@ -381,7 +404,7 @@ async function resolveTokenProfileUnderLock(cleanToken) {
 
     const user = await userRes.json();
     if (user.bot || isBot) {
-        return resolveBotTokenProfile(user, cleanToken);
+        return resolveBotTokenProfile(user, cleanToken, validationSnapshot);
     }
 
     const hasNitro = Number(user.premium_type || 0) > 0;
@@ -390,8 +413,7 @@ async function resolveTokenProfileUnderLock(cleanToken) {
         : { expireDays: 0, expireDate: null };
 
     const validProfile = buildValidTokenProfile(user, cleanToken, nitroData);
-    tokenCoordinator.releaseQuarantine(cleanToken);
-    tokenCoordinator.cacheTokenProfile(cleanToken, validProfile);
+    completeValidatedTokenState(cleanToken, validProfile, validationSnapshot);
     return validProfile;
 }
 

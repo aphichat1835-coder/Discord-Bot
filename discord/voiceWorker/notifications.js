@@ -454,9 +454,6 @@ function createVoiceNotificationSystem(options = {}) {
                 }
             }
 
-            if (session.reconnecting && session.recoveryState) {
-                session.recoveryState.lastAttemptAt = now();
-            }
             syncOwnerLog(sessionId).catch(() => {});
 
             return { ...session.recoveryState };
@@ -536,7 +533,16 @@ function createVoiceNotificationSystem(options = {}) {
     async function markReady(sessionId, context = {}) {
         const transition = await serialize(sessionId, async () => {
             const session = getSession(sessionId);
-            if (!session) return null;
+            if (!session) return { skipped: true, reason: "session_missing" };
+            if (typeof context.isOwnerCurrent === "function" && !context.isOwnerCurrent(session)) {
+                return { skipped: true, reason: "owner_superseded" };
+            }
+            if (context.expectedEpoch !== undefined && context.expectedEpoch !== null && Number(session._recoveryEpoch || 0) !== context.expectedEpoch) {
+                return { skipped: true, reason: "owner_superseded" };
+            }
+            if (context.expectedOwnerToken && session._recoveryOwnerToken !== context.expectedOwnerToken) {
+                return { skipped: true, reason: "owner_superseded" };
+            }
             ensureRuntimeState(session);
             const previous = { ...session.recoveryState };
             const previousVoiceReadyAt = Number(session.voiceReadyAt || 0);
@@ -557,9 +563,11 @@ function createVoiceNotificationSystem(options = {}) {
             };
             cancelIncidentTimer(sessionId);
             await persist(sessionId);
-            return { previous, previousVoiceReadyAt, readyAt };
+            return { skipped: false, previous, previousVoiceReadyAt, readyAt };
         });
-        if (!transition) return { status: "skipped", reason: "session_missing" };
+        if (!transition || transition.skipped) {
+            return { status: "skipped", reason: transition?.reason || "session_missing" };
+        }
 
         const tracker = recoveryTrackers.get(sessionId);
         if (tracker) {

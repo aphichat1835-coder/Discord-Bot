@@ -33,6 +33,7 @@ const lookupCircuit = {
     failures: 0,
     openUntil: 0,
     halfOpenProbeInFlight: false,
+    halfOpenProbeOwner: null,
     lastError: null
 };
 
@@ -1200,30 +1201,30 @@ function recordLookupSuccess() {
     lookupCircuit.failures = 0;
     lookupCircuit.openUntil = 0;
     lookupCircuit.halfOpenProbeInFlight = false;
+    lookupCircuit.halfOpenProbeOwner = null;
     lookupCircuit.lastError = null;
 }
 
 function resetLookupState({
-    failures = 0,
-    openUntil = 0,
-    halfOpenProbeInFlight = false,
-    lastError = null,
-    clearCache = true,
-    clearInFlight = true
+    failures = 0, openUntil = 0, halfOpenProbeInFlight = false,
+    halfOpenProbeOwner = null, lastError = null, clearCache = true, clearInFlight = true
 } = {}) {
-    lookupCircuit.failures = failures;
-    lookupCircuit.openUntil = openUntil;
-    lookupCircuit.halfOpenProbeInFlight = halfOpenProbeInFlight;
-    lookupCircuit.lastError = lastError;
+    Object.assign(lookupCircuit, { failures, openUntil, halfOpenProbeInFlight, halfOpenProbeOwner, lastError });
     if (clearCache) lookupCache.clear();
     if (clearInFlight) inFlightLookups.clear();
 }
 
-function recordLookupFailure(err) {
+function recordLookupFailure(err, options = {}) {
+    const probeOwner = options?.probeOwner || null;
+    if (lookupCircuit.halfOpenProbeInFlight && lookupCircuit.halfOpenProbeOwner && probeOwner !== lookupCircuit.halfOpenProbeOwner) {
+        return;
+    }
     lookupCircuit.failures += 1;
-    lookupCircuit.halfOpenProbeInFlight = false;
+    if (!lookupCircuit.halfOpenProbeOwner || probeOwner === lookupCircuit.halfOpenProbeOwner) {
+        lookupCircuit.halfOpenProbeInFlight = false;
+        lookupCircuit.halfOpenProbeOwner = null;
+    }
     lookupCircuit.lastError = String(err?.message || err?.name || 'lookup_failed').slice(0, 200);
-
     if (lookupCircuit.failures >= IP_LOOKUP_CIRCUIT_FAIL_THRESHOLD) {
         lookupCircuit.openUntil = Date.now() + IP_LOOKUP_CIRCUIT_OPEN_MS;
     }
@@ -1416,8 +1417,10 @@ async function lookupIP(ip) {
     }
 
     const isHalfOpenProbe = lookupCircuit.openUntil > 0 && lookupCircuit.openUntil <= Date.now();
+    const probeOwner = isHalfOpenProbe ? Symbol("ip_lookup_probe") : null;
     if (isHalfOpenProbe) {
         lookupCircuit.halfOpenProbeInFlight = true;
+        lookupCircuit.halfOpenProbeOwner = probeOwner;
     }
 
     const lookupPromise = (async () => {
@@ -1426,7 +1429,7 @@ async function lookupIP(ip) {
             lookup = await lookupAcrossProviders(ip);
             recordLookupSuccess();
         } catch (err) {
-            recordLookupFailure(err);
+            recordLookupFailure(err, { probeOwner });
             throw err;
         }
         setCachedLookup(ip, lookup);
@@ -1435,8 +1438,9 @@ async function lookupIP(ip) {
         if (inFlightLookups.get(cacheKey) === lookupPromise) {
             inFlightLookups.delete(cacheKey);
         }
-        if (isHalfOpenProbe) {
+        if (isHalfOpenProbe && lookupCircuit.halfOpenProbeOwner === probeOwner) {
             lookupCircuit.halfOpenProbeInFlight = false;
+            lookupCircuit.halfOpenProbeOwner = null;
         }
     });
 

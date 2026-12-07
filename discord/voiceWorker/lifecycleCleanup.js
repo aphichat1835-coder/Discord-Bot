@@ -2,6 +2,7 @@
 
 const { VoiceConnectionStatus, getVoiceConnection, generateDependencyReport } = require("@discordjs/voice");
 const { sanitizeLifecycleError } = require("./session");
+const { sanitizeLogText } = require("../core/safeLogger");
 const { delay } = require("./config");
 const { countOtherActiveSessionsForClient, cleanupSessionClientIfUnused, getSessionClientFromPool } = require("./session");
 
@@ -76,11 +77,14 @@ async function waitForSelfVoiceExit(clientRef, session, timeoutMs = 1200) {
     return poll();
 }
 
-async function waitForTargetVoice(clientRef, session, timeoutMs = 3000, connection = null) {
+async function waitForTargetVoice(clientRef, session, timeoutMs = 3000, connection = null, { inspectableTimeoutMs = null } = {}) {
     const started = Date.now();
     async function poll() {
         const info = getSelfVoiceStateInfo(clientRef, session);
-        if (info.inTargetChannel || (Date.now() - started >= timeoutMs)) {
+        const budgetMs = (info.inspectable && !info.inTargetChannel && Number.isFinite(inspectableTimeoutMs))
+            ? Math.max(timeoutMs, inspectableTimeoutMs)
+            : timeoutMs;
+        if (info.inTargetChannel || (Date.now() - started >= budgetMs)) {
             return info;
         }
         await delay(150);
@@ -259,6 +263,47 @@ function attachNetworking4017Listener(connection, onClose4017) {
     });
 }
 
+function cleanupStaleConnectionIfPresent(session, guildId, channelId, sessionId, deps = {}) {
+    const existingConn = session.connection;
+    if (!existingConn || existingConn.state?.status === VoiceConnectionStatus.Destroyed) {
+        return false;
+    }
+    const sameGuild = String(existingConn.joinConfig?.guildId) === String(guildId);
+    const sameChannel = String(existingConn.joinConfig?.channelId) === String(channelId);
+
+    const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
+    const voiceInfo = inspectVoice(session?.client, session);
+    const ghostSuspected = Boolean(voiceInfo?.inspectable && !voiceInfo.inTargetGuild);
+
+    if (sameGuild && sameChannel && existingConn.state.status === VoiceConnectionStatus.Ready && !ghostSuspected) {
+        console.log(`[WORKER] ♻️ Reusing own ready connection for ${sanitizeLogText(sessionId)}`);
+        return true;
+    }
+
+    try {
+        console.log(`[WORKER] 🧹 Destroying own stale ${existingConn.state?.status || "unknown"} connection for ${sanitizeLogText(sessionId)}`);
+        existingConn.destroy();
+    } catch {}
+    session.connection = null;
+    return false;
+}
+
+function isConnectOwnerCurrent(sessionId, session, deps = {}, defaultGetSession = null, defaultShuttingDown = false) {
+    const shuttingDown = typeof deps.isShuttingDown === "function" ? deps.isShuttingDown() : Boolean(defaultShuttingDown);
+    if (shuttingDown) return false;
+    const getSession = deps.getSession || defaultGetSession;
+    const latest = typeof getSession === "function" ? getSession(sessionId) : session;
+    const expectedSession = deps._expectedSession || session;
+    if (!latest || (expectedSession && latest !== expectedSession)) return false;
+    if (deps._expectedEpoch !== undefined && deps._expectedEpoch !== null && Number(latest._recoveryEpoch || 0) !== deps._expectedEpoch) {
+        return false;
+    }
+    if (deps._recoveryOwnerToken && latest._recoveryOwnerToken !== deps._recoveryOwnerToken) {
+        return false;
+    }
+    return true;
+}
+
 module.exports = {
     getVoiceGroup,
     destroyConnectionObject,
@@ -273,5 +318,7 @@ module.exports = {
     cleanupSessionVoiceConnection,
     logVoiceDependencyStatusOnce,
     classifyStartFailure,
-    attachNetworking4017Listener
+    attachNetworking4017Listener,
+    cleanupStaleConnectionIfPresent,
+    isConnectOwnerCurrent
 };

@@ -130,9 +130,26 @@ class DmNotificationRepository {
             ? recordData.payload
             : JSON.stringify(recordData.payload || {});
 
+        const resolveNumeric = (value, fallback) => {
+            if (value === undefined || value === null || value === "") return fallback;
+            const num = Number(value);
+            return Number.isFinite(num) ? num : fallback;
+        };
+        const resolveInt = (value, fallback) => {
+            if (value === undefined || value === null || value === "") return fallback;
+            const parsed = Number.parseInt(value, 10);
+            return Number.isInteger(parsed) ? parsed : fallback;
+        };
+
         const expiresAt = recordData.expiresAt instanceof Date
-            ? recordData.expiresAt.getTime()
-            : (Number(recordData.expiresAt) || (now + 7 * 24 * 60 * 60 * 1000));
+            ? resolveNumeric(recordData.expiresAt.getTime(), now + 7 * 24 * 60 * 60 * 1000)
+            : resolveNumeric(recordData.expiresAt, now + 7 * 24 * 60 * 60 * 1000);
+        const priorityRank = resolveInt(recordData.priorityRank, 2);
+        const attempts = resolveInt(recordData.attempts, 0);
+        const nextAttemptAt = resolveNumeric(recordData.nextAttemptAt, now);
+        const sentAt = resolveNumeric(recordData.sentAt, null);
+        const createdAt = resolveNumeric(recordData.createdAt, now);
+        const updatedAt = resolveNumeric(recordData.updatedAt, now);
 
         const stmt = this._prepare(`
             INSERT INTO dm_notifications (
@@ -148,15 +165,15 @@ class DmNotificationRepository {
                 String(recordData.recipientId),
                 String(recordData.category),
                 String(recordData.priority || "normal"),
-                Number.parseInt(recordData.priorityRank, 10) || 2,
+                priorityRank,
                 payloadJson,
                 String(recordData.status || "pending"),
-                Number.parseInt(recordData.attempts, 10) || 0,
-                Number(recordData.nextAttemptAt) || now,
+                attempts,
+                nextAttemptAt,
                 recordData.lastError ? String(recordData.lastError) : null,
-                recordData.sentAt ? Number(recordData.sentAt) : null,
-                Number(recordData.createdAt) || now,
-                Number(recordData.updatedAt) || now,
+                sentAt,
+                createdAt,
+                updatedAt,
                 expiresAt
             );
             return this.findById(info.lastInsertRowid);
