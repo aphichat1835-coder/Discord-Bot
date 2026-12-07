@@ -142,7 +142,7 @@ async function showQuestModal(interaction, mode = 'oneshot', targetChannelId = n
 const STOP_PANEL_PAGE_SIZE = 25;
 
 function buildStopPanelActionRow({ page = 0, totalPages = 1 } = {}) {
-    const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '<a:CROSS_pmt:1553833049135906816>';
+    const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '❌';
     const refreshId = totalPages > 1 ? `${IDS.BTN_QUEST_REFRESH}:${page}` : IDS.BTN_QUEST_REFRESH;
     const buttons = [];
 
@@ -191,9 +191,9 @@ async function buildStopPanelPayload(ownerId, { page = 0 } = {}) {
     const oneShotJobs = getUserJobs(ownerId, { mode: 'oneshot' });
     const totalActive = rows.length + oneShotJobs.length;
 
-    const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '<a:CROSS_pmt:1553833049135906816>';
-    const snEmoji = config.emojis?.sn_pmt || config.emojis?.check_white || '<a:sn_pmt:1559878089750749244>';
-    const bellEmoji = config.emojis?.bell_pmt || config.emojis?.bell || '<a:bell_pmt:1559247893343248438>';
+    const crossEmoji = config.emojis?.CROSS_pmt || config.emojis?.error || '❌';
+    const snEmoji = config.emojis?.sn_pmt || config.emojis?.check_white || '✅';
+    const bellEmoji = config.emojis?.bell_pmt || config.emojis?.bell || '🔔';
     const discordEmoji = config.emojis?.Discord_pmt || config.emojis?.server_icon || '<:Discord_pmt:1553835220912840814>';
 
     if (totalActive === 0) {

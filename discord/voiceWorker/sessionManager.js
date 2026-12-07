@@ -1469,8 +1469,7 @@ function acquireSessionLock(sessionId, owner = DEFAULT_LOCK_OWNER, kind = typeof
 
 function releaseSessionLock(sessionId, expectedOwner = null) {
     if (expectedOwner != null) {
-        const entry = sessionLocks.get(sessionId);
-        if (!entry || entry.owner !== expectedOwner) return false;
+        if (sessionLocks.get(sessionId)?.owner !== expectedOwner) return false;
     }
     return sessionLocks.delete(sessionId);
 }
