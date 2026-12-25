@@ -34,6 +34,7 @@ function readLinuxBootId() {
 function readLinuxProcessStartTicks(pid) {
     if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
     try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         const statText = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); // nosemgrep -- pid is a validated positive integer.
         const rparen = statText.lastIndexOf(")");
         if (rparen === -1) return null;
@@ -94,6 +95,7 @@ function resolveCanonicalBackupDir(backupDir) {
     }
     const resolvedDir = path.resolve(backupDir); // nosemgrep -- backupDir validated as non-empty string without null bytes.
     try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         return fs.realpathSync(resolvedDir); // nosemgrep -- canonicalizes validated internal backupDir before deriving lock paths.
     } catch {
         return resolvedDir;
@@ -107,6 +109,7 @@ function tryWriteNewBackupLock(lockPath, lockId = crypto.randomUUID()) {
     const tempPath = `${lockPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
     let fd = null;
     try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         fd = fs.openSync(tempPath, "wx", 0o600); // nosemgrep -- tempPath is unique under validated backupDir for atomic linkSync publish.
         const payload = JSON.stringify({
             pid: process.pid,
@@ -116,14 +119,17 @@ function tryWriteNewBackupLock(lockPath, lockId = crypto.randomUUID()) {
             linuxBootId: readLinuxBootId(),
             linuxStartTicks: readLinuxProcessStartTicks(process.pid)
         });
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         fs.writeFileSync(fd, payload); // nosemgrep -- writes complete JSON payload before publishing lockPath via linkSync.
         fs.closeSync(fd);
         fd = null;
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         fs.linkSync(tempPath, lockPath); // nosemgrep -- atomic exclusive publish; fails with EEXIST if lockPath already exists.
     } finally {
         if (fd !== null) {
             try { fs.closeSync(fd); } catch (_) {}
         }
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         try { fs.unlinkSync(tempPath); } catch (_) {} // nosemgrep -- cleans up staging file created by this attempt.
     }
 }
@@ -145,7 +151,9 @@ function inspectBackupLock(lockPath, lockOptions) {
     let stat = null;
     let content = null;
     try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         stat = fs.statSync(lockPath); // nosemgrep -- lockPath is resolved inside validated backupDir.
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         content = fs.readFileSync(lockPath, "utf8"); // nosemgrep -- lockPath is resolved inside validated backupDir.
     } catch (err) {
         if (err?.code === "ENOENT") {
@@ -177,6 +185,7 @@ function tryRemoveOwnedLockFile(lockPath, expectedLockId) {
     if (!isValidBackupLockFilename(lockPath)) return false;
     let parsed = null;
     try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         const content = fs.readFileSync(lockPath, "utf8"); // nosemgrep -- lockPath is validated backup lock inside backupDir.
         parsed = JSON.parse(content);
     } catch (err) {
@@ -187,6 +196,7 @@ function tryRemoveOwnedLockFile(lockPath, expectedLockId) {
         return false;
     }
     try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         fs.unlinkSync(lockPath); // nosemgrep -- lock ownership verified via unique lockId before removal.
         return true;
     } catch (err) {
@@ -246,6 +256,7 @@ function recoverObservedStaleBackupLock(lockPath, observed, lockOptions, acquire
             return { acquired: false, retry: false };
         }
         try {
+            // eslint-disable-next-line security/detect-non-literal-fs-filename
             fs.unlinkSync(lockPath); // nosemgrep -- OS-enforced exclusive recovery mutex held and lock identity verified unchanged.
         } catch (unlinkErr) {
             if (unlinkErr?.code !== "ENOENT") {
@@ -478,8 +489,10 @@ async function _executeCreateBackup(db, backupDir, options = {}) {
         const sha256 = await computeFileSha256(tempPath);
 
         // Atomically promote temporary backup to targetPath
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         fs.renameSync(tempPath, targetPath);
 
+        // eslint-disable-next-line security/detect-non-literal-fs-filename
         const stat = fs.statSync(targetPath);
         const durationMs = Date.now() - startTime;
 

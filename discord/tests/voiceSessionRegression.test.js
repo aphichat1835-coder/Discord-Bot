@@ -426,11 +426,16 @@ test("stability fix #1: executePassiveReconnect uses entersState not connection.
 
 // Fix #4: cleanupStaleConnectionIfPresent เคลียร์ session.connection = null หลัง destroy
 test("stability fix #4: cleanupStaleConnectionIfPresent nulls session.connection after destroy", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
-    const src = fs.readFileSync(path.join(__dirname, "../voiceWorker/lifecycle.js"), "utf8"); // nosemgrep
-    const fnStart = src.indexOf("function cleanupStaleConnectionIfPresent");
-    const fnEnd = src.indexOf("\n}\n", fnStart) + 3;
-    const body = src.slice(fnStart, fnEnd);
-    assert.ok(body, "cleanupStaleConnectionIfPresent must exist in lifecycle.js");
+    const cleanupSrc = fs.readFileSync(path.join(__dirname, "../voiceWorker/lifecycleCleanup.js"), "utf8").replace(/\r\n/g, "\n"); // nosemgrep
+    const lifecycleSrc = fs.readFileSync(path.join(__dirname, "../voiceWorker/lifecycle.js"), "utf8").replace(/\r\n/g, "\n"); // nosemgrep
+    const fnStart = cleanupSrc.indexOf("function cleanupStaleConnectionIfPresent");
+    const fnEnd = cleanupSrc.indexOf("\n}\n", fnStart) + 3;
+    const body = cleanupSrc.slice(fnStart, fnEnd);
+    assert.ok(body, "cleanupStaleConnectionIfPresent must exist in lifecycleCleanup.js");
+    assert.ok(
+        lifecycleSrc.includes("cleanupStaleConnectionIfPresent"),
+        "lifecycle.js must import and use cleanupStaleConnectionIfPresent"
+    );
     assert.ok(
         body.includes("session.connection = null"),
         "cleanupStaleConnectionIfPresent must clear session.connection to prevent stale listener leak"

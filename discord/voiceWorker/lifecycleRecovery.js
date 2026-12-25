@@ -293,13 +293,14 @@ async function performRecoveryPreflight(sessionId, tokenHash, session, deps, own
     const preflightCheck = deps.verifyTargetVoiceChannel;
     if (typeof preflightCheck !== "function") return true;
 
+    const shouldCheckOwner = Boolean(ownerCheck || typeof deps.getSession === "function");
     const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
     const expectedSession = ownerCheck?.expectedSession || session;
     const expectedEpoch = ownerCheck?.expectedEpoch ?? Number(session?._recoveryEpoch || 0);
     const expectedOwnerToken = ownerCheck?.expectedOwnerToken ?? session?._recoveryOwnerToken ?? null;
 
     const preflight = await preflightCheck(session.client, session);
-    if (!isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)) {
+    if (shouldCheckOwner && !isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)) {
         return false;
     }
     if (!preflight.ok && preflight.reason !== "CLIENT_NOT_READY") {
@@ -314,13 +315,14 @@ async function performRecoveryPreflight(sessionId, tokenHash, session, deps, own
 }
 
 async function checkRecoveryAttemptLimits(sessionId, tokenHash, session, deps, maxAttempts, ownerCheck = null) {
+    const shouldCheckOwner = Boolean(ownerCheck || typeof deps.getSession === "function");
     const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
     const expectedSession = ownerCheck?.expectedSession || session;
     const expectedEpoch = ownerCheck?.expectedEpoch ?? Number(session?._recoveryEpoch || 0);
     const expectedOwnerToken = ownerCheck?.expectedOwnerToken ?? session?._recoveryOwnerToken ?? null;
     const recordAttempt = deps.recordRecoveryAttempt || notifications.recordRecoveryAttempt;
     const recovery = await recordAttempt(sessionId, { cause: "health_check" });
-    if (!isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)) {
+    if (shouldCheckOwner && !isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)) {
         return false;
     }
     if (Number(recovery?.attempts || 0) < maxAttempts) {
