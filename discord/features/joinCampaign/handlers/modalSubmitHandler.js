@@ -38,7 +38,7 @@ function panelMatchesConfig(storedPanel, expectedPanel) {
         && (storedPanel.sourceGuildId || null) === (expectedPanel.sourceGuildId || null);
 }
 
-async function _syncPanelMessage(client, channelId, messageId, mode, panelState, readyCount, validation, repository = null) {
+async function _syncPanelMessage({ client, channelId, messageId, mode, panelState, readyCount, validation, repository = null }) {
     if (!messageId) return;
     try {
         const channel = await client.channels.fetch(channelId).catch(() => null);
@@ -123,7 +123,16 @@ async function _handleSetupModalSubmit(interaction, client, repository) {
 
         if (messageId) {
             repository.savePanel(updatedPanelState);
-            await _syncPanelMessage(client, interaction.channelId, messageId, mode, updatedPanelState, readyCount, validation, repository);
+            await _syncPanelMessage({
+                client,
+                channelId: interaction.channelId,
+                messageId,
+                mode,
+                panelState: updatedPanelState,
+                readyCount,
+                validation,
+                repository
+            });
         }
     });
 
