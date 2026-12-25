@@ -142,15 +142,15 @@ test("Panel 2 modal sync and finished panel sync reuse retained attachments with
         guilds: { cache: new Map() }
     };
 
-    await modalTest._syncPanelMessage(
-        fakeClient,
-        "chan-1",
-        "msg-1",
+    await modalTest._syncPanelMessage({
+        client: fakeClient,
+        channelId: "chan-1",
+        messageId: "msg-1",
         mode,
-        { targetGuildId: "123456789012345678", mode: mode.id },
-        25,
-        { sourceGuildName: null, targetGuildName: "Target Guild" }
-    );
+        panelState: { targetGuildId: "123456789012345678", mode: mode.id },
+        readyCount: 25,
+        validation: { sourceGuildName: null, targetGuildName: "Target Guild" }
+    });
 
     assert.equal(edits.length, 1);
     assert.equal(edits[0].files, undefined);
@@ -174,15 +174,15 @@ test("Panel 2 modal sync and finished panel sync reuse retained attachments with
     assert.equal(edits[1].embeds[0].toJSON().image?.url, `attachment://${JOIN_PANEL_BANNER_ATTACHMENT_NAME}`);
 
     panelMessage.attachments = new Map([["att-no-id", { name: JOIN_PANEL_BANNER_ATTACHMENT_NAME }]]);
-    await modalTest._syncPanelMessage(
-        fakeClient,
-        "chan-1",
-        "msg-1",
+    await modalTest._syncPanelMessage({
+        client: fakeClient,
+        channelId: "chan-1",
+        messageId: "msg-1",
         mode,
-        { targetGuildId: "123456789012345678", mode: mode.id },
-        25,
-        { sourceGuildName: null, targetGuildName: "Target Guild" }
-    );
+        panelState: { targetGuildId: "123456789012345678", mode: mode.id },
+        readyCount: 25,
+        validation: { sourceGuildName: null, targetGuildName: "Target Guild" }
+    });
     assert.equal(edits.length, 3);
     assert.equal(edits[2].files?.length, 1);
     assert.equal(edits[2].files[0].name, JOIN_PANEL_BANNER_ATTACHMENT_NAME);
