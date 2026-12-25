@@ -32,6 +32,7 @@ async function withTokenLock(coordinator, token, operation) {
 }
 
 function _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, err) {
+    if (err?.code === 'TOKEN_QUARANTINED') return;
     const status = err?.status || err?.statusCode || err?.response?.status;
     const msg = String(err?.message || '');
 

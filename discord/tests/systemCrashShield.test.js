@@ -7,6 +7,7 @@ const {
     createCriticalAlertDispatcher,
     stopRuntimeCleanups,
     isTransientGatewayError,
+    isShieldableWsHandshakeTimeout,
     isRecoverableRuntimeError
 } = require("../index/system");
 
@@ -234,5 +235,19 @@ test("error classification separates fatal programmer errors from transient gate
     connReset.code = "ECONNRESET";
     connReset.stack = "Error: read ECONNRESET at TLSWrap.onStreamRead (/app/node_modules/ws/lib/websocket.js:930)";
     assert.equal(isTransientGatewayError(connReset), true);
+});
+
+test("isShieldableWsHandshakeTimeout shields only ws library handshake timeouts", () => {
+    const wsTimeout = new Error("Opening handshake has timed out");
+    wsTimeout.stack = "Error: Opening handshake has timed out\n    at ClientRequest.<anonymous> (/app/node_modules/ws/lib/websocket.js:932:7)";
+    assert.equal(isShieldableWsHandshakeTimeout(wsTimeout), true);
+
+    const appTimeout = new Error("Opening handshake has timed out");
+    appTimeout.stack = "Error: Opening handshake has timed out\n    at Object.handler (/app/discord/index.js:12:3)";
+    assert.equal(isShieldableWsHandshakeTimeout(appTimeout), false);
+
+    const syncBug = new TypeError("Cannot read properties of undefined");
+    syncBug.stack = "TypeError: Cannot read properties of undefined\n    at /app/node_modules/ws/lib/websocket.js:932:7";
+    assert.equal(isShieldableWsHandshakeTimeout(syncBug), false);
 });
 

@@ -59,6 +59,7 @@ const DISCORD_API_SOCKET_LIMIT = readFiniteInteger(sharedHttpsAgent?.maxSockets,
     min: 1,
     max: 512
 });
+const DISCORD_API_SOCKET_QUEUE_MAX = 256;
 let activeSocketSlots = 0;
 const socketSlotWaiters = [];
 
@@ -75,6 +76,12 @@ function acquireDiscordSocketSlot(signal, maxQueueWaitMs = 45000) {
     if (activeSocketSlots < DISCORD_API_SOCKET_LIMIT) {
         activeSocketSlots += 1;
         return Promise.resolve();
+    }
+    if (socketSlotWaiters.length >= DISCORD_API_SOCKET_QUEUE_MAX) {
+        const overloadErr = new Error("Discord API request queue is full");
+        overloadErr.code = "DISCORD_API_QUEUE_FULL";
+        overloadErr.status = 503;
+        return Promise.reject(overloadErr);
     }
     requestDiagnostics.queued += 1;
     return new Promise((resolve, reject) => {

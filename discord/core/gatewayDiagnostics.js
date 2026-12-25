@@ -28,11 +28,13 @@ function registerGatewayDiagnostics(client, options = {}) {
     const context = safeLabel(options.context, "runtime");
     const prefix = `[GATEWAY] client=${clientName} context=${context}`;
     const openShardAlerts = new Map();
+    const pendingResolutions = new Map();
     const latestShardIncidents = new Map();
     let shardIncidentSeq = 0;
 
     function markShardAlertOpen(sId) {
         const key = `${clientName}:${sId}`;
+        pendingResolutions.delete(key);
         if (!openShardAlerts.has(key)) {
             if (openShardAlerts.size >= OPEN_ALERT_SHARDS_MAX) {
                 const oldest = openShardAlerts.keys().next().value;
@@ -52,17 +54,22 @@ function registerGatewayDiagnostics(client, options = {}) {
 
     function consumeShardAlertOpen(sId) {
         const key = `${clientName}:${sId}`;
-        const entry = openShardAlerts.get(key) || null;
+        const entry = openShardAlerts.get(key) || pendingResolutions.get(key) || null;
         openShardAlerts.delete(key);
+        pendingResolutions.delete(key);
         return entry;
     }
 
-    function restoreShardAlertOpen(sId, entry) {
+    function restorePendingResolution(sId, entry) {
         if (!entry) return;
         const key = `${clientName}:${sId}`;
         if (latestShardIncidents.get(key) !== entry.incidentId) return;
-        if (!openShardAlerts.has(key)) {
-            openShardAlerts.set(key, entry);
+        if (!openShardAlerts.has(key) && !pendingResolutions.has(key)) {
+            if (pendingResolutions.size >= OPEN_ALERT_SHARDS_MAX) {
+                const oldest = pendingResolutions.keys().next().value;
+                if (oldest !== undefined) pendingResolutions.delete(oldest);
+            }
+            pendingResolutions.set(key, entry);
         }
     }
 
@@ -179,12 +186,12 @@ function registerGatewayDiagnostics(client, options = {}) {
         }))
             .then((delivered) => {
                 if (hadOpenAlert && delivered === false) {
-                    restoreShardAlertOpen(sId, alertEntry);
+                    restorePendingResolution(sId, alertEntry);
                 }
             })
             .catch(() => {
                 if (hadOpenAlert) {
-                    restoreShardAlertOpen(sId, alertEntry);
+                    restorePendingResolution(sId, alertEntry);
                 }
             });
     });

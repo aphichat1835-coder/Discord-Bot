@@ -10,14 +10,42 @@ const { countEligibleCandidates } = require("../services/candidateQueryService")
 const joinCampaignService = require("../services/joinCampaignService");
 const database = require("../../../../database/index");
 
-async function _syncPanelMessage(client, channelId, messageId, mode, panelState, readyCount, validation) {
+const channelSetupLocks = new Map();
+
+async function withChannelSetupLock(channelId, fn) {
+    const key = String(channelId || "default");
+    const previous = channelSetupLocks.get(key) || Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const current = previous.catch(() => {}).then(() => gate);
+    channelSetupLocks.set(key, current);
+    await previous.catch(() => {});
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (channelSetupLocks.get(key) === current) {
+            channelSetupLocks.delete(key);
+        }
+    }
+}
+
+function panelMatchesConfig(storedPanel, expectedPanel) {
+    if (!storedPanel || !expectedPanel) return false;
+    return storedPanel.messageId === expectedPanel.messageId
+        && storedPanel.mode === expectedPanel.mode
+        && (storedPanel.targetGuildId || null) === (expectedPanel.targetGuildId || null)
+        && (storedPanel.sourceGuildId || null) === (expectedPanel.sourceGuildId || null);
+}
+
+async function _syncPanelMessage(client, channelId, messageId, mode, panelState, readyCount, validation, repository = null) {
     if (!messageId) return;
     try {
         const channel = await client.channels.fetch(channelId).catch(() => null);
         if (!channel) return;
         const message = await channel.messages.fetch(messageId).catch(() => null);
         if (!message) return;
-        await editMessageWithBannerPayload(message, bannerOpts => buildPanelPayload({
+        const buildSetupPayload = bannerOpts => buildPanelPayload({
             mode,
             panelState,
             readyCount,
@@ -25,7 +53,13 @@ async function _syncPanelMessage(client, channelId, messageId, mode, panelState,
             sourceGuildName: validation.sourceGuildName,
             targetGuildName: validation.targetGuildName,
             ...bannerOpts
-        })).catch(() => {});
+        });
+        await editMessageWithBannerPayload(message, buildSetupPayload, true, {
+            beforeRetry: repository ? () => {
+                const latest = repository.findPanelByChannelId(channelId);
+                return panelMatchesConfig(latest, panelState) ? buildSetupPayload : null;
+            } : null
+        }).catch(() => {});
     } catch (editErr) {
         console.warn("[JoinCampaign] Failed to update panel message on modal submit:", editErr.message);
     }
@@ -71,25 +105,27 @@ async function _handleSetupModalSubmit(interaction, client, repository) {
         });
     }
 
-    // Prefer the channel's current active panel in SQLite so a stale originating modal cannot re-save a deleted message
-    const existingPanel = repository.findPanelByChannelId(interaction.channelId);
-    const messageId = existingPanel?.messageId || interaction.message?.id;
+    await withChannelSetupLock(interaction.channelId, async () => {
+        // Prefer the channel's current active panel in SQLite so a stale originating modal cannot re-save a deleted message
+        const existingPanel = repository.findPanelByChannelId(interaction.channelId);
+        const messageId = existingPanel?.messageId || interaction.message?.id;
 
-    const updatedPanelState = {
-        messageId,
-        channelId: interaction.channelId,
-        guildId: interaction.guildId,
-        mode: mode.id,
-        sourceGuildId,
-        targetGuildId,
-        lastReadyCount: readyCount,
-        lastStatusSummary: null
-    };
+        const updatedPanelState = {
+            messageId,
+            channelId: interaction.channelId,
+            guildId: interaction.guildId,
+            mode: mode.id,
+            sourceGuildId,
+            targetGuildId,
+            lastReadyCount: readyCount,
+            lastStatusSummary: null
+        };
 
-    if (messageId) {
-        repository.savePanel(updatedPanelState);
-        await _syncPanelMessage(client, interaction.channelId, messageId, mode, updatedPanelState, readyCount, validation);
-    }
+        if (messageId) {
+            repository.savePanel(updatedPanelState);
+            await _syncPanelMessage(client, interaction.channelId, messageId, mode, updatedPanelState, readyCount, validation, repository);
+        }
+    });
 
     return interaction.editReply({
         content: `> ${emoji.success} บันทึกการตั้งค่าเรียบร้อยแล้ว: ปลายทาง **${validation.targetGuildName}** (มีสมาชิกพร้อมดึงเข้า: **${Number(readyCount).toLocaleString("th-TH")}** คน)`

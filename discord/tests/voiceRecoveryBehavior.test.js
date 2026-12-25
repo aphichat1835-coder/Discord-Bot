@@ -659,9 +659,15 @@ test("Voice locking, stale connect ownership, confirmation window, notifications
     const liveSessionsMap = new Map([
         ["s-retry", { sessionId: "s-retry", ownerId: "owner-retry", state: "active", tokenInvalid: false }]
     ]);
+    let resolveRetrySend;
+    const retrySendDone = new Promise((resolve) => { resolveRetrySend = resolve; });
     dmService.send = async () => {
         dmCalls += 1;
-        return dmCalls >= 2 ? { status: "sent", message: { edit: async () => {} } } : { status: "failed", reason: "TRANSIENT" };
+        if (dmCalls >= 2) {
+            resolveRetrySend();
+            return { status: "sent", message: { edit: async () => {} } };
+        }
+        return { status: "failed", reason: "TRANSIENT" };
     };
     try {
         const firstRes = await dmSender.syncVoiceLogDM("owner-retry", {
@@ -670,7 +676,15 @@ test("Voice locking, stale connect ownership, confirmation window, notifications
             allSessions: liveSessionsMap
         });
         assert.equal(firstRes.status, "failed");
-        await new Promise((r) => setTimeout(r, 90));
+        let retryTimeout;
+        await Promise.race([
+            retrySendDone,
+            new Promise((_, reject) => {
+                retryTimeout = setTimeout(() => reject(new Error("Timed out waiting for bounded re-sync retry")), 2000);
+                retryTimeout.unref?.();
+            })
+        ]);
+        clearTimeout(retryTimeout);
         assert.ok(dmCalls >= 2, `Expected bounded re-sync retry after failure, got ${dmCalls} call(s)`);
 
         dmCalls = 0;

@@ -187,6 +187,15 @@ async function fetchNitroSubscription(token) {
     }
 }
 
+const PLAUSIBLE_TOKEN_PART_RE = /^[A-Za-z0-9_=-]+$/;
+
+function isPlausibleDiscordTokenShape(token) {
+    if (typeof token !== 'string' || !token) return false;
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    return parts.every((part) => part.length >= 4 && PLAUSIBLE_TOKEN_PART_RE.test(part));
+}
+
 function sanitizeTokenInput(token) {
     let cleanToken = (token || '').trim();
     const isQuoted = (cleanToken.startsWith('"') && cleanToken.endsWith('"')) ||
@@ -353,15 +362,27 @@ function handleUnsuccessfulTokenResponse(userRes, cleanToken) {
     return classifyUserResponseError(userRes.status, cleanToken);
 }
 
+function buildQuarantinedResult(cleanToken, details = null) {
+    return {
+        valid: false,
+        token: cleanToken,
+        maskedToken: maskToken(cleanToken),
+        errorType: 'QUARANTINED',
+        errorMessage: `Token ติดสถานะ Quarantine (${details?.reason || 'Token Invalid'})`,
+        category: 'invalid'
+    };
+}
+
 function completeValidatedTokenState(cleanToken, profile, { wasQuarantined, initialGen }) {
     const currentGen = Number(tokenCoordinator.getQuarantineGeneration?.(cleanToken) || 0);
     if (currentGen !== initialGen) {
-        return;
+        return !tokenCoordinator.isQuarantined?.(cleanToken);
     }
     if (wasQuarantined) {
         tokenCoordinator.releaseQuarantine(cleanToken, { profile, expectedGeneration: initialGen });
     }
     tokenCoordinator.cacheTokenProfile(cleanToken, profile);
+    return true;
 }
 
 async function resolveBotTokenProfile(user, cleanToken, validationSnapshot) {
@@ -388,6 +409,10 @@ async function resolveBotTokenProfile(user, cleanToken, validationSnapshot) {
         if (guilds !== null) {
             tokenCoordinator.cacheTokenProfile(cleanToken, botProfile);
         }
+        return botProfile;
+    }
+    if (tokenCoordinator.isQuarantined?.(cleanToken)) {
+        return buildQuarantinedResult(cleanToken, tokenCoordinator.getQuarantineDetails?.(cleanToken));
     }
     return botProfile;
 }
@@ -413,7 +438,10 @@ async function resolveTokenProfileUnderLock(cleanToken) {
         : { expireDays: 0, expireDate: null };
 
     const validProfile = buildValidTokenProfile(user, cleanToken, nitroData);
-    completeValidatedTokenState(cleanToken, validProfile, validationSnapshot);
+    const completed = completeValidatedTokenState(cleanToken, validProfile, validationSnapshot);
+    if (!completed) {
+        return buildQuarantinedResult(cleanToken, tokenCoordinator.getQuarantineDetails?.(cleanToken));
+    }
     return validProfile;
 }
 
@@ -437,6 +465,18 @@ async function checkSingleToken(token, options = {}) {
         if (cached) {
             return cached;
         }
+    }
+
+    // Reject obvious non-token labels/text before calling Discord API or quarantining
+    if (!tokenCoordinator.isQuarantined?.(cleanToken) && !isPlausibleDiscordTokenShape(cleanToken)) {
+        return {
+            valid: false,
+            token: cleanToken,
+            maskedToken: maskToken(cleanToken),
+            errorType: 'INVALID_FORMAT',
+            errorMessage: 'รูปแบบ Token ไม่ถูกต้อง (ข้ามการส่งตรวจและไม่กักกัน)',
+            category: 'invalid'
+        };
     }
 
     try {

@@ -1197,7 +1197,11 @@ function isLookupCircuitOpen(now = Date.now()) {
     return lookupCircuit.halfOpenProbeInFlight === true;
 }
 
-function recordLookupSuccess() {
+function recordLookupSuccess(options = {}) {
+    const probeOwner = options?.probeOwner || null;
+    if (lookupCircuit.halfOpenProbeInFlight && lookupCircuit.halfOpenProbeOwner && probeOwner !== lookupCircuit.halfOpenProbeOwner) {
+        return;
+    }
     lookupCircuit.failures = 0;
     lookupCircuit.openUntil = 0;
     lookupCircuit.halfOpenProbeInFlight = false;
@@ -1427,7 +1431,7 @@ async function lookupIP(ip) {
         let lookup;
         try {
             lookup = await lookupAcrossProviders(ip);
-            recordLookupSuccess();
+            recordLookupSuccess({ probeOwner });
         } catch (err) {
             recordLookupFailure(err, { probeOwner });
             throw err;

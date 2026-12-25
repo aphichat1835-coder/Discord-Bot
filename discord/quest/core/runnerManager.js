@@ -1359,7 +1359,9 @@ async function _runAdmittedAccountStart(ctx, me) {
 }
 
 function _emitBatchProgressNonBlocking(onProgress, index, total) {
-    if (typeof onProgress === 'function') Promise.resolve(onProgress(index + 1, total)).catch(() => {});
+    if (typeof onProgress === 'function') {
+        Promise.resolve().then(() => onProgress(index + 1, total)).catch(() => {});
+    }
 }
 
 async function _processQuestSessionToken(ctx, token, index) {

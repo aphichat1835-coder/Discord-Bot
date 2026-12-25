@@ -10,12 +10,12 @@ function isValidQString(val) {
     if (dotIdx < 0) return val === "0" || val === "1";
     const intPart = val.slice(0, dotIdx);
     const fracPart = val.slice(dotIdx + 1);
-    if ((intPart !== "0" && intPart !== "1") || fracPart.length < 1 || fracPart.length > 3) return false;
+    if ((intPart !== "0" && intPart !== "1") || fracPart.length > 3) return false;
     for (let i = 0; i < fracPart.length; i++) {
         const code = fracPart.codePointAt(i);
         if (code < 48 || code > 57) return false;
     }
-    return intPart === "0" || fracPart === "0" || fracPart === "00" || fracPart === "000";
+    return intPart === "0" || fracPart === "" || fracPart === "0" || fracPart === "00" || fracPart === "000";
 }
 
 function parseQualityValue(params) {

@@ -1774,6 +1774,7 @@ test("runnerManager.startRunner oneshot isolates exhausted transient errors on f
 
         const lastEdit = liveEdits[liveEdits.length - 1];
         const desc = lastEdit.embeds[0].toJSON().description;
+        assert.equal(q2Done, true, "Expected the second quest to run to completion");
         assert.ok(desc.includes("Second Healthy Quest"), `Expected second quest completed in final embed, got:\n${desc}`);
         assert.ok(desc.includes("First Transient Quest"), `Expected failed first quest reported in final embed, got:\n${desc}`);
     } finally {

@@ -460,9 +460,29 @@ function isRecoverableRuntimeError(err) {
     return false;
 }
 
+function isShieldableWsHandshakeTimeout(err) {
+    if (!err) return false;
+    const msg = String(err?.message || "");
+    if (!WS_HANDSHAKE_TIMEOUT_REGEX.test(msg)) return false;
+    const stack = String(err?.stack || "");
+    return /[\\/]node_modules[\\/]ws[\\/]lib[\\/]websocket\.js/i.test(stack);
+}
+
 function initCrashShield(config) {
     const criticalAlerts = createCriticalAlertDispatcher();
     process.on("uncaughtException", async (err) => {
+        if (isShieldableWsHandshakeTimeout(err)) {
+            originalWarn(sanitizeLogText(`[GATEWAY/RUNTIME] ⚠️ Transient WS handshake timeout shielded from fatal exit: ${err.message}`));
+            await criticalAlerts.dispatch("transientWsHandshakeTimeout", err, buildWebhookEventPayload({
+                target: "ALERT",
+                severity: "WARNING",
+                category: "GATEWAY",
+                code: "gateway.transient_rejection_shielded",
+                title: "กันอาการ Gateway Handshake Timeout ชั่วคราวแล้ว",
+                description: `บอทยังทำงานต่อปกติ (กำลังรอเชื่อมต่อใหม่)\n\`\`\`\n${sanitizeLogText(err.message).substring(0, 700)}\n\`\`\``
+            })).catch(() => {});
+            return;
+        }
         // Uncaught synchronous exceptions corrupt process memory; they must never be shielded
         originalError(sanitizeLogText(`[CRITICAL] uncaughtException: ${err.message}\n${err.stack || ""}`));
         await criticalAlerts.dispatch("uncaughtException", err, buildWebhookEventPayload({
@@ -663,5 +683,5 @@ module.exports = {
     originalLog, originalError, originalWarn,
     initLogCapture, initCrashShield, initCronJobs, stopCronJobs, setFatalShutdownHandler, terminateAfterFatal,
     criticalFingerprint, createCriticalAlertDispatcher, stopRuntimeCleanups, isTransientGatewayError,
-    isRecoverableRuntimeError, isMutedLogLine
+    isShieldableWsHandshakeTimeout, isRecoverableRuntimeError, isMutedLogLine
 };

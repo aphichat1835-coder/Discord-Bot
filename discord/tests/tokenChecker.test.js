@@ -633,12 +633,40 @@ test('checkSingleToken preserves concurrent quarantine created mid-validation an
                 json: async () => ({ id: '153000000000000002', username: 'RaceUser', discriminator: '0', premium_type: 2, verified: true, flags: 0 })
             };
         };
-        await checkSingleToken(raceToken, { forceRefresh: true });
+        const raceResult = await checkSingleToken(raceToken, { forceRefresh: true });
+        assert.equal(raceResult.valid, false);
+        assert.equal(raceResult.errorType, 'QUARANTINED');
         assert.equal(tokenCoordinator.isQuarantined(raceToken), true);
         assert.equal(tokenCoordinator.getQuarantineDetails(raceToken)?.reason, 'Concurrent Quest 401');
         assert.equal(tokenCoordinator.getCachedTokenProfile(raceToken), null);
     } finally {
         tokenCoordinator.off('token:released', onReleased);
+        global.fetch = originalFetch;
+        tokenCoordinator.reset();
+    }
+});
+
+test('checkSingleToken rejects non-token labels without calling Discord API or quarantining', async () => {
+    const { checkSingleToken } = require('../features/tokenChecker');
+    const tokenCoordinator = require('../tokens/tokenCoordinator');
+    const originalFetch = global.fetch;
+    let fetchCalls = 0;
+
+    tokenCoordinator.reset();
+    global.fetch = async () => {
+        fetchCalls += 1;
+        throw new Error('Must not call Discord API for non-token labels');
+    };
+
+    try {
+        for (const label of ['1mill', 'q2', '4eve', '4eve :white_check_mark:', 'q3 ✅']) {
+            const res = await checkSingleToken(label);
+            assert.equal(res.valid, false);
+            assert.equal(res.errorType, 'INVALID_FORMAT');
+            assert.equal(tokenCoordinator.isQuarantined(label), false);
+        }
+        assert.equal(fetchCalls, 0);
+    } finally {
         global.fetch = originalFetch;
         tokenCoordinator.reset();
     }
