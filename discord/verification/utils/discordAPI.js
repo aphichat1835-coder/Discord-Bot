@@ -371,6 +371,12 @@ async function fetchWithRetry(pathAndSearch, options = {}) {
 
         await acquireDiscordSocketSlot(fetchOptions.signal, queueBudgetMs);
         slotHeld = true;
+        if (fetchOptions.signal?.aborted) {
+            releaseSlotOnce();
+            const abortErr = new Error("This operation was aborted");
+            abortErr.name = "AbortError";
+            throw abortErr;
+        }
 
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);

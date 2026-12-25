@@ -53,6 +53,13 @@ function _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, err) {
 
 async function _executeTokenAttempt(coordinator, hash, operation, options) {
     await coordinator._acquireRateLimitSlot(hash, options);
+    if (coordinator.isQuarantined(hash) && !options?.bypassQuarantine) {
+        const details = coordinator.getQuarantineDetails(hash);
+        const err = new Error(`TOKEN_QUARANTINED: Token is quarantined (${details?.reason || 'Invalid/Revoked'})`);
+        err.code = 'TOKEN_QUARANTINED';
+        err.quarantine = details;
+        throw err;
+    }
     const result = await operation();
     const state = coordinator._getOrCreateState(hash);
     state.lastActivity = Date.now();

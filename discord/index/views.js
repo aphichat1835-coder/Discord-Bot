@@ -767,10 +767,10 @@ ${navBar("/logs")}
 <script>
 (function(){
     const term=document.getElementById('term'),countEl=document.getElementById('log-count'),liveEl=document.getElementById('log-live');
-    term.scrollTop=term.scrollHeight;
+    term.scrollTop=0;
     function render(items){
         if(!Array.isArray(items)) return;
-        const nearBottom=term.scrollHeight-term.scrollTop-term.clientHeight<80;
+        const nearTop=term.scrollTop<80;
         const clsMap={info:'info',ok:'ok',warn:'warn',error:'error'};
         const frag=document.createDocumentFragment();
         items.forEach(function(l){
@@ -781,7 +781,7 @@ ${navBar("/logs")}
         });
         term.replaceChildren(frag);
         countEl.textContent=String(items.length);
-        if(nearBottom) term.scrollTop=term.scrollHeight;
+        if(nearTop) term.scrollTop=0;
     }
     ${logStreamSyncScript({ pollUrl: "/api/logs", snapshotKey: "logs", payloadLogsExpr: "j", pollMs: 10000, liveElVar: "liveEl" })}
 })();

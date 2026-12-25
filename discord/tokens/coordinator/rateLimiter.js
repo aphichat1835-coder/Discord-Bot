@@ -156,6 +156,7 @@ async function _acquireRateLimitSlot(coordinator, tokenHash, options = {}) {
         if (backoffWaitMs > maxWaitMs) {
             const err = new Error(`RATE_LIMIT_BACKOFF: Token backoff wait ${backoffWaitMs}ms > max ${maxWaitMs}ms`);
             err.code = 'RATE_LIMIT_BACKOFF';
+            err.backoffWaitMs = backoffWaitMs;
             throw err;
         }
     }

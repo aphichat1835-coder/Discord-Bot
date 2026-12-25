@@ -2306,16 +2306,20 @@ test("commands/quest pagination keeps one-shot jobs selectable beyond 25 schedul
 
             // 4. Slow progress edit does not overwrite final modal reply
             let releaseSlowProgress;
+            let markProgressEditEntered;
+            let markStartupCompleted;
             const slowProgressGate = new Promise((resolve) => { releaseSlowProgress = resolve; });
+            const progressEditEntered = new Promise((resolve) => { markProgressEditEntered = resolve; });
+            const startupCompleted = new Promise((resolve) => { markStartupCompleted = resolve; });
             const modalEdits = [];
-            let progressInvoked = false;
             const origDateNow = Date.now;
             let virtualNow = origDateNow();
             Date.now = () => virtualNow;
             runnerManager.startUserQuestSession = async ({ onProgress }) => {
                 virtualNow += 2500;
                 onProgress?.(1, 2);
-                progressInvoked = true;
+                await progressEditEntered;
+                markStartupCompleted();
                 return [{ started: true, line: "FINAL_OK" }];
             };
             try {
@@ -2329,13 +2333,14 @@ test("commands/quest pagination keeps one-shot jobs selectable beyond 25 schedul
                         deferReply: async () => {},
                         editReply: async (payload) => {
                             if (String(payload.content).includes("1/2")) {
+                                markProgressEditEntered();
                                 await slowProgressGate;
                             }
                             modalEdits.push(payload.content);
                         }
                     });
-                    await new Promise((r) => setTimeout(r, 20));
-                    assert.equal(progressInvoked, true);
+                    await progressEditEntered;
+                    await startupCompleted;
                     releaseSlowProgress();
                     await submitPromise;
                 });
@@ -2374,4 +2379,136 @@ test("commands/quest pagination keeps one-shot jobs selectable beyond 25 schedul
         scheduledRunnerStore.deleteScheduledRunner = origDeleteScheduled;
         runnerManager.startUserQuestSession = origStartUserSession;
     }
+});
+
+test("PR #96 review regressions: JSON log redaction, quarantine recheck, quest 429 cooldowns, views top-edge follow", async () => {
+    // 1. startupLogger redacts nested strings inside structured JSON console lines
+    const startupLogger = require("../core/startupLogger");
+    const origLogFormat = process.env.LOG_FORMAT;
+    process.env.LOG_FORMAT = "json";
+    try {
+        const line = startupLogger.normalizeRuntimeLine(
+            "log",
+            JSON.stringify({
+                level: "info",
+                event: "test.audit",
+                nested: { email: "alice@example.com", list: ["token=super_secret_token_value_12345"] },
+                count: 3
+            })
+        );
+        const parsed = JSON.parse(line);
+        assert.equal(parsed.count, 3);
+        assert.equal(parsed.nested.email.includes("alice@example.com"), false);
+        assert.equal(parsed.nested.list[0].includes("super_secret_token_value_12345"), false);
+    } finally {
+        if (origLogFormat === undefined) delete process.env.LOG_FORMAT;
+        else process.env.LOG_FORMAT = origLogFormat;
+    }
+
+    // 2. tokenCoordinator rechecks quarantine after acquiring rate-limit slot
+    const tokenCoordinator = require("../tokens/tokenCoordinator");
+    const fakeTok = makeFakeDiscordToken("q96");
+    let opCalled = false;
+    tokenCoordinator.reset();
+    try {
+        const origAcquire = tokenCoordinator._acquireRateLimitSlot;
+        tokenCoordinator._acquireRateLimitSlot = async (hash) => {
+            tokenCoordinator.quarantineToken(hash, "401 during wait");
+        };
+        try {
+            await assert.rejects(
+                () => tokenCoordinator.executeWithToken(fakeTok, "tokenChecker", async () => { opCalled = true; return "ok"; }),
+                (err) => err?.code === "TOKEN_QUARANTINED"
+            );
+            assert.equal(opCalled, false);
+        } finally {
+            tokenCoordinator._acquireRateLimitSlot = origAcquire;
+        }
+    } finally {
+        tokenCoordinator.reset();
+    }
+
+    // 3. questSession preserves >60s retry_after metadata and treats RATE_LIMIT_BACKOFF as transient
+    const questSession = require("../quest/core/questSession");
+    const runnerSchedule = require("../quest/core/runnerSchedule");
+    assert.equal(questSession._test.mutationRetryDelayMs({ status: 429, retryAfterMs: 90000, data: { retry_after: 90 } }), 90000);
+    assert.equal(questSession.isTransientNetworkError(Object.assign(new Error("backoff"), { code: "RATE_LIMIT_BACKOFF", backoffWaitMs: 30100 })), true);
+
+    // 4. executeVerifiedMutation with coordinator enabled handles body-only 90s 429 without early failure
+    const origFetch = global.fetch;
+    const origSetTimeout = global.setTimeout;
+    const origNow = Date.now;
+    let fakeNow = origNow();
+    const recordedSleeps = [];
+    let fetchCount = 0;
+    tokenCoordinator.reset();
+    try {
+        Date.now = () => fakeNow;
+        global.setTimeout = (fn, ms, ...args) => {
+            if (Number(ms) >= 300) {
+                recordedSleeps.push(Number(ms));
+                fakeNow += Number(ms);
+                return origSetTimeout(fn, 0, ...args);
+            }
+            return origSetTimeout(fn, ms, ...args);
+        };
+        global.fetch = async () => {
+            fetchCount += 1;
+            if (fetchCount === 1) {
+                return {
+                    ok: false,
+                    status: 429,
+                    headers: new Headers({ "Content-Type": "application/json" }),
+                    text: async () => JSON.stringify({ retry_after: 90 })
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                text: async () => JSON.stringify({ ok: true })
+            };
+        };
+        const res = await questSession._test.executeVerifiedMutation({
+            perform: () => questSession._test.discordFetch(makeFakeDiscordToken("m90"), "/quests/1/heartbeat", { method: "POST" }),
+            verify: async () => false
+        });
+        assert.deepEqual(res, { ok: true });
+        assert.equal(fetchCount, 2);
+        assert.ok(recordedSleeps.some((ms) => ms >= 90000), `Expected >=90s wait, got ${JSON.stringify(recordedSleeps)}`);
+    } finally {
+        Date.now = origNow;
+        global.fetch = origFetch;
+        global.setTimeout = origSetTimeout;
+        tokenCoordinator.reset();
+    }
+
+    // 5. runOneShotRoundWithTransientRetry waits for long 429 cooldown instead of retrying at 8s
+    const retryWaits = [];
+    let rounds = 0;
+    const roundRes = await runnerSchedule.runOneShotRoundWithTransientRetry({
+        runRound: async () => {
+            rounds += 1;
+            if (rounds === 1) {
+                const err = new Error("429");
+                err.status = 429;
+                err.retryAfterMs = 65000;
+                throw err;
+            }
+            return { ok: true };
+        },
+        isTransientError: questSession.isTransientNetworkError,
+        username: "u",
+        sleep: async (ms) => { retryWaits.push(ms); }
+    });
+    assert.deepEqual(roundRes, { ok: true });
+    assert.equal(retryWaits.length, 1);
+    assert.ok(retryWaits[0] >= 65000, `Expected cooldown wait >=65000ms, got ${retryWaits[0]}`);
+
+    // 6. views.js pageLogs uses top-edge auto-follow for newest-first ordering
+    const { _test: viewsTest } = require("../index/views");
+    const html = viewsTest.pageLogs([{ time: "10:00", type: "info", msg: "newest" }], 100);
+    assert.match(html, /term\.scrollTop=0;/);
+    assert.match(html, /const nearTop=term\.scrollTop<80;/);
+    assert.match(html, /if\(nearTop\) term\.scrollTop=0;/);
 });

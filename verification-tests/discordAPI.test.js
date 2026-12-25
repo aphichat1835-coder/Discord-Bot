@@ -315,6 +315,15 @@ describe('Discord API memory guards', () => {
             expect(maxConcurrent).toBeLessThanOrEqual(64);
             expect(discordAPI.getDiscordApiDiagnostics().activeSlots).toBe(0);
             expect(discordAPI.getDiscordApiDiagnostics().queued).toBe(0);
+
+            // 3. Aborting right as a slot is granted releases the slot and does not send the request
+            const preAbortCalls = calls;
+            const ac = new AbortController();
+            const reqPromise = discordAPI.apiFetch('/users/@me', { retries: 1, timeoutMs: 1000, signal: ac.signal });
+            ac.abort();
+            await expect(reqPromise).rejects.toMatchObject({ name: 'AbortError' });
+            expect(calls).toBe(preAbortCalls);
+            expect(discordAPI.getDiscordApiDiagnostics().activeSlots).toBe(0);
         } finally {
             https.request = origHttpsRequest;
         }

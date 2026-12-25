@@ -11,6 +11,29 @@ const TRANSIENT_RETRY_DELAYS_MS = Object.freeze([
 ]);
 
 const ONE_SHOT_TRANSIENT_DELAYS_MS = Object.freeze([8_000, 15_000]);
+const MAX_ONE_SHOT_COOLDOWN_DELAY_MS = 600_000;
+const ONE_SHOT_COOLDOWN_BUFFER_MS = 250;
+
+function extractRateLimitCooldownMs(error) {
+    const backoffWaitMs = Number(error?.backoffWaitMs);
+    if (Number.isFinite(backoffWaitMs) && backoffWaitMs > 0) {
+        return Math.min(MAX_ONE_SHOT_COOLDOWN_DELAY_MS, Math.ceil(backoffWaitMs) + ONE_SHOT_COOLDOWN_BUFFER_MS);
+    }
+    const retryAfterMs = Number(error?.retryAfterMs);
+    if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+        return Math.min(MAX_ONE_SHOT_COOLDOWN_DELAY_MS, Math.ceil(retryAfterMs) + ONE_SHOT_COOLDOWN_BUFFER_MS);
+    }
+    const retrySeconds = Number(
+        error?.data?.retry_after
+        ?? error?.data?.retryAfter
+        ?? error?.retry_after
+        ?? error?.retryAfter
+    );
+    if (Number.isFinite(retrySeconds) && retrySeconds > 0) {
+        return Math.min(MAX_ONE_SHOT_COOLDOWN_DELAY_MS, Math.ceil(retrySeconds * 1000) + ONE_SHOT_COOLDOWN_BUFFER_MS);
+    }
+    return 0;
+}
 
 function transientRetryDelayMs(attempt = 0) {
     const index = Math.max(0, Math.min(TRANSIENT_RETRY_DELAYS_MS.length - 1, attempt));
@@ -25,7 +48,8 @@ async function runOneShotRoundWithTransientRetry({
     render,
     sleep,
     signal,
-    delaysMs = ONE_SHOT_TRANSIENT_DELAYS_MS
+    delaysMs = ONE_SHOT_TRANSIENT_DELAYS_MS,
+    resolveRetryDelayMs = null
 }) {
     async function executeAttempt(attempt) {
         if (signal?.aborted) {
@@ -37,9 +61,13 @@ async function runOneShotRoundWithTransientRetry({
             if (!isTransientError(error) || attempt >= delaysMs.length || signal?.aborted) {
                 throw error;
             }
-            const delayMs = delaysMs.at(attempt);
+            const baseDelayMs = delaysMs.at(attempt);
+            const cooldownDelayMs = typeof resolveRetryDelayMs === 'function'
+                ? Number(resolveRetryDelayMs(error, attempt, baseDelayMs) || 0)
+                : extractRateLimitCooldownMs(error);
+            const delayMs = Math.max(baseDelayMs, Number.isFinite(cooldownDelayMs) ? cooldownDelayMs : 0);
             const nextAttempt = attempt + 1;
-            addLog?.(`🌐 ${username}: NETWORK RETRY (${nextAttempt}/${delaysMs.length}) — อีก ${Math.round(delayMs / 1000)} วินาที`);
+            addLog?.(`🌐 ${username}: NETWORK RETRY (${nextAttempt}/${delaysMs.length}) — อีก ${Math.ceil(delayMs / 1000)} วินาที`);
             try {
                 await render?.();
             } catch {

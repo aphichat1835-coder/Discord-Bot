@@ -53,6 +53,7 @@ const TRANSIENT_NETWORK_CODES = new Set([
 
 function isTransientNetworkError(error) {
     if (!error || error.message === 'aborted' || isFatalAuthError(error)) return false;
+    if (error?.code === 'RATE_LIMIT_BACKOFF') return true;
     if (error instanceof DiscordApiError) {
         return error.status === 429 || error.status >= 500;
     }
@@ -170,14 +171,21 @@ function isUncertainMutationFailure(error) {
     return error.status === 429 || error.status >= 500;
 }
 
+const MAX_429_RETRY_AFTER_MS = 600000;
+
 function mutationRetryDelayMs(error) {
+    const retryAfterMs = Number(error?.retryAfterMs);
+    if (Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+        return Math.max(1000, Math.min(MAX_429_RETRY_AFTER_MS, Math.ceil(retryAfterMs)));
+    }
     const seconds = Number(
         error?.data?.retry_after
         ?? error?.data?.retryAfter
+        ?? error?.retry_after
         ?? error?.retryAfter,
     );
     if (!Number.isFinite(seconds) || seconds < 0) return 1000;
-    return Math.min(60000, Math.ceil(seconds * 1000));
+    return Math.min(MAX_429_RETRY_AFTER_MS, Math.ceil(seconds * 1000));
 }
 
 async function executeVerifiedMutation({ perform, verify, signal }) {
@@ -705,5 +713,5 @@ module.exports = {
     isFatalAuthError,
     isTransientNetworkError,
     classifyQuestStartupFetchError,
-    _test: { discordFetch }
+    _test: { discordFetch, executeVerifiedMutation, mutationRetryDelayMs }
 };

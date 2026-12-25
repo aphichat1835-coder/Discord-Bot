@@ -602,7 +602,7 @@ function syncVoiceLogDM(ownerId, options = {}) {
                     if (r?.status === "updated" || r?.status === "sent" || r?.status === "deleted" || r?.status === "skipped") {
                         activeTracker.retryCount = 0;
                         clearOwnerTrackerRetryTimer(activeTracker);
-                    } else if (r?.retryDeferred || r?.status === "failed") {
+                    } else if (r?.retryDeferred || (r?.status === "failed" && !r?.permanent)) {
                         scheduleVoiceLogRetry(activeTracker, strOwnerId, options);
                     }
                 }

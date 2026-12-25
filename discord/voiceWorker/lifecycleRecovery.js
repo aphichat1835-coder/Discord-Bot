@@ -288,12 +288,20 @@ function isSessionEligibleForRecovery(session, shuttingDown, runnable) {
     return true;
 }
 
-async function performRecoveryPreflight(sessionId, tokenHash, session, deps) {
+async function performRecoveryPreflight(sessionId, tokenHash, session, deps, ownerCheck = null) {
     if (!session.client?.isReady?.()) return true;
     const preflightCheck = deps.verifyTargetVoiceChannel;
     if (typeof preflightCheck !== "function") return true;
 
+    const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
+    const expectedSession = ownerCheck?.expectedSession || session;
+    const expectedEpoch = ownerCheck?.expectedEpoch ?? Number(session?._recoveryEpoch || 0);
+    const expectedOwnerToken = ownerCheck?.expectedOwnerToken ?? session?._recoveryOwnerToken ?? null;
+
     const preflight = await preflightCheck(session.client, session);
+    if (!isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)) {
+        return false;
+    }
     if (!preflight.ok && preflight.reason !== "CLIENT_NOT_READY") {
         console.warn(`[HEARTBEAT] 🛑 Pre-flight failed in recovery for ${sanitizeLogText(sessionId)}: ${preflight.reason}`);
         const preflightHandler = deps.handlePreflightFailure;
@@ -305,9 +313,16 @@ async function performRecoveryPreflight(sessionId, tokenHash, session, deps) {
     return true;
 }
 
-async function checkRecoveryAttemptLimits(sessionId, tokenHash, session, deps, maxAttempts) {
+async function checkRecoveryAttemptLimits(sessionId, tokenHash, session, deps, maxAttempts, ownerCheck = null) {
+    const getSession = deps.getSession || sessionManager.getSession.bind(sessionManager);
+    const expectedSession = ownerCheck?.expectedSession || session;
+    const expectedEpoch = ownerCheck?.expectedEpoch ?? Number(session?._recoveryEpoch || 0);
+    const expectedOwnerToken = ownerCheck?.expectedOwnerToken ?? session?._recoveryOwnerToken ?? null;
     const recordAttempt = deps.recordRecoveryAttempt || notifications.recordRecoveryAttempt;
     const recovery = await recordAttempt(sessionId, { cause: "health_check" });
+    if (!isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, expectedEpoch, expectedOwnerToken)) {
+        return false;
+    }
     if (Number(recovery?.attempts || 0) < maxAttempts) {
         return true;
     }
@@ -374,9 +389,9 @@ async function recoverSessionConnection(sessionId, tokenHash, deps = {}) {
         if (!isSessionEligibleForRecovery(initialSession, shuttingDown, runnable)) return;
         if (!isRecoveryOwnerCurrent(getSession, sessionId, expectedSession, entryEpoch, expectedOwnerToken)) return;
 
-        if (!await performRecoveryPreflight(sessionId, tokenHash, initialSession, deps)) return;
+        if (!await performRecoveryPreflight(sessionId, tokenHash, initialSession, deps, ownerCheck)) return;
 
-        if (!await checkRecoveryAttemptLimits(sessionId, tokenHash, initialSession, deps, maxAttempts)) return;
+        if (!await checkRecoveryAttemptLimits(sessionId, tokenHash, initialSession, deps, maxAttempts, ownerCheck)) return;
 
         await wait(jitter(1000, 3000));
 

@@ -653,7 +653,7 @@ test("Voice locking, stale connect ownership, confirmation window, notifications
     assert.equal(staleMark.status, "skipped");
     assert.equal(notifSess.reconnecting, true);
 
-    // 5) dm.syncVoiceLogDM schedules bounded re-sync on failed initial send
+    // 5) dm.syncVoiceLogDM schedules bounded re-sync on failed initial send, and skips permanent failure
     const origSend = dmService.send;
     let dmCalls = 0;
     const liveSessionsMap = new Map([
@@ -672,11 +672,99 @@ test("Voice locking, stale connect ownership, confirmation window, notifications
         assert.equal(firstRes.status, "failed");
         await new Promise((r) => setTimeout(r, 90));
         assert.ok(dmCalls >= 2, `Expected bounded re-sync retry after failure, got ${dmCalls} call(s)`);
+
+        dmCalls = 0;
+        const permSessionsMap = new Map([
+            ["s-perm", { sessionId: "s-perm", ownerId: "owner-perm-fail", state: "active", tokenInvalid: false }]
+        ]);
+        dmService.send = async () => {
+            dmCalls += 1;
+            return { status: "failed", permanent: true, reason: "50007" };
+        };
+        try {
+            const permRes = await dmSender.syncVoiceLogDM("owner-perm-fail", {
+                immediate: true,
+                retryDelayMs: 25,
+                allSessions: permSessionsMap
+            });
+            assert.equal(permRes.status, "failed");
+            await new Promise((r) => setTimeout(r, 90));
+            assert.equal(dmCalls, 1, "Permanent send failure must not schedule retries");
+        } finally {
+            permSessionsMap.clear();
+            await dmSender.syncVoiceLogDM("owner-perm-fail", { immediate: true, allSessions: permSessionsMap }).catch(() => {});
+        }
     } finally {
         dmService.send = origSend;
         liveSessionsMap.clear();
         await dmSender.syncVoiceLogDM("owner-retry", { immediate: true, allSessions: liveSessionsMap }).catch(() => {});
     }
+});
+
+test("voice recovery PR #96 regressions: preflight/attempt ownership guards and shared cleanup helper", async () => {
+    const lifecycle = require("../voiceWorker/lifecycle");
+    const lifecycleCleanup = require("../voiceWorker/lifecycleCleanup");
+    const lifecycleRecovery = require("../voiceWorker/lifecycleRecovery");
+
+    // 1) lifecycle.js reuses the single exported cleanupStaleConnectionIfPresent helper
+    assert.equal(lifecycle._test.cleanupStaleConnectionIfPresent, lifecycleCleanup.cleanupStaleConnectionIfPresent);
+
+    // 2) Ownership change during verifyTargetVoiceChannel skips handlePreflightFailure
+    const ownerA = Symbol("owner_a");
+    const ownerB = Symbol("owner_b");
+    const sess = {
+        sessionId: "vc_preflight_race",
+        _recoveryEpoch: 1,
+        _recoveryOwnerToken: ownerA,
+        client: { isReady: () => true },
+        recoveryState: { phase: "recovering", attempts: 0, hibernateCycle: 0 }
+    };
+    let preflightFailureCalled = false;
+    const preflightRes = await lifecycleRecovery.performRecoveryPreflight(
+        sess.sessionId,
+        "hash-a",
+        sess,
+        {
+            getSession: () => sess,
+            verifyTargetVoiceChannel: async () => {
+                sess._recoveryEpoch = 2;
+                sess._recoveryOwnerToken = ownerB;
+                return { ok: false, reason: "CHANNEL_NOT_FOUND" };
+            },
+            handlePreflightFailure: async () => {
+                preflightFailureCalled = true;
+            }
+        },
+        { expectedSession: sess, expectedEpoch: 1, expectedOwnerToken: ownerA }
+    );
+    assert.equal(preflightRes, false);
+    assert.equal(preflightFailureCalled, false);
+
+    // 3) Ownership change during recordRecoveryAttempt skips hibernate/exhaustion transition
+    sess._recoveryEpoch = 2;
+    sess._recoveryOwnerToken = ownerA;
+    let hibernateCalled = false;
+    const attemptRes = await lifecycleRecovery.checkRecoveryAttemptLimits(
+        sess.sessionId,
+        "hash-a",
+        sess,
+        {
+            getSession: () => sess,
+            maxHibernateCycles: 3,
+            recordRecoveryAttempt: async () => {
+                sess._recoveryEpoch = 3;
+                sess._recoveryOwnerToken = ownerB;
+                return { attempts: 99 };
+            },
+            handleHibernateTransition: async () => {
+                hibernateCalled = true;
+            }
+        },
+        3,
+        { expectedSession: sess, expectedEpoch: 2, expectedOwnerToken: ownerA }
+    );
+    assert.equal(attemptRes, false);
+    assert.equal(hibernateCalled, false);
 });
 
 

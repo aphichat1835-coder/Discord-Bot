@@ -283,6 +283,7 @@ async function startRunner({
     let countAlreadyReported = false;
     let oneShotSession = null;
     let oneShotSummaryReported = false;
+    let oneShotSummaryReplacedLiveMessage = false;
     let oneShotIssues = [];
     const claimRetryAt = new Map();
     const logLines = [];
@@ -498,7 +499,7 @@ async function startRunner({
         if (mode !== 'oneshot' || logoutReported) return;
         logoutReported = true;
         addLog(`🔒 LOGOUT : ${username}`);
-        if (signal.aborted || !oneShotSummaryReported || !liveMsg) {
+        if (signal.aborted || !oneShotSummaryReplacedLiveMessage || !liveMsg) {
             await flush();
         }
     }
@@ -620,7 +621,7 @@ async function startRunner({
         appendOneShotSummaryDetails(summary);
 
         if (!dmDisabled) {
-            await sendQuestSummaryDM({
+            const summaryResult = await sendQuestSummaryDM({
                 ownerId,
                 accountId,
                 username,
@@ -634,7 +635,8 @@ async function startRunner({
                 targetMessage: liveMsg,
                 channelId: usingFallbackDm ? null : logChannelId,
                 client
-            }).catch(() => {});
+            }).catch(() => null);
+            oneShotSummaryReplacedLiveMessage = summaryResult?.target === 'message_edit';
         }
     }
 

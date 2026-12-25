@@ -262,7 +262,8 @@ function parseBareDomainToken(rawToken) {
     const hostname = normalizeDomain(hostOnly);
     if (!hostname) return null;
     const tld = hostname.slice(hostname.lastIndexOf(".") + 1).toLowerCase();
-    if (!VALID_TLD_RE.test(tld) || COMMON_FILENAME_EXTENSIONS.has(tld)) return null;
+    const hasPathOrPort = pathSepIdx !== -1 || colonIdx !== -1;
+    if (!VALID_TLD_RE.test(tld) || (!hasPathOrPort && COMMON_FILENAME_EXTENSIONS.has(tld))) return null;
     return { candidate: cleaned, hostname };
 }
 

@@ -821,9 +821,13 @@ describe('normalizeIP regression cases', () => {
             await new Promise((r) => setTimeout(r, 15));
 
             // 3. Ordinary lookup fails late while probe P is still in flight
+            const diagBeforeReject = ipUtils.getIpLookupDiagnostics();
             ordinaryFailed = true;
             rejectOrdinary(new Error('late_ordinary_failure'));
             await ordinaryPromise;
+            const diagAfterReject = ipUtils.getIpLookupDiagnostics();
+            expect(diagAfterReject.circuitFailures).toBe(diagBeforeReject.circuitFailures);
+            expect(diagAfterReject.circuitOpenUntil).toBe(diagBeforeReject.circuitOpenUntil);
             const callsAfterOrdinary = fetchCount;
 
             // 4. Subsequent lookup must STILL see circuit open / probe in flight and not start probe Q

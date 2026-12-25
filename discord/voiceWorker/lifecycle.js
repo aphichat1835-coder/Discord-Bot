@@ -134,6 +134,7 @@ const {
     logVoiceDependencyStatusOnce,
     classifyStartFailure,
     attachNetworking4017Listener,
+    cleanupStaleConnectionIfPresent,
     isConnectOwnerCurrent
 } = require("./lifecycleCleanup");
 
@@ -537,26 +538,6 @@ async function handlePreflightFailure(sessionId, tokenHash, session, clientRef, 
     if (deleteSession) {
         await deleteSession(sessionId).catch(() => false);
     }
-}
-
-function cleanupStaleConnectionIfPresent(session, guildId, channelId, sessionId, deps = {}) {
-    const existingConn = session.connection;
-    if (!existingConn || existingConn.state?.status === VoiceConnectionStatus.Destroyed) return false;
-    const sameGuild = String(existingConn.joinConfig?.guildId) === String(guildId);
-    const sameChannel = String(existingConn.joinConfig?.channelId) === String(channelId);
-    const inspectVoice = deps.getSelfVoiceStateInfo || getSelfVoiceStateInfo;
-    const voiceInfo = inspectVoice(session?.client, session);
-    const ghostSuspected = Boolean(voiceInfo?.inspectable && !voiceInfo.inTargetGuild);
-    if (sameGuild && sameChannel && existingConn.state.status === VoiceConnectionStatus.Ready && !ghostSuspected) {
-        console.log(`[WORKER] ♻️ Reusing own ready connection for ${sanitizeLogText(sessionId)}`);
-        return true;
-    }
-    try {
-        console.log(`[WORKER] 🧹 Destroying own stale ${existingConn.state?.status || "unknown"} connection for ${sanitizeLogText(sessionId)}`);
-        existingConn.destroy();
-    } catch {}
-    session.connection = null;
-    return false;
 }
 
 async function handleMaxReconnectReached({ sessionId, tokenHash, connection, guild, guildId }) {

@@ -163,4 +163,19 @@ test("protection config preserves linkFilter.blockAllLinks and checkLinkFilter e
         ),
         null
     );
+
+    const blockedPathOrPortWithFilenameTld = protection.checkLinkFilter(
+        { content: "visit evil.zip/login and bad.zip:8080/auth", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+        normalized
+    );
+    assert.equal(blockedPathOrPortWithFilenameTld?.shouldDelete, true);
+    assert.deepEqual(blockedPathOrPortWithFilenameTld?.blocked, ["evil.zip/login", "bad.zip:8080/auth"]);
+
+    assert.equal(
+        protection.checkLinkFilter(
+            { content: "visit evil.zip/login", channel: { id: "c1" }, author: { id: "u1", tag: "u1" } },
+            allowlistConfig
+        )?.shouldDelete,
+        true
+    );
 });
