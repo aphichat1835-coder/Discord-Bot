@@ -804,15 +804,16 @@ function isEligibleVerifyLog(log) {
 }
 
 class VerificationWebhookManager {
+    isRecovering = false;
+    startupRecoveryCompleted = false;
+    stopping = false;
+    draining = false;
+
     constructor(repo = verificationWebhookRepository) {
         this.repo = repo;
         this.activeWorkers = new Map(); // guildId -> worker promise
         this.retryTimers = new Map(); // guildId -> setTimeout timer
         this.pendingWakeups = new Set(); // guildId set for lost-wakeup prevention
-        this.isRecovering = false;
-        this.startupRecoveryCompleted = false;
-        this.stopping = false;
-        this.draining = false;
 
         // Startup recovery is now explicitly invoked by verificationLifecycle.startVerificationRuntime()
         // after MongoDB and SQLite connections are fully open and ready (P1-2).

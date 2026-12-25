@@ -31,12 +31,13 @@ const SQL = {
 };
 
 class CacheManager {
+    touchFlushInterval = null;
+
     constructor(db = null) {
         this._db = db;
         this._stmts = new StatementCache();
         this.inFlight = new Map(); // stampede protection map
         this.touchBuffer = new Map(); // key: "namespace:cacheKey" -> timestamp
-        this.touchFlushInterval = null;
         this.startTouchFlusher();
     }
 
