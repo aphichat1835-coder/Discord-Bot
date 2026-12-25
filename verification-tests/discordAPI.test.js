@@ -319,7 +319,7 @@ describe('Discord API memory guards', () => {
             // 3. Aborting right as a slot is granted releases the slot and does not send the request
             const preAbortCalls = calls;
             const ac = new AbortController();
-            const reqPromise = discordAPI.apiFetch('/users/@me', { retries: 1, timeoutMs: 1000, signal: ac.signal });
+            const reqPromise = discordAPI.apiFetch('/users/@me', { retries: 1, timeoutMs: 1000, signal: ac.signal, callerManagedRetry: true });
             ac.abort();
             await expect(reqPromise).rejects.toMatchObject({ name: 'AbortError' });
             expect(calls).toBe(preAbortCalls);
