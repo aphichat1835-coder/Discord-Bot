@@ -8,7 +8,7 @@ const { getJoinCampaignConfig } = require("../config");
 const { sendBatchLog, sendFinalSummaryEmbed, sanitizeUserFacingError, dispatchSystemicAlert } = require("./batchLogger");
 const { getMode } = require("../modes/modeRegistry");
 const { streamCandidates } = require("../services/candidateQueryService");
-const { buildPanelPayload, findPanelForJob, syncFinishedPanelMessage, hasMessageBannerAttachment } = require("../ui/panelBuilder");
+const { buildPanelPayload, findPanelForJob, syncFinishedPanelMessage, editMessageWithBannerPayload } = require("../ui/panelBuilder");
 const { getLiveTargetMemberIds, resolveTargetGuildFreshReadyCount } = require("../services/preflightService");
 const { sendWebhookEvent, getDiscordAvatarUrl, getDiscordGuildIconUrl } = require("../../../core/webhooks");
 const { buildDiscordGuildUrl, buildDiscordChannelUrl, formatBlueLink } = require("../../../core/webhookFormatters");
@@ -31,7 +31,7 @@ function randomJitter(minMs = 100, maxMs = 500) {
 
 function _startLeaseHeartbeat(repository, jobId, userId, currentlyProcessingUsers) {
     if (typeof repository.renewItemLease !== "function") return null;
-    return setInterval(() => {
+    const timer = setInterval(() => {
         try {
             if (!currentlyProcessingUsers.has(userId)) {
                 return;
@@ -41,6 +41,8 @@ function _startLeaseHeartbeat(repository, jobId, userId, currentlyProcessingUser
             // Ignore lease renewal heartbeat error on transient lock
         }
     }, 15000);
+    timer.unref?.();
+    return timer;
 }
 
 function _checkCandidateEligibility(userId, targetMemberIds, ctx, requestedQuota, processedUserIds) {
@@ -920,17 +922,15 @@ class CampaignWorker {
         const sourceGuildName = job.sourceGuildName ||
             (panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null) ||
             null;
-        const panelPayload = buildPanelPayload({
+        await editMessageWithBannerPayload(message, bannerOpts => buildPanelPayload({
             mode,
             panelState: panel,
             readyCount: panel.lastReadyCount,
             liveJob: liveJobPayload,
             sourceGuildName,
             targetGuildName,
-            allowAttachmentReference: hasMessageBannerAttachment(message)
-        });
-
-        await message.edit(panelPayload);
+            ...bannerOpts
+        }));
     }
 
     async _flushFinalBatch({ batchBuffer, job, mode, targetGuildName, batchIndex }) {
@@ -996,8 +996,34 @@ class CampaignWorker {
             seenUsers
         });
 
-        const checkpointJobCounters = () => {
-            const elapsedSeconds = Math.max(1, (Date.now() - startTime) / 1000);
+        let lastCheckpointAt = Date.now();
+        let outcomesSinceCheckpoint = 0;
+        let trailingCheckpointTimer = null;
+
+        const clearTrailingCheckpoint = () => {
+            if (trailingCheckpointTimer) {
+                clearTimeout(trailingCheckpointTimer);
+                trailingCheckpointTimer = null;
+            }
+        };
+
+        const checkpointJobCounters = (force = false) => {
+            const now = Date.now();
+            const quotaReached = requestedQuota > 0 && ctx.joinedCount >= requestedQuota;
+            if (!force && !quotaReached && outcomesSinceCheckpoint < 10 && now - lastCheckpointAt < 750) {
+                if (!trailingCheckpointTimer) {
+                    trailingCheckpointTimer = setTimeout(() => {
+                        trailingCheckpointTimer = null;
+                        checkpointJobCounters(true);
+                    }, 250);
+                    trailingCheckpointTimer.unref?.();
+                }
+                return;
+            }
+            clearTrailingCheckpoint();
+            lastCheckpointAt = now;
+            outcomesSinceCheckpoint = 0;
+            const elapsedSeconds = Math.max(1, (now - startTime) / 1000);
             const currentThroughput = Number((ctx.joinedCount / elapsedSeconds).toFixed(2));
             try {
                 repository.updateJob(job.id, {
@@ -1037,9 +1063,12 @@ class CampaignWorker {
         const recordItemOutcome = async ({ userId, status, error = null, retryDelayMs = 0 }) => {
             this._applyItemStatus({ status, ctx, targetMemberIds, repository, jobId: job.id, userId, batchBuffer, error, retryDelayMs });
             if (status !== "requeue_pending" && status !== "retry") {
+                rateLimitRetries.delete(userId);
+                networkRetries.delete(userId);
+                outcomesSinceCheckpoint += 1;
                 await flushBatchBuffer();
             }
-            checkpointJobCounters();
+            checkpointJobCounters(false);
             await updatePanelDebounced(false);
         };
 
@@ -1088,6 +1117,7 @@ class CampaignWorker {
             if (activeTasks.size > 0) {
                 await Promise.allSettled(Array.from(activeTasks));
             }
+            checkpointJobCounters(true);
 
             await this._flushFinalBatch({ batchBuffer, job, mode, targetGuildName, batchIndex });
 
@@ -1105,6 +1135,7 @@ class CampaignWorker {
             this._handleExecutionCrash({ err, ctx, startTime, repository, job, requestedQuota });
             throw err;
         } finally {
+            clearTrailingCheckpoint();
             releaseCoordinatorActivity(tokenCoordinator, botToken);
             await this._finalizeExecution({
                 ctx,

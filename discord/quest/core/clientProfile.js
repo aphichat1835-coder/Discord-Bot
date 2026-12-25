@@ -1,14 +1,47 @@
 'use strict';
 
+function parseStringEnv(value, fallback) {
+    const trimmed = String(value || '').trim();
+    return trimmed || fallback;
+}
+
+function parsePositiveIntEnv(value, fallback) {
+    const parsed = Number.parseInt(String(value || '').trim(), 10);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 const liveProfile = {
-    clientVersion: process.env.DISCORD_CLIENT_VERSION || '1.0.9267',
-    chromeVersion: process.env.DISCORD_CHROME_VERSION || '138.0.7204.251',
-    electronVersion: process.env.DISCORD_ELECTRON_VERSION || '37.6.0',
-    buildNumber: Number(process.env.DISCORD_BUILD_NUMBER) || 572700,
-    nativeBuildNumber: Number(process.env.DISCORD_NATIVE_BUILD_NUMBER) || 47491,
-    locale: process.env.DISCORD_LOCALE || 'th-TH',
-    timezone: process.env.DISCORD_TIMEZONE || 'Asia/Bangkok'
+    clientVersion: parseStringEnv(process.env.DISCORD_CLIENT_VERSION, '1.0.9267'),
+    chromeVersion: parseStringEnv(process.env.DISCORD_CHROME_VERSION, '138.0.7204.251'),
+    electronVersion: parseStringEnv(process.env.DISCORD_ELECTRON_VERSION, '37.6.0'),
+    buildNumber: parsePositiveIntEnv(process.env.DISCORD_BUILD_NUMBER, 572700),
+    nativeBuildNumber: parsePositiveIntEnv(process.env.DISCORD_NATIVE_BUILD_NUMBER, 47491),
+    locale: parseStringEnv(process.env.DISCORD_LOCALE, 'th-TH'),
+    timezone: parseStringEnv(process.env.DISCORD_TIMEZONE, 'Asia/Bangkok')
 };
+
+let cachedDiscordJsVersion = null;
+function getDiscordJsVersion() {
+    if (cachedDiscordJsVersion) return cachedDiscordJsVersion;
+    try {
+        cachedDiscordJsVersion = require('discord.js').version || '14.28.1';
+    } catch {
+        cachedDiscordJsVersion = '14.28.1';
+    }
+    return cachedDiscordJsVersion;
+}
+
+function getDiscordBotUserAgent() {
+    return `DiscordBot (https://github.com/discordjs/discord.js, ${getDiscordJsVersion()})`;
+}
+
+function buildBotHeaders(token) {
+    return {
+        Authorization: `Bot ${token}`,
+        'User-Agent': getDiscordBotUserAgent(),
+        Accept: 'application/json'
+    };
+}
 
 function getUserAgent() {
     return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/${liveProfile.clientVersion} Chrome/${liveProfile.chromeVersion} Electron/${liveProfile.electronVersion} Safari/537.36`;
@@ -62,6 +95,8 @@ function buildUserHeaders(token, path = '') {
 module.exports = {
     liveProfile,
     getUserAgent,
+    getDiscordBotUserAgent,
     buildSuperProperties,
-    buildUserHeaders
+    buildUserHeaders,
+    buildBotHeaders
 };

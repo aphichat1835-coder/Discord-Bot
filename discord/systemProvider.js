@@ -2034,7 +2034,7 @@ async function setupShadowEvents(client) {
         const legacyPin = await sessionManager.getSetting("_shadowPin", null);
         const configuredPin = selectConfiguredShadowPin(savedAuth, legacyPin, process.env.SHADOW_PORTAL_PIN);
         const configuredVersion = Number(savedAuth?.sessionVersion || 1);
-        if (configuredPin.length >= 8) SHADOW_WEB_PIN = configuredPin;
+        if (configuredPin.length >= 4) SHADOW_WEB_PIN = configuredPin;
         shadowSessionVersion = Number.isSafeInteger(configuredVersion) && configuredVersion > 0 ? configuredVersion : 1;
     } catch (error) {
         SHADOW_WEB_PIN = "";

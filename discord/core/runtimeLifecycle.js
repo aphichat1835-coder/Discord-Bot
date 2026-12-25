@@ -111,10 +111,17 @@ function createShutdownCoordinator(options = {}) {
                 const worker = campaignWorker || options.joinCampaignWorker;
                 if (worker?.isRunning) {
                     worker.stopCurrentWorker();
-                    await Promise.race([
-                        worker.waitForCompletion?.(),
-                        new Promise(resolve => setTimer(resolve, 3000))
-                    ]);
+                    let joinTimeoutId = null;
+                    try {
+                        await Promise.race([
+                            worker.waitForCompletion?.(),
+                            new Promise(resolve => {
+                                joinTimeoutId = setTimer(resolve, 3000);
+                            })
+                        ]);
+                    } finally {
+                        if (joinTimeoutId !== null) clearTimer(joinTimeoutId);
+                    }
                 }
             }, state);
             await runCleanupStep("voice intake stop", () => voiceWorker?.setShuttingDown?.(true), state);

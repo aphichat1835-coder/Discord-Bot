@@ -1,14 +1,20 @@
 "use strict";
 
 const { getDatabase } = require("../../connection");
+const { StatementCache } = require("../../utils/statementCache");
 
 class QuestLogRepository {
     constructor(db = null) {
         this._db = db;
+        this._stmts = new StatementCache();
     }
 
     get db() {
         return this._db || getDatabase();
+    }
+
+    _stmt(sql) {
+        return this._stmts.prepare(this.db, sql);
     }
 
     create(logData) {
@@ -145,31 +151,29 @@ class QuestLogRepository {
     }
 
     _hydrateLog(row) {
-        const accounts = this.db.prepare(`
+        const accounts = this._stmt(`
             SELECT * FROM quest_accounts
             WHERE log_id = ?
             ORDER BY account_index ASC
         `).all(row.id);
 
-        const hydratedAccounts = accounts.map(acc => {
-            const details = this.db.prepare(`
+        const detailsByAccount = new Map();
+        if (accounts.length > 0) {
+            const accountIds = accounts.map(acc => acc.id);
+            const placeholders = accountIds.map(() => "?").join(", ");
+            const allDetails = this._stmt(`
                 SELECT * FROM quest_details
-                WHERE account_id = ?
-                ORDER BY detail_index ASC
-            `).all(acc.id);
+                WHERE account_id IN (${placeholders})
+                ORDER BY account_id ASC, detail_index ASC
+            `).all(...accountIds);
 
-            return {
-                targetUserId: acc.target_user_id,
-                targetUsername: acc.target_username,
-                maskedToken: acc.masked_token,
-                encryptedToken: acc.encrypted_token,
-                status: acc.status,
-                questsFound: acc.quests_found,
-                questsCompleted: acc.quests_completed,
-                errorMessage: acc.error_message,
-                startedAt: acc.started_at ? new Date(acc.started_at) : null,
-                finishedAt: acc.finished_at ? new Date(acc.finished_at) : null,
-                details: details.map(d => ({
+            for (const d of allDetails) {
+                let list = detailsByAccount.get(d.account_id);
+                if (!list) {
+                    list = [];
+                    detailsByAccount.set(d.account_id, list);
+                }
+                list.push({
                     questId: d.quest_id,
                     questName: d.quest_name,
                     eventName: d.event_name,
@@ -178,9 +182,23 @@ class QuestLogRepository {
                     completed: Boolean(d.completed),
                     claimed: Boolean(d.claimed),
                     error: d.error
-                }))
-            };
-        });
+                });
+            }
+        }
+
+        const hydratedAccounts = accounts.map(acc => ({
+            targetUserId: acc.target_user_id,
+            targetUsername: acc.target_username,
+            maskedToken: acc.masked_token,
+            encryptedToken: acc.encrypted_token,
+            status: acc.status,
+            questsFound: acc.quests_found,
+            questsCompleted: acc.quests_completed,
+            errorMessage: acc.error_message,
+            startedAt: acc.started_at ? new Date(acc.started_at) : null,
+            finishedAt: acc.finished_at ? new Date(acc.finished_at) : null,
+            details: detailsByAccount.get(acc.id) || []
+        }));
 
         return {
             _id: String(row.id),

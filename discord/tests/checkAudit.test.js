@@ -7,12 +7,45 @@ const checkAudit = require("../../scripts/checkAudit");
 
 test("CheckAudit Script Suite", async (t) => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
     await t.test("1. resolveNpmBin and getAuditEnv contracts", () => {
+        const fs = require("node:fs");
+        const path = require("node:path");
         const npmBin = checkAudit.resolveNpmBin();
         assert.ok(typeof npmBin === "string" && npmBin.length > 0);
+        if (path.isAbsolute(npmBin)) {
+            assert.equal(fs.existsSync(npmBin), true); // nosemgrep -- local npm executable resolved by checkAudit.resolveNpmBin
+        }
 
         const env = checkAudit.getAuditEnv();
         assert.ok(env && typeof env.PATH === "string");
         assert.ok(env.PATH.length > 0);
+        if (path.isAbsolute(npmBin)) {
+            assert.ok(env.PATH.split(path.delimiter).includes(path.dirname(npmBin)));
+        }
+
+        const os = require("node:os");
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "check-audit-bin-"));
+        try {
+            const badDir = path.join(tempRoot, "bad");
+            const nonExecDir = path.join(tempRoot, "nonexec");
+            const goodDir = path.join(tempRoot, "good");
+            const npmName = process.platform === "win32" ? "npm.cmd" : "npm";
+            fs.mkdirSync(path.join(badDir, npmName), { recursive: true }); // nosemgrep -- test temp dir under os.tmpdir()
+            fs.mkdirSync(nonExecDir, { recursive: true }); // nosemgrep -- test temp dir under os.tmpdir()
+            fs.mkdirSync(goodDir, { recursive: true }); // nosemgrep -- test temp dir under os.tmpdir()
+            const nonExecNpm = path.join(nonExecDir, npmName);
+            fs.writeFileSync(nonExecNpm, "#!/bin/sh\necho nope\n", { mode: 0o644 }); // nosemgrep -- test file under os.tmpdir()
+            const goodNpm = path.join(goodDir, npmName);
+            fs.writeFileSync(goodNpm, "#!/bin/sh\necho ok\n", { mode: 0o755 }); // nosemgrep -- test file under os.tmpdir()
+            assert.equal(checkAudit._isUsableNpmCandidate(path.join(badDir, npmName)), false);
+            if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+                assert.equal(checkAudit._isUsableNpmCandidate(nonExecNpm), false);
+            }
+            assert.equal(checkAudit._isUsableNpmCandidate(goodNpm), true);
+            const resolved = checkAudit.resolveNpmBin(`${badDir}${path.delimiter}${nonExecDir}${path.delimiter}${goodDir}`);
+            assert.equal(checkAudit._isUsableNpmCandidate(resolved), true);
+        } finally {
+            fs.rmSync(tempRoot, { recursive: true, force: true }); // nosemgrep -- cleanup of os.tmpdir() test folder
+        }
     });
 
     await t.test("2. _matchesAdvisory matches strings, URLs, and package names", () => {

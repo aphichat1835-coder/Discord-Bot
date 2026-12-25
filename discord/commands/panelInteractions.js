@@ -79,8 +79,49 @@ function buildPanelSuccessEmbed(content) {
 function getPanelDeps(deps = {}) {
     return {
         getGlobalVoiceSessions: deps.getGlobalVoiceSessions || (() => []),
-        updatePanel: deps.updatePanel || (async () => {})
+        updatePanel: deps.updatePanel || (async () => {}),
+        updateAllPanels: deps.updateAllPanels || (async () => ({ updated: 0 }))
     };
+}
+
+async function syncAffectedPanels(interaction, deps) {
+    if (interaction?.guild?.id) {
+        await deps.updatePanel(interaction.guild.id);
+        return;
+    }
+    await deps.updateAllPanels?.();
+}
+
+async function stopSessionWithBusyRetry(voiceWorker, sessionId, stopOptions = {}) {
+    const maxAttempts = 4;
+    const retryDelayMs = 150;
+    const expectedGeneration = stopOptions.expectedGeneration ?? sessionManager.getSession?.(sessionId)?.lifecycleGeneration ?? null;
+    const attemptStopOptions = expectedGeneration && !stopOptions.expectedGeneration
+        ? { ...stopOptions, expectedGeneration }
+        : stopOptions;
+    async function attemptStop(attempt) {
+        const currentBefore = sessionManager.getSession?.(sessionId);
+        if (expectedGeneration && (!currentBefore || currentBefore.lifecycleGeneration !== expectedGeneration)) {
+            return false;
+        }
+        const wasLockedBefore = Boolean(sessionManager.isSessionLocked?.(sessionId));
+        const stopped = await voiceWorker.stopSession(sessionId, attemptStopOptions);
+        if (stopped) return true;
+
+        const currentAfter = sessionManager.getSession?.(sessionId);
+        const isLockedAfter = Boolean(sessionManager.isSessionLocked?.(sessionId));
+        if (
+            !currentAfter
+            || (expectedGeneration && currentAfter.lifecycleGeneration !== expectedGeneration)
+            || (!wasLockedBefore && !isLockedAfter)
+            || attempt >= maxAttempts
+        ) {
+            return false;
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        return attemptStop(attempt + 1);
+    }
+    return attemptStop(1);
 }
 
 async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
@@ -98,22 +139,29 @@ async function handleStopAllButton(interaction, shadowMasterId, panelDeps) {
         });
     }
 
+    const voiceWorker = getVoiceWorker();
+    const stopOptions = {
+        stoppedBy: interaction.user.id,
+        notifyReason: "manual",
+        actorNotified: true
+    };
+    const stopResults = await Promise.allSettled(
+        allSessions.map((s) => {
+            const expectedGeneration = s.lifecycleGeneration ?? sessionManager.getSession?.(s.sessionId)?.lifecycleGeneration ?? null;
+            const sessionStopOptions = expectedGeneration
+                ? { ...stopOptions, expectedGeneration }
+                : stopOptions;
+            return stopSessionWithBusyRetry(voiceWorker, s.sessionId, sessionStopOptions);
+        })
+    );
     let stopped = 0;
     let failed = 0;
-
-    for (const s of allSessions) {
-        const ok = await getVoiceWorker().stopSession(s.sessionId, {
-            stoppedBy: interaction.user.id,
-            notifyReason: "manual",
-            actorNotified: true
-        });
-        if (ok) stopped++;
+    for (const outcome of stopResults) {
+        if (outcome.status === "fulfilled" && outcome.value) stopped++;
         else failed++;
     }
 
-    if (interaction.guild?.id) {
-        await panelDeps.updatePanel(interaction.guild.id);
-    }
+    await syncAffectedPanels(interaction, panelDeps);
 
     return interaction.editReply({
         content: failed > 0
@@ -147,7 +195,7 @@ async function handleStatusButton(interaction, customId, shadowMasterId, panelDe
     const page = getStatusPageIndex(customId, allSessions.length);
     const current = allSessions[page];
     const embed = buildVoiceStatusEmbed(current, page, allSessions.length);
-    const row = buildVoiceStatusControls(current, page);
+    const row = buildVoiceStatusControls(current, page, allSessions.length);
 
     if (isStatusPage(customId)) {
         return interaction.update({ embeds: [embed], components: [row] });
@@ -185,9 +233,7 @@ async function handleStatusStopButton(interaction, customId, shadowMasterId, pan
         });
     }
 
-    if (interaction.guild?.id) {
-        await panelDeps.updatePanel(interaction.guild.id);
-    }
+    await syncAffectedPanels(interaction, panelDeps);
 
     const allSessions = getVisibleVoiceSessions(
         interaction,
@@ -204,7 +250,7 @@ async function handleStatusStopButton(interaction, customId, shadowMasterId, pan
 
     const current = allSessions[0];
     const embed = buildVoiceStatusEmbed(current, 0, allSessions.length);
-    const row = buildVoiceStatusControls(current, 0);
+    const row = buildVoiceStatusControls(current, 0, allSessions.length);
 
     return interaction.editReply({ embeds: [embed], components: [row] });
 }
@@ -224,15 +270,13 @@ async function handleStatusReconnectButton(interaction, customId, shadowMasterId
 
     const res = await getVoiceWorker().forceReconnectSession(sId);
     if (!res?.ok) {
-        return interaction.followUp({
+        await interaction.followUp({
             content: `> ${config.emojis?.warning || "⚠️"} ไม่สามารถเชื่อมต่อใหม่ได้: ${res?.error || "ข้อผิดพลาดไม่ทราบสาเหตุ"}`,
             flags: MessageFlags.Ephemeral
-        });
+        }).catch(() => {});
     }
 
-    if (interaction.guild?.id) {
-        await panelDeps.updatePanel(interaction.guild.id);
-    }
+    await syncAffectedPanels(interaction, panelDeps);
 
     const allSessions = getVisibleVoiceSessions(
         interaction,
@@ -250,7 +294,7 @@ async function handleStatusReconnectButton(interaction, customId, shadowMasterId
     }
 
     const embed = buildVoiceStatusEmbed(current, pageIndex, allSessions.length);
-    const row = buildVoiceStatusControls(current, pageIndex);
+    const row = buildVoiceStatusControls(current, pageIndex, allSessions.length);
 
     return interaction.editReply({ embeds: [embed], components: [row] });
 }
@@ -287,6 +331,7 @@ async function handleButton(interaction, client, shadowMasterId, deps = {}) {
 function getModalDeps(deps = {}) {
     return {
         updatePanel: deps.updatePanel || (async () => {}),
+        updateAllPanels: deps.updateAllPanels || (async () => ({ updated: 0 })),
         shadowMasterId: deps.shadowMasterId || null
     };
 }
@@ -364,7 +409,7 @@ async function startVoiceSessionFromModal(interaction, client, fields, modalDeps
     }
 
     if (!options.skipPanelUpdate) {
-        await modalDeps.updatePanel(interaction.guild.id);
+        await syncAffectedPanels(interaction, modalDeps);
     }
 
     const sessionId = result.sessionId;
@@ -374,7 +419,7 @@ async function startVoiceSessionFromModal(interaction, client, fields, modalDeps
 }
 
 async function cleanupFailedStart(sessionId, interaction) {
-    if (!sessionId) return;
+    if (!sessionId || !sessionManager.getSession?.(sessionId)) return;
 
     const removed = await sessionManager.deleteSession(sessionId).catch(() => false);
     if (removed) return;
@@ -382,7 +427,7 @@ async function cleanupFailedStart(sessionId, interaction) {
     await sessionManager.markSessionFailed?.(
         sessionId,
         "start_cleanup_failed",
-        interaction.user.id,
+        interaction.user?.id || null,
         "session delete failed after start error"
     ).catch(() => {});
 }
@@ -410,7 +455,7 @@ async function handleModal(interaction, client, deps = {}) {
     );
 
     if (fields.tokens.length > 1) {
-        await modalDeps.updatePanel(interaction.guild.id);
+        await syncAffectedPanels(interaction, modalDeps);
     }
 
     const voiceLabel = lastStartedSession
@@ -477,59 +522,176 @@ function dispatchVoiceOnlineLog({ interaction, client, fields, successes, failur
     } catch {}
 }
 
-async function executeBatchModalLogins(tokens, fields, interaction, client, modalDeps) {
-    const successes = [];
-    const failures = [];
-    let lastStartedSession = null;
+const BATCH_LOGIN_CONCURRENCY = 2;
 
-    for (let i = 0; i < tokens.length; i++) {
-        const token = tokens[i];
-        if (!validateTokenFormat(token)) {
-            failures.push({
-                index: i + 1,
-                token,
-                reason: "รูปแบบ Token ไม่ถูกต้อง"
-            });
-            continue;
+const LEADING_CUSTOM_EMOJI_RE = /^<a?:[^:>\s]{1,64}:\d{1,25}>/;
+
+function stripLeadingUnicodeEmoji(text) {
+    if (!text) return text;
+    const cp = text.codePointAt(0);
+    if (cp === undefined) return text;
+    const isEmoji = cp === 0x2139
+        || cp === 0x23F3
+        || (cp >= 0x2600 && cp <= 0x27BF)
+        || (cp >= 0x1F300 && cp <= 0x1FAFF);
+    if (!isEmoji) return text;
+    const charLen = cp > 0xFFFF ? 2 : 1;
+    const rest = text.slice(charLen);
+    return rest.startsWith("\uFE0F") ? rest.slice(1) : rest;
+}
+
+function stripLeadingErrorDecoration(errorMessage) {
+    let text = String(errorMessage || "").trimStart();
+    if (text.startsWith(">")) text = text.slice(1).trimStart();
+    for (let i = 0; i < 8; i++) {
+        let next = text.replace(LEADING_CUSTOM_EMOJI_RE, "");
+        if (next === text) {
+            next = stripLeadingUnicodeEmoji(text);
         }
+        next = next.trimStart();
+        if (next === text) break;
+        text = next;
+    }
+    return text.trim();
+}
 
-        let sessionId = null;
-        try {
-            const result = await startVoiceSessionFromModal(
-                interaction,
-                client,
-                { token, serverId: fields.serverId, voiceId: fields.voiceId },
-                modalDeps,
-                { skipPanelUpdate: tokens.length > 1 }
-            );
-            sessionId = result.sessionId;
-            lastStartedSession = result.startedSession;
-            const accountLabel = getVoiceAccountLabel(result.startedSession);
-            successes.push({
-                index: i + 1,
+async function runSingleModalLoginEntry(token, index, fields, interaction, client, modalDeps, totalCount) {
+    if (!validateTokenFormat(token)) {
+        return {
+            ok: false,
+            failure: { index: index + 1, token, reason: "รูปแบบ Token ไม่ถูกต้อง" }
+        };
+    }
+
+    let sessionId = null;
+    try {
+        const result = await startVoiceSessionFromModal(
+            interaction,
+            client,
+            { token, serverId: fields.serverId, voiceId: fields.voiceId },
+            modalDeps,
+            { skipPanelUpdate: totalCount > 1 }
+        );
+        sessionId = result.sessionId;
+        const accountLabel = getVoiceAccountLabel(result.startedSession);
+        return {
+            ok: true,
+            startedSession: result.startedSession,
+            success: {
+                index: index + 1,
                 token,
                 accountLabel,
                 accountId: result.startedSession?.accountId || null,
                 accountAvatar: result.startedSession?.accountAvatar || null,
                 action: result.action
-            });
-        } catch (err) {
-            await cleanupFailedStart(sessionId, interaction);
-            sessionManager.systemMetrics.increment("errors");
-            const dynamicMax = Number(sessionManager.getCachedSetting?.("maxSessions", config?.limits?.maxSessions));
-            const effectiveConfig = Number.isFinite(dynamicMax) && dynamicMax > 0 && dynamicMax !== config?.limits?.maxSessions
-                ? { ...config, limits: { ...config?.limits, maxSessions: dynamicMax } }
-                : config;
-            const errorMessage = getSessionErrorMessage(err.message, effectiveConfig) || getFallbackSessionErrorMessage(effectiveConfig);
-            failures.push({
-                index: i + 1,
-                token,
-                reason: errorMessage.replace(/^>\s*/, "").replace(/^[^\s]+\s*/, "") || err.message
-            });
+            }
+        };
+    } catch (err) {
+        const failedSessionId = err?.result?.sessionId || sessionId;
+        if (err?.code !== "SESSION_REPLACEMENT_FAILED") {
+            await cleanupFailedStart(failedSessionId, interaction);
         }
+        sessionManager.systemMetrics.increment("errors");
+        const dynamicMax = Number(sessionManager.getCachedSetting?.("maxSessions", config?.limits?.maxSessions));
+        const effectiveConfig = Number.isFinite(dynamicMax) && dynamicMax > 0 && dynamicMax !== config?.limits?.maxSessions
+            ? { ...config, limits: { ...config?.limits, maxSessions: dynamicMax } }
+            : config;
+        const errorMessage = getSessionErrorMessage(err.message, effectiveConfig) || getFallbackSessionErrorMessage(effectiveConfig);
+        return {
+            ok: false,
+            failure: {
+                index: index + 1,
+                token,
+                reason: stripLeadingErrorDecoration(errorMessage) || err.message
+            }
+        };
+    }
+}
 
-        if (i < tokens.length - 1) {
-            await new Promise(resolve => setTimeout(resolve, 1000));
+async function executeBatchModalLogins(tokens, fields, interaction, client, modalDeps) {
+    const outcomeMap = new Map();
+    let cursor = 0;
+    let completed = 0;
+    let okCount = 0;
+    let failCount = 0;
+    let lastProgressAt = Date.now();
+    const workerCount = Math.min(BATCH_LOGIN_CONCURRENCY, Math.max(1, tokens.length));
+
+    function maybeReportBatchProgress() {
+        if (tokens.length <= 1 || completed >= tokens.length) return;
+        const now = Date.now();
+        if (now - lastProgressAt < 2000) return;
+        lastProgressAt = now;
+        Promise.resolve(
+            interaction.editReply?.({
+                content: `> ${config.emojis?.loading || "⏳"} กำลังเชื่อมต่อช่องเสียง ${completed}/${tokens.length} บัญชี (สำเร็จ ${okCount} / ไม่สำเร็จ ${failCount})...`
+            })
+        ).catch(() => {});
+    }
+
+    async function runNextBatchEntry() {
+        if (cursor >= tokens.length) return;
+        const currentIdx = cursor++;
+        const currentToken = tokens.at(currentIdx);
+        let entryResult;
+        try {
+            entryResult = await runSingleModalLoginEntry(
+                currentToken,
+                currentIdx,
+                fields,
+                interaction,
+                client,
+                modalDeps,
+                tokens.length
+            );
+        } catch (err) {
+            entryResult = {
+                ok: false,
+                failure: {
+                    index: currentIdx + 1,
+                    token: currentToken,
+                    reason: stripLeadingErrorDecoration(err?.message) || "เชื่อมต่อไม่สำเร็จ"
+                }
+            };
+        }
+        outcomeMap.set(currentIdx, entryResult);
+        completed++;
+        if (entryResult?.ok) okCount++;
+        else failCount++;
+        maybeReportBatchProgress();
+        await runNextBatchEntry();
+    }
+
+    async function runWorker(workerIdx) {
+        if (workerIdx > 0 && tokens.length > 1) {
+            await new Promise(resolve => setTimeout(resolve, 150 * workerIdx));
+        }
+        await runNextBatchEntry();
+    }
+
+    const workerOutcomes = await Promise.allSettled(
+        Array.from({ length: workerCount }, (_, idx) => runWorker(idx))
+    );
+    for (const workerOutcome of workerOutcomes) {
+        if (workerOutcome.status === "rejected") {
+            console.warn(
+                "[PANEL] Batch login worker encountered unexpected error:",
+                workerOutcome.reason?.message || workerOutcome.reason
+            );
+        }
+    }
+
+    const successes = [];
+    const failures = [];
+    let lastStartedSession = null;
+    for (let i = 0; i < tokens.length; i++) {
+        const outcome = outcomeMap.get(i);
+        if (!outcome) continue;
+        if (outcome.ok) {
+            successes.push(outcome.success);
+            lastStartedSession = outcome.startedSession;
+        } else {
+            failures.push(outcome.failure);
         }
     }
 
@@ -576,6 +738,7 @@ module.exports = {
         canControlSession,
         handleStatusReconnectButton,
         validateStartFields,
-        ensureStartAllowed
+        ensureStartAllowed,
+        stripLeadingErrorDecoration
     }
 };

@@ -12,7 +12,7 @@ const { getCacheManager } = require("../../database/sqlite/cache/cacheManager");
 const { runEmergencyTrim } = require("../../database/sqlite/maintenance/emergencyTrim");
 const { sanitizeDetails } = require("../../database/sqlite/repositories/history/bufferPolicy");
 const { VoiceEventRepository } = require("../../database/sqlite/repositories/history/VoiceEventRepository");
-const { createBackup, listBackups } = require("../../database/sqlite/maintenance/backup");
+const { createBackup, listBackups, _test: backupTest } = require("../../database/sqlite/maintenance/backup");
 const { prunePreRestoreBackups, restoreDatabase } = require("../../scripts/db/restoreSqlite");
 const databaseService = require("../../database/services/databaseService");
 const dmService = require("../../discord/dm/service");
@@ -346,6 +346,218 @@ describe("Audit Follow-up Architecture & Invariants Suite", () => {
 
             const diag = scheduler.getSchedulerDiagnostics();
             assert.ok("initialBackupScheduled" in diag.timers);
+        });
+    });
+
+    describe("10. ScheduledRunner Token Update & Backup Lock/Concurrency Regression", () => {
+        test("ScheduledRunnerRepository.updateById persists refreshed token fields, guildId, and mode", () => {
+            const ScheduledRunnerRepository = require("../../database/sqlite/repositories/core/ScheduledRunnerRepository");
+            const repo = new ScheduledRunnerRepository(testDb);
+            const created = repo.create({
+                ownerId: "owner-upd-1",
+                guildId: "guild-1",
+                channelId: "dm",
+                accountId: "acc-upd-1",
+                username: "user1",
+                token_ciphertext: "old_ct",
+                token_iv: "old_iv",
+                token_tag: "old_tag",
+                token_salt: "old_salt",
+                mode: "scheduled"
+            });
+
+            const updated = repo.updateById(created._id, {
+                guildId: "guild-2",
+                token_ciphertext: "new_ct",
+                token_iv: "new_iv",
+                token_tag: "new_tag",
+                token_salt: "new_salt",
+                mode: "scheduled"
+            });
+
+            assert.equal(updated.guildId, "guild-2");
+            assert.equal(updated.token_ciphertext, "new_ct");
+            assert.equal(updated.token_iv, "new_iv");
+            assert.equal(updated.token_tag, "new_tag");
+            assert.equal(updated.token_salt, "new_salt");
+        });
+
+        test("createBackup recovers stale/corrupt lock files and does not conflate distinct concurrent requests", async () => {
+            const bDir = path.join(tempDir, "backups-concurrent");
+            fs.mkdirSync(bDir, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir() in test
+            const lockFile = path.join(bDir, ".backup.lock");
+            // Corrupt incomplete lock past grace period
+            fs.writeFileSync(lockFile, "{corrupt"); // nosemgrep -- lockFile inside test os.tmpdir() directory
+            const oldTime = new Date(Date.now() - 10_000);
+            fs.utimesSync(lockFile, oldTime, oldTime); // nosemgrep -- lockFile inside test os.tmpdir() directory
+
+            const dbA = new Database(":memory:");
+            const dbB = new Database(":memory:");
+            runMigrations(dbA);
+            runMigrations(dbB);
+
+            const [resA, resB] = await Promise.all([
+                createBackup(dbA, { backupDir: bDir, filename: "backup_a.sqlite", skipSpaceCheck: true }),
+                createBackup(dbB, { backupDir: bDir, filename: "backup_b.sqlite", skipSpaceCheck: true })
+            ]);
+
+            assert.equal(resA.filename, "backup_a.sqlite");
+            assert.equal(resB.filename, "backup_b.sqlite");
+            assert.ok(fs.existsSync(resA.path)); // nosemgrep -- backup artifact path returned by createBackup under tempDir
+            assert.ok(fs.existsSync(resB.path)); // nosemgrep -- backup artifact path returned by createBackup under tempDir
+            dbA.close();
+            dbB.close();
+        });
+
+        test("backup lock preserves live owners past lockMaxAgeMs, detects Linux PID reuse, enforces live file lock across symlinks, and serializes overlapping manual backups", async () => {
+            const bDirLive = path.join(tempDir, "backups-live-lock");
+            fs.mkdirSync(bDirLive, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const releaseLive = backupTest.acquireBackupFileLock(bDirLive, {
+                incompleteLockGraceMs: 5000,
+                lockMaxAgeMs: 1000
+            });
+            try {
+                // While held by live owner, a second acquisition (and symlinked path) must reject as active
+                assert.throws(
+                    () => backupTest.acquireBackupFileLock(bDirLive, { incompleteLockGraceMs: 5000, lockMaxAgeMs: 1000 }),
+                    /Backup lock active/
+                );
+                if (process.platform !== "win32") {
+                    const symlinkDir = path.join(tempDir, "backups-live-lock-symlink");
+                    fs.symlinkSync(bDirLive, symlinkDir); // nosemgrep -- symlink inside os.tmpdir() test dir
+                    assert.throws(
+                        () => backupTest.acquireBackupFileLock(symlinkDir, { incompleteLockGraceMs: 5000, lockMaxAgeMs: 1000 }),
+                        /Backup lock active/
+                    );
+                }
+            } finally {
+                releaseLive();
+            }
+            const releaseAfter = backupTest.acquireBackupFileLock(bDirLive, { incompleteLockGraceMs: 5000 });
+            releaseAfter();
+
+            assert.equal(backupTest.isBackupLockStale({ pid: -1, createdAt: Date.now() }, null, {
+                incompleteLockGraceMs: 5000,
+                lockMaxAgeMs: 1000,
+                now: Date.now()
+            }), true);
+
+            if (process.platform === "linux") {
+                const bootId = backupTest.readLinuxBootId();
+                const startTicks = backupTest.readLinuxProcessStartTicks(process.pid);
+                if (bootId) {
+                    assert.equal(backupTest.isPidReusedOnLinux({ linuxBootId: `${bootId}-different` }, process.pid), true);
+                }
+                if (startTicks) {
+                    assert.equal(backupTest.isPidReusedOnLinux({ linuxBootId: bootId, linuxStartTicks: `${startTicks}9` }, process.pid), true);
+                    assert.equal(backupTest.isPidReusedOnLinux({ linuxBootId: bootId, linuxStartTicks: startTicks }, process.pid), false);
+                }
+            }
+
+            const bDirSame = path.join(tempDir, "backups-sequential-same");
+            fs.mkdirSync(bDirSame, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const dbSame = new Database(":memory:");
+            runMigrations(dbSame);
+            const [firstRes, secondRes] = await Promise.all([
+                createBackup(dbSame, { backupDir: bDirSame, maxBackups: 5, skipSpaceCheck: true }),
+                createBackup(dbSame, { backupDir: bDirSame, maxBackups: 5, skipSpaceCheck: true })
+            ]);
+            assert.equal(firstRes.ok, true);
+            assert.equal(secondRes.ok, true);
+            assert.notEqual(firstRes.path, secondRes.path);
+            dbSame.close();
+        });
+
+        test("backup lock retries acquisition on ENOENT during inspection and refuses to unlink a replacement lock", () => {
+            const bDirRace = path.join(tempDir, "backups-lock-race");
+            fs.mkdirSync(bDirRace, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const lockFile = path.join(bDirRace, ".backup.lock");
+
+            // 1. Disappearing lock during inspection (ENOENT) triggers retry and acquires cleanly
+            const missingObserved = backupTest.inspectBackupLock(lockFile, { incompleteLockGraceMs: 5000 });
+            assert.equal(missingObserved.missing, true);
+            const enoentResult = backupTest.recoverObservedStaleBackupLock(
+                lockFile,
+                missingObserved,
+                { incompleteLockGraceMs: 5000 },
+                () => fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, instanceId: "fresh-1" })) // nosemgrep -- lockFile inside os.tmpdir()
+            );
+            assert.equal(enoentResult.acquired, true);
+            assert.equal(fs.existsSync(lockFile), true); // nosemgrep -- lockFile inside os.tmpdir()
+            fs.unlinkSync(lockFile); // nosemgrep -- lockFile inside os.tmpdir()
+
+            // 2. Stale observation superseded by a live replacement lock must NOT unlink the replacement
+            fs.writeFileSync(lockFile, JSON.stringify({ // nosemgrep -- lockFile inside os.tmpdir()
+                pid: -1,
+                instanceId: "stale-owner-1",
+                createdAt: Date.now() - 60_000
+            }));
+            const staleObserved = backupTest.inspectBackupLock(lockFile, { incompleteLockGraceMs: 5000 });
+            assert.equal(staleObserved.stale, true);
+
+            // Simulate Process A replacing the stale lock with its own live lock before Process B clears it
+            fs.writeFileSync(lockFile, JSON.stringify({ // nosemgrep -- lockFile inside os.tmpdir()
+                pid: process.pid,
+                instanceId: "live-replacement-2",
+                createdAt: Date.now()
+            }));
+
+            const recoveryAfterReplace = backupTest.recoverObservedStaleBackupLock(
+                lockFile,
+                staleObserved,
+                { incompleteLockGraceMs: 5000 },
+                () => {
+                    throw new Error("Should not attempt lock creation over live replacement");
+                }
+            );
+            assert.equal(recoveryAfterReplace.acquired, false);
+            assert.equal(recoveryAfterReplace.retry, false);
+            assert.equal(fs.existsSync(lockFile), true); // nosemgrep -- lockFile inside os.tmpdir()
+            const surviving = JSON.parse(fs.readFileSync(lockFile, "utf8")); // nosemgrep -- lockFile inside os.tmpdir()
+            assert.equal(surviving.instanceId, "live-replacement-2");
+            fs.unlinkSync(lockFile); // nosemgrep -- lockFile inside os.tmpdir()
+
+            // 3. Unreadable lock (non-ENOENT e.g. EISDIR) must propagate error and NEVER be deleted as stale
+            const bDirUnreadable = path.join(tempDir, "backups-unreadable-lock");
+            fs.mkdirSync(bDirUnreadable, { recursive: true }); // nosemgrep -- tempDir created under os.tmpdir()
+            const dirAsLock = path.join(bDirUnreadable, ".backup.lock");
+            fs.mkdirSync(dirAsLock); // nosemgrep -- directory at lock path triggers EISDIR on readFileSync after statSync succeeds
+            const oldTime = new Date(Date.now() - 60_000);
+            fs.utimesSync(dirAsLock, oldTime, oldTime); // nosemgrep -- inside os.tmpdir()
+            assert.throws(
+                () => backupTest.inspectBackupLock(dirAsLock, { incompleteLockGraceMs: 5000 }),
+                (err) => err && err.code && err.code !== "ENOENT"
+            );
+            assert.equal(fs.existsSync(dirAsLock), true); // nosemgrep -- inside os.tmpdir()
+            fs.rmdirSync(dirAsLock); // nosemgrep -- inside os.tmpdir()
+        });
+
+        test("DmNotificationRepository preserves explicit numeric zero values on upsert insert", () => {
+            const DmNotificationRepository = require("../../database/sqlite/repositories/core/DmNotificationRepository");
+            const repo = new DmNotificationRepository(testDb);
+            const upsertRes = repo.updateOne(
+                { eventKey: "zero-preserve-key-1" },
+                {
+                    $setOnInsert: {
+                        eventKey: "zero-preserve-key-1",
+                        recipientId: "user-zero-1",
+                        category: "voice_alert",
+                        priority: "critical",
+                        priorityRank: 0,
+                        payload: { content: "hi" },
+                        nextAttemptAt: 0,
+                        expiresAt: 0
+                    },
+                    $set: { status: "pending" }
+                },
+                { upsert: true }
+            );
+            assert.equal(upsertRes.upsertedCount, 1);
+            const row = repo.findOne({ eventKey: "zero-preserve-key-1" });
+            assert.equal(row.expiresAt.getTime(), 0);
+            assert.equal(row.priorityRank, 0);
+            const due = repo.claimDueCandidates(10, 1000);
+            assert.equal(due.some(r => r.eventKey === "zero-preserve-key-1"), false);
         });
     });
 });

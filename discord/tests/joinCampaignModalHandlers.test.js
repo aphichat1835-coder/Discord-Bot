@@ -1088,6 +1088,76 @@ test("Join Campaign: Interaction Router and Modal Submit Handlers Suite", async 
             const selectOptions = selectComp?.toJSON?.()?.options || selectComp?.data?.options || [];
             assert.equal(selectOptions.find(opt => opt.default)?.value, "ALL_TO_TARGET", "Launcher must be restored to saved mode");
 
+            // 1b-bis. When banner upload on editReply restore hits 50013 Missing Permissions, restore retries without files
+            const restoreCalls = [];
+            const selectSaveFail50013 = createMockInteraction({
+                customId: PANEL_IDS.SELECT_MODE,
+                channelId: chModeFail,
+                values: ["GUILD_TO_GUILD"],
+                message: {
+                    id: "msg_mode_fail",
+                    attachments: [{ name: "join-panel-banner.gif" }]
+                },
+                isStringSelectMenu: () => true,
+                update: async (payload) => {
+                    if (payload.files) {
+                        const err = new Error("Missing Permissions");
+                        err.code = 50013;
+                        throw err;
+                    }
+                },
+                editReply: async (payload) => {
+                    restoreCalls.push(payload);
+                    if (payload.files) {
+                        const err = new Error("Missing Permissions");
+                        err.code = 50013;
+                        throw err;
+                    }
+                }
+            });
+            await assert.rejects(() => handleJoinCampaignInteraction(selectSaveFail50013, {}), /SQLite write locked/);
+            assert.equal(restoreCalls.length, 2, "Launcher restore should retry without files on 50013");
+            assert.equal(restoreCalls[1].files, undefined);
+
+            // 1b-ter. If a newer mode commits while the first 50013 restore editReply is in flight, skip the banner-free retry
+            const superseded50013Calls = [];
+            const selectSuperseded50013 = createMockInteraction({
+                customId: PANEL_IDS.SELECT_MODE,
+                channelId: chModeFail,
+                values: ["GUILD_TO_GUILD"],
+                message: {
+                    id: "msg_mode_fail",
+                    attachments: [{ name: "join-panel-banner.gif" }]
+                },
+                isStringSelectMenu: () => true,
+                update: async () => {},
+                editReply: async (payload) => {
+                    superseded50013Calls.push(payload);
+                    if (payload.files) {
+                        origSavePanel.call(repo, {
+                            messageId: "msg_mode_fail",
+                            channelId: chModeFail,
+                            guildId: "guild_jc_1",
+                            mode: "GUILD_TO_GUILD"
+                        });
+                        const err = new Error("Missing Permissions");
+                        err.code = 50013;
+                        throw err;
+                    }
+                }
+            });
+            await assert.rejects(() => handleJoinCampaignInteraction(selectSuperseded50013, {}), /SQLite write locked/);
+            assert.equal(superseded50013Calls.length, 1, "Superseded 50013 restore must skip banner-free retry");
+            assert.equal(repo.findPanelByChannelId(chModeFail)?.mode, "GUILD_TO_GUILD");
+
+            // Reset chModeFail back to ALL_TO_TARGET for remaining assertions below
+            origSavePanel.call(repo, {
+                messageId: "msg_mode_fail",
+                channelId: chModeFail,
+                guildId: "guild_jc_1",
+                mode: "ALL_TO_TARGET"
+            });
+
             // 1c. If a newer selection already saved a different mode before savePanel failed, stale restore is skipped
             let supersededRestorePayload = null;
             repo.savePanel = () => {

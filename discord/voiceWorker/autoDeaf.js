@@ -71,7 +71,6 @@ function stopAutoDeafTimer(sessionId) {
     if (id) {
         clearInterval(id);
         autoDeafTimers.delete(sessionId);
-        autoDeafRunning.delete(sessionId);
         console.log(`[AUTODEAF] ⏹️ Timer stopped — ${sanitizeLogText(sessionId)}`);
     }
 }

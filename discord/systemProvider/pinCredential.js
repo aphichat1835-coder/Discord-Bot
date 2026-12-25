@@ -63,8 +63,8 @@ function derivePin(pin, salt) {
 
 function hashPinCredential(value) {
     const pin = normalizePin(value);
-    if (pin.length < 8 || pin.length > 128) {
-        const error = new Error("PIN must be between 8 and 128 characters");
+    if (pin.length < 4 || pin.length > 128) {
+        const error = new Error("PIN must be between 4 and 128 characters");
         error.code = "PIN_STRENGTH_INVALID";
         throw error;
     }

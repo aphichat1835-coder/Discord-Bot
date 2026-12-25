@@ -11,14 +11,15 @@
 const { MessageFlags } = require('discord.js');
 const roleButton = require('../../features/roleButton');
 const appConfig = require('../../config.json');
-const { sendWebhookEvent } = require('../../core/webhooks');
+const webhooks = require('../../core/webhooks');
 const { isConfiguredOwner } = require('../../core/env');
+const { buildInteractionFailureWebhookEvent } = require('../../guards/commandGuards');
 
 async function checkProtectedCommandAccess(interaction, config, shadowMasterId) {
     if (!interaction.guild || interaction.isAutocomplete() || !interaction.isChatInputCommand()) {
         return { allowed: true };
     }
-    const protectedCommands = ["voice-online", "setup-verify"];
+    const protectedCommands = ["voice-online", "setup-verify", "quest"];
     if (!protectedCommands.includes(interaction.commandName)) {
         return { allowed: true };
     }
@@ -133,25 +134,31 @@ async function handleRoleButtonInteractionSafe(interaction) {
     try {
         return await roleButton.handleRoleInteraction(interaction);
     } catch (e) {
+        const targetId = interaction.customId || "unknown";
+        const { expired, payload } = buildInteractionFailureWebhookEvent({
+            err: e,
+            interaction,
+            targetLabel: targetId,
+            targetFieldName: "Custom ID",
+            errorCode: "role_button.error",
+            title: "จัดการยศผ่านปุ่ม/เมนูไม่สำเร็จ",
+            expiredCode: "role_button.interaction_expired",
+            expiredTitle: "ปุ่ม/เมนูจัดการยศหมดเวลาตอบรับ (10062)",
+            dedupePrefix: "role-btn",
+            action: "ตรวจสิทธิ์ Manage Roles และลำดับยศของบอท"
+        });
+        if (expired) {
+            console.warn('[ROLE_BTN] ⏱️ Interaction expired:', e?.message || "Unknown interaction");
+            try {
+                webhooks.sendWebhookEvent(payload).catch(() => {});
+            } catch (_err) {
+                // Ignored: Webhook sending is best-effort
+            }
+            return null;
+        }
         console.error('[ROLE_BTN] ❌', e.message);
         try {
-            sendWebhookEvent({
-                target: "ALERT",
-                severity: "ERROR",
-                category: "COMMAND",
-                code: "role_button.error",
-                state: "OPEN",
-                title: "จัดการยศผ่านปุ่ม/เมนูไม่สำเร็จ",
-                description: `\`\`\`\n${e?.message || "unknown"}\n\`\`\``,
-                action: "ตรวจสิทธิ์ Manage Roles และลำดับยศของบอท",
-                context: {
-                    "Custom ID": interaction.customId || "unknown",
-                    "ผู้ใช้งาน": interaction.user?.tag || interaction.user?.id || "unknown",
-                    "เซิร์ฟเวอร์": interaction.guild?.name || interaction.guildId || "DM"
-                },
-                dedupeKey: `role-btn-err:${interaction.customId}:${e?.message || ""}`,
-                dedupeMs: 2 * 60 * 1000
-            }).catch(() => {});
+            webhooks.sendWebhookEvent(payload).catch(() => {});
         } catch (_err) {
             // Ignored: Alert webhook sending is best-effort
         }
@@ -204,24 +211,26 @@ async function dispatchCommandInteraction({ interaction, commands, client, SHADO
     } catch (e) {
         status = "failed";
         errorDetail = e?.message || String(e);
-        console.error('[EVENT] ❌ handleInteraction error:', e.message);
-        sendWebhookEvent({
-            target: "ALERT",
-            severity: "ERROR",
-            category: "COMMAND",
-            code: "interaction.unhandled_error",
-            state: "OPEN",
+        const targetLabel = interaction.commandName || interaction.customId || "unknown";
+        const { expired, payload } = buildInteractionFailureWebhookEvent({
+            err: e,
+            interaction,
+            targetLabel,
+            errorCode: "interaction.unhandled_error",
             title: "ประมวลผล Interaction ไม่สำเร็จ",
-            description: `\`\`\`\n${e?.message || "unknown"}\n\`\`\``,
-            context: {
-                "คำสั่ง / ID": interaction.commandName || interaction.customId || "unknown",
-                "ผู้ใช้งาน": interaction.user?.tag || interaction.user?.id || "unknown",
-                "เซิร์ฟเวอร์": interaction.guild?.name || interaction.guildId || "DM"
-            },
-            dedupeKey: `interaction-dispatch-err:${interaction.commandName || interaction.customId}:${e?.message || ""}`,
-            dedupeMs: 2 * 60 * 1000
-        }).catch(() => {});
-        await replyInteractionError(interaction);
+            expiredCode: "interaction.expired",
+            expiredTitle: `Interaction ${targetLabel} หมดเวลาตอบรับ (10062)`,
+            dedupePrefix: "interaction-dispatch"
+        });
+        if (expired) {
+            console.warn('[EVENT] ⏱️ Interaction expired:', e?.message || "Unknown interaction");
+        } else {
+            console.error('[EVENT] ❌ handleInteraction error:', e.message);
+        }
+        webhooks.sendWebhookEvent(payload).catch(() => {});
+        if (!expired) {
+            await replyInteractionError(interaction);
+        }
     } finally {
         finalizeCommandInteraction({ commandKey, commandInFlight, commandCooldownContext, interaction });
         try {

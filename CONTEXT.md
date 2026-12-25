@@ -98,7 +98,7 @@ booleans only; detailed diagnostics remain behind Owner authentication.
 | OAuth/IP/device/crypto helpers | `discord/verification/utils/` |
 | Verification management UI | `discord/verification/page.js`, `guildPage.js`, `ownerStyles.js`, `public/js/guild-dashboard.js` |
 | Public callback UI | `discord/verification/views/callback.html`, `public/css/`, `public/js/callback.js` |
-| Automated test suites | `discord/tests/` (122 files: 101 Discord + 21 Voice/Session), `verification-tests/` (52 files), `test/database/` (28 files) |
+| Automated test suites | `discord/tests/` (124 files: 103 Discord + 21 Voice/Session), `verification-tests/` (52 files), `test/database/` (28 files) |
 | Migration/guards & DB CLI | `scripts/`, `scripts/db/` |
 
 ## Public and Owner verification flow

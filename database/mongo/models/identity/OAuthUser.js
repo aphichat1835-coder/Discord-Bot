@@ -136,6 +136,7 @@ schema.pre('updateOne', reactivateAfterSuccessfulVerification);
 schema.index({ 'discord.userId': 1 }, { unique: true });
 schema.index({ 'discord.email': 1 });
 schema.index({ 'lastVerify.guildId': 1, 'lastVerify.verifiedAt': -1 });
+schema.index({ 'lastVerify.guildId': 1, 'lastVerify.result': 1, deletedAt: 1 });
 schema.index({ 'lastVerify.result': 1 });
 schema.index({ 'lastIpTracking.ipHash': 1 });
 schema.index({ updatedAt: -1 });

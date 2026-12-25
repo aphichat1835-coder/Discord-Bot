@@ -1,5 +1,5 @@
 const crypto = require("node:crypto");
-const { sendWebhookEvent } = require("../core/webhooks");
+const webhooks = require("../core/webhooks");
 const safeLogger = require("../core/safeLogger");
 const dashboardAuth = require("../index/auth");
 const { readFiniteInteger } = require("../core/numbers");
@@ -46,37 +46,87 @@ function shouldBypassDashboardReadApi(req) {
         DASHBOARD_READ_API_PREFIX_BYPASS.some(prefix => fullPath.startsWith(prefix));
 }
 
-function logIntrusion(ip, path, reason = "blocked request") {
-    safeLogger.warn("dashboard_request_blocked", { path, ip, reason });
+/**
+ * Builds an HMAC dedupe key scoped by source IP and security topic.
+ */
+function buildSecurityDedupeKey(rawIp, topic) {
+    const secret = dashboardAuth.getApiSecret() || "dashboard-intrusion";
+    return crypto.createHmac("sha256", secret)
+        .update(`${rawIp}|${topic}`)
+        .digest("hex");
+}
+
+/**
+ * Dispatches a deduplicated SECURITY event to WEBHOOK_LOG_URL with raw IP preserved per OI-04.
+ */
+function dispatchDashboardSecurityWebhook({
+    ip,
+    path,
+    code,
+    title,
+    description,
+    dedupePrefix,
+    dedupeTopic,
+    summaryPrefix,
+    extraContext = {}
+}) {
     const rawPath = String(path || "unknown").slice(0, 180);
     const rawIp = String(ip || "unknown").slice(0, 120);
     const safePath = safeDiscordInlineCode(rawPath, 180);
     const safeIp = safeDiscordInlineCode(rawIp, 120);
-    const secret = dashboardAuth.getApiSecret() || "dashboard-intrusion";
-    const dedupeKey = crypto.createHmac("sha256", secret)
-        .update(`${rawIp}|${reason}`)
-        .digest("hex");
+    const dedupeKey = buildSecurityDedupeKey(rawIp, dedupeTopic);
 
-    sendWebhookEvent({
+    webhooks.sendWebhookEvent({
         target: "LOG",
         severity: "WARNING",
         category: "SECURITY",
-        code: "security.dashboard.rate_limited",
-        title: "Dashboard ปฏิเสธคำขอที่ถี่เกินกำหนด",
-        description: "Rate Limiter ปฏิเสธคำขอเพื่อป้องกันการใช้งานถี่ผิดปกติ",
+        code,
+        title,
+        description,
         context: {
             "เส้นทาง": safePath,
             "IP": safeIp,
-            "สาเหตุ": safeDiscordSummaryText(reason, 80)
+            ...extraContext
         },
-        dedupeKey: `dashboard-blocked:${dedupeKey}`,
+        dedupeKey: `${dedupePrefix}:${dedupeKey}`,
         dedupeMs: 15 * 60 * 1000,
-        summaryLabel: `Dashboard ปฏิเสธคำขอจาก ${safeDiscordSummaryText(rawIp, 80)}`
+        summaryLabel: `${summaryPrefix} จาก ${safeDiscordSummaryText(rawIp, 80)}`
     }).catch(() => {});
 }
 
+function logIntrusion(ip, path, reason = "blocked request") {
+    safeLogger.warn("dashboard_request_blocked", { path, ip, reason });
+    dispatchDashboardSecurityWebhook({
+        ip,
+        path,
+        code: "security.dashboard.rate_limited",
+        title: "Dashboard ปฏิเสธคำขอที่ถี่เกินกำหนด",
+        description: "Rate Limiter ปฏิเสธคำขอเพื่อป้องกันการใช้งานถี่ผิดปกติ",
+        dedupePrefix: "dashboard-blocked",
+        dedupeTopic: reason,
+        summaryPrefix: "Dashboard ปฏิเสธคำขอ",
+        extraContext: {
+            "สาเหตุ": safeDiscordSummaryText(reason, 80)
+        }
+    });
+}
+
 function logAuthRejected(req) {
-    safeLogger.warn("dashboard_auth_rejected", { path: getRequestPath(req), ip: req?.ip });
+    const reqPath = getRequestPath(req);
+    safeLogger.warn("dashboard_auth_rejected", { path: reqPath, ip: req?.ip });
+    dispatchDashboardSecurityWebhook({
+        ip: req?.ip,
+        path: reqPath,
+        code: "security.dashboard.auth_rejected",
+        title: "Dashboard ปฏิเสธคำขอที่ไม่มีสิทธิ์",
+        description: "คำขอไม่ผ่านการตรวจสอบสิทธิ์ Dashboard (401 Unauthorized)",
+        dedupePrefix: "dashboard-auth-rejected",
+        dedupeTopic: "auth_rejected",
+        summaryPrefix: "Dashboard ปฏิเสธคำขอที่ไม่มีสิทธิ์",
+        extraContext: {
+            "เมธอด": safeDiscordInlineCode(String(req?.method || "UNKNOWN").toUpperCase(), 16)
+        }
+    });
 }
 
 function createRateLimiter(requestCounts, config, sessionManager = null) {
@@ -98,6 +148,11 @@ function createRateLimiter(requestCounts, config, sessionManager = null) {
         requestCounts.set(ip, history);
         if (requestCounts.size > RATE_LIMIT_MAX_BUCKETS) {
             trimRateLimitBuckets(requestCounts, now, windowMs);
+        }
+
+        if (typeof res?.setHeader === "function") {
+            res.setHeader("RateLimit-Limit", String(maxReq));
+            res.setHeader("RateLimit-Remaining", String(Math.max(0, maxReq - history.length)));
         }
 
         if (history.length > maxReq) {
@@ -132,12 +187,39 @@ function readAuthorizationSecret(req) {
     return String(req.headers["x-internal-secret"] || "").trim();
 }
 
+function verifyConstantTimeSecret(authHeader, configuredSecret) {
+    if (!configuredSecret) return false;
+    const authBuf = Buffer.from(authHeader, "utf8");
+    const secBuf = Buffer.from(configuredSecret, "utf8");
+    if (authBuf.length !== secBuf.length) return false;
+    return crypto.timingSafeEqual(authBuf, secBuf);
+}
+
+function hasAuthenticatedSessionOrSecret(req, API_SECRET) {
+    if (!dashboardAuth.PIN()) {
+        return !(dashboardAuth.isProduction?.());
+    }
+    const configuredSecret = typeof API_SECRET === "string" ? API_SECRET : "";
+    if (!configuredSecret) return false;
+    const cookies = dashboardAuth.parseCookies(req);
+    if (dashboardAuth.verifyToken(cookies[dashboardAuth.COOKIE_NAME])) {
+        return true;
+    }
+    return verifyConstantTimeSecret(readAuthorizationSecret(req), configuredSecret);
+}
+
 function makeCheckAuth(API_SECRET) {
     const configuredSecret = typeof API_SECRET === "string" ? API_SECRET : "";
 
     return function checkAuth(req, res) {
         req.authenticatedByServerSecret = false;
-        if (!dashboardAuth.PIN()) return true;
+        if (!dashboardAuth.PIN()) {
+            if (dashboardAuth.isProduction?.()) {
+                res.status(503).json({ success: false, error: "DASHBOARD_PIN is required in production" });
+                return false;
+            }
+            return true;
+        }
 
         if (!configuredSecret) {
             safeLogger.error("dashboard_api_secret_missing", { path: req.path });
@@ -146,21 +228,16 @@ function makeCheckAuth(API_SECRET) {
         }
 
         const cookies = dashboardAuth.parseCookies(req);
-        if (dashboardAuth.verifyToken(cookies[dashboardAuth.COOKIE_NAME])) {
+        const sessionCookie = cookies[dashboardAuth.COOKIE_NAME];
+        if (dashboardAuth.verifyToken(sessionCookie)) {
+            if (typeof res?.setHeader === "function" && dashboardAuth.shouldRefreshToken?.(sessionCookie)) {
+                res.setHeader("Set-Cookie", dashboardAuth.setSessionCookieHeaders(dashboardAuth.makeToken()));
+            }
             return true;
         }
 
         const authHeader = readAuthorizationSecret(req);
-        const authBuf = Buffer.from(authHeader, "utf8");
-        const secBuf = Buffer.from(configuredSecret, "utf8");
-
-        if (authBuf.length !== secBuf.length) {
-            logAuthRejected(req);
-            res.status(401).json({ success: false, error: "Unauthorized" });
-            return false;
-        }
-
-        if (!crypto.timingSafeEqual(authBuf, secBuf)) {
+        if (!verifyConstantTimeSecret(authHeader, configuredSecret)) {
             logAuthRejected(req);
             res.status(401).json({ success: false, error: "Unauthorized" });
             return false;
@@ -186,7 +263,9 @@ module.exports = {
     createRateLimiter,
     readAuthorizationSecret,
     makeCheckAuth,
+    hasAuthenticatedSessionOrSecret,
     logIntrusion,
+    logAuthRejected,
     safeDiscordInlineCode,
     safeDiscordSummaryText,
     getRequestPath,

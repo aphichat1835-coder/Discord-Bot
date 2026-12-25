@@ -265,7 +265,18 @@ function safeFields(fields = {}) {
 }
 
 function formatStructured(level, event, fields = {}) {
-    return `[${String(level || 'info').toUpperCase()}] ${sanitizeLogText(event)} ${JSON.stringify(safeFields(fields))}`;
+    const cleanLevel = String(level || 'info').toUpperCase();
+    const cleanEvent = sanitizeLogText(event);
+    const cleanedFields = safeFields(fields);
+    if (String(process.env.LOG_FORMAT || '').trim().toLowerCase() === 'json') {
+        return JSON.stringify({
+            ...cleanedFields,
+            ts: new Date().toISOString(),
+            level: cleanLevel,
+            event: cleanEvent
+        });
+    }
+    return `[${cleanLevel}] ${cleanEvent} ${JSON.stringify(cleanedFields)}`;
 }
 
 function log(level, event, fields = {}) {

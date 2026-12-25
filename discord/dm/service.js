@@ -261,9 +261,25 @@ async function reserve(input) {
     }
 }
 
+async function sendEphemeral(input = {}) {
+    if (!input.recipientId) return { status: "skipped", reason: "recipient_missing" };
+    const recipient = await fetchRecipient(input.recipientId);
+    if (!recipient) return { status: "failed", reason: "recipient_unavailable" };
+
+    try {
+        const message = await recipient.send(normalizePayload(input.payload));
+        diagnostics.sent++;
+        return { status: "sent", message };
+    } catch (error) {
+        return { status: "failed", reason: safeFailure(error), permanent: isPermanent(error) };
+    }
+}
+
 async function send(input = {}) {
     diagnostics.candidates++;
     if (!input.recipientId) return { status: "skipped", reason: "recipient_missing" };
+    if (isRetiredCategory(input.category)) return { status: "skipped", reason: "category_retired" };
+    if (input.skipOutboxRetry) return sendEphemeral(input);
     const reserved = await reserve(input).catch(() => null);
     if (!reserved) return { status: "failed", reason: "outbox_unavailable" };
     if (reserved.retired) return { status: "skipped", reason: "category_retired" };
@@ -299,7 +315,7 @@ function buildPersistedOutboxPayload(record) {
 async function persistSingleOutboxRecord(record) {
     const payload = buildPersistedOutboxPayload(record);
     const { _id, eventKey, createdAt, ...persistedPayload } = payload;
-    await DmNotification.updateOne(
+    const res = await DmNotification.updateOne(
         { eventKey: record.eventKey },
         {
             $set: persistedPayload,
@@ -307,6 +323,13 @@ async function persistSingleOutboxRecord(record) {
         },
         { upsert: true }
     );
+    const persisted = (Number(res?.matchedCount || 0) > 0)
+        || (Number(res?.upsertedCount || 0) > 0)
+        || (Number(res?.modifiedCount || 0) > 0)
+        || (res?.acknowledged === true && res.matchedCount === undefined && res.upsertedCount === undefined);
+    if (!persisted) {
+        throw new Error(`DmNotification upsert affected 0 rows for ${record.eventKey}`);
+    }
     volatileOutbox.delete(record.eventKey);
 }
 

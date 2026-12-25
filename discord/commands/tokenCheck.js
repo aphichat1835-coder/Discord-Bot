@@ -1,5 +1,6 @@
 'use strict';
 
+const { MessageFlags } = require('discord.js');
 const {
     AttachmentBuilder,
     MessageEmbed,
@@ -82,7 +83,7 @@ async function handleTokenCheckCommand(interaction) {
     if (!isBotOwner(interaction.user?.id)) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.no_entry || '⛔'} คำสั่งเปิดแผงควบคุม \`/token-check\` สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -171,18 +172,18 @@ async function handleTokenCheckModal(interaction) {
     if (tokens.length === 0) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.error || '❌'} ไม่พบข้อมูล Token กรุณากรอกอย่างน้อย 1 Token ในแบบฟอร์ม`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
     if (tokens.length > MAX_BATCH_TOKENS) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.error || '❌'} รองรับการตรวจสอบสูงสุดครั้งละ **${MAX_BATCH_TOKENS} Token** กรุณาลดจำนวนแล้วลองใหม่อีกครั้ง`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
-    await interaction.deferReply({ flags: 64 });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const loadingEmoji = config.emojis?.loading || '⏳';
 
     try {

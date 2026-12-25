@@ -5,6 +5,7 @@ const {
     shouldBypassDashboardReadApi,
     createRateLimiter,
     makeCheckAuth,
+    logAuthRejected,
     getRateLimitStats,
     trimRateLimitBuckets,
     safeDiscordInlineCode,
@@ -12,6 +13,7 @@ const {
     getRequestPath
 } = require("../guards/dashboardGuards");
 const dashboardAuth = require("../index/auth");
+const webhooks = require("../core/webhooks");
 const TEST_CLIENT_A = "test-client-a";
 const TEST_CLIENT_B = "test-client-b";
 
@@ -139,4 +141,41 @@ test("checkAuth fails closed when API_SECRET is not configured", () => { // NOSO
 
     if (oldPin === undefined) delete process.env.DASHBOARD_PIN;
     else process.env.DASHBOARD_PIN = oldPin;
+});
+
+test("logAuthRejected routes to LOG with raw IP and deduplicates per source IP across scanned paths", () => { // NOSONAR -- node:test assertions are not recognized by Sonar S2699.
+    const originalSendWebhookEvent = webhooks.sendWebhookEvent;
+    const originalWarn = console.warn;
+    const dispatched = [];
+    const warnings = [];
+
+    webhooks.sendWebhookEvent = async event => {
+        dispatched.push(event);
+        return true;
+    };
+    console.warn = value => warnings.push(String(value));
+
+    try {
+        logAuthRejected({ ip: "203.0.113.42", method: "GET", originalUrl: "/api/.env" });
+        logAuthRejected({ ip: "203.0.113.42", method: "GET", originalUrl: "/api/v1/secrets" });
+        logAuthRejected({ ip: "198.51.100.7", method: "POST", originalUrl: "/api/credentials" });
+
+        assert.equal(warnings.length, 3);
+        assert.match(warnings[0], /dashboard_auth_rejected/);
+        assert.equal(dispatched.length, 3);
+
+        assert.equal(dispatched[0].target, "LOG");
+        assert.equal(dispatched[0].severity, "WARNING");
+        assert.equal(dispatched[0].category, "SECURITY");
+        assert.equal(dispatched[0].code, "security.dashboard.auth_rejected");
+        assert.equal(dispatched[0].context.IP, "203.0.113.42");
+        assert.equal(dispatched[0].context["เส้นทาง"], "/api/.env");
+        assert.equal(dispatched[0].context["เมธอด"], "GET");
+        assert.equal(dispatched[0].dedupeMs, 15 * 60 * 1000);
+        assert.equal(dispatched[0].dedupeKey, dispatched[1].dedupeKey);
+        assert.notEqual(dispatched[0].dedupeKey, dispatched[2].dedupeKey);
+    } finally {
+        webhooks.sendWebhookEvent = originalSendWebhookEvent;
+        console.warn = originalWarn;
+    }
 });

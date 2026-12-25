@@ -77,6 +77,14 @@ function getNextPendingOneShotQuest(session) {
     return null;
 }
 
+function getNextRunnableOneShotQuest(session) {
+    for (const questId of session?.questOrder ?? []) {
+        const quest = session.quests.get(questId);
+        if (quest && !isTerminalStatus(quest.status)) return quest;
+    }
+    return null;
+}
+
 function markOneShotQuestRunning(session, questId, progressSecs = null) {
     const quest = getRequiredQuest(session, questId);
     if (isTerminalStatus(quest.status)) return false;
@@ -184,6 +192,7 @@ module.exports = {
     hasOneShotQuest,
     getOneShotQuest,
     getNextPendingOneShotQuest,
+    getNextRunnableOneShotQuest,
     markOneShotQuestRunning,
     markOneShotProgressMutationSent,
     recordOneShotVerifiedProgress,

@@ -28,6 +28,7 @@ function createTokenState(capacity = 4) {
         quest: null,
         activities: new Map(),
         quarantine: null,
+        quarantineGeneration: 0,
         backoffUntil: 0,
         rateLimiter: {
             tokens: capacity,

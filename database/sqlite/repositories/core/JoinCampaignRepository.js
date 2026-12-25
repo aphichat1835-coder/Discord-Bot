@@ -149,10 +149,10 @@ class JoinCampaignRepository {
     }
 
     updateJobProgress(id, progress = {}) {
-        return this.updateJob(id, progress);
+        return this.updateJob(id, progress, { returnRow: false });
     }
 
-    updateJob(id, updates = {}) {
+    updateJob(id, updates = {}, options = {}) {
         const now = Date.now();
         const setClauses = ["updated_at = ?"];
         const params = [now];
@@ -172,6 +172,7 @@ class JoinCampaignRepository {
 
         params.push(String(id));
         this.db.prepare(`UPDATE join_campaign_jobs SET ${setClauses.join(", ")} WHERE id = ?`).run(...params);
+        if (options.returnRow === false) return null;
         return this.findJobById(id);
     }
 

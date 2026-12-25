@@ -34,22 +34,34 @@ All 17 models are centralized in `database/mongo/models/`.
 
 ## 2. SQLite Tables (Local Operational & High-Frequency Store)
 
-All tables are defined in `database/sqlite/migrations/` and accessed via `database/repositories/`.
+All **25 tables** are defined across **14 migrations (`001`–`014`)** in `database/sqlite/migrations/` and categorized in `database/sqlite/tableCategories.js`, accessed via `database/repositories/`.
 
-### Core Operational Tables (`001_initial_core.sql` & `004_session_runtime_and_assets.sql`)
+### Core Operational Tables (`001`, `004`, `005`–`014`)
 | Table Name | Entity / Subsystem | Description | Indexes / Constraints |
 | :--- | :--- | :--- | :--- |
-| `schema_migrations` | System | Tracks executed migration versions and checksums. | `PRIMARY KEY (version)` |
+| `schema_migrations` | System | Tracks executed migration versions and checksums. | `PRIMARY KEY (migration_id)` |
 | `database_meta` | System | Key-value store for internal database engine state. | `PRIMARY KEY (key)` |
 | `maintenance_runs` | Maintenance | History of vacuum, cleanup, and quota evaluation runs. | `idx_maintenance_runs_type_started` |
 | `quest_logs` | Quests | Quest execution records, run state, and metadata. | `idx_quest_logs_created_at`, `idx_quest_logs_status` |
 | `quest_accounts` | Quests | Per-account run details within a quest execution. | Foreign key to `quest_logs(id)` ON DELETE CASCADE |
 | `quest_details` | Quests | Step-by-step progress tracking for quest accounts. | Foreign key to `quest_accounts(id)` ON DELETE CASCADE |
-| `scheduled_runners` | Quests | Cron/interval schedules for automated quest execution. | `UNIQUE (name)`, `idx_scheduled_runners_status` |
-| `dm_notifications` | Notification Queue | Queue worker for DM dispatch with atomic leasing. | `idx_dm_notifications_queue`, `idx_dm_notifications_recipient`, `idx_dm_notifications_expires_at`, `UNIQUE (event_key)` |
-| `verification_recovery`| Verification Temp | Multi-stage verification session recovery state. | `idx_verification_recovery_status_updated`, `idx_verification_recovery_guild_user`, `UNIQUE (request_id)` |
-| `verification_state_nonce`| Ephemeral Auth | Short-lived nonces validating OAuth callback authenticity. | `idx_verification_nonce_expires`, `idx_verification_nonce_guild`, `UNIQUE (nonce_hash)` |
+| `scheduled_runners` | Quests | Schedules for automated Auto Daily quest execution (`014` normalizes legacy channels to `'dm'`). | `idx_scheduled_runners_owner_account`, `idx_scheduled_runners_next_check` |
+| `dm_notifications` | Notification Queue | Queue worker for DM dispatch with atomic leasing (`discord/dm/model.js` acts as SQLite facade). | `idx_dm_notifications_queue`, `idx_dm_notifications_recipient`, `idx_dm_notifications_expires_at`, `UNIQUE (event_key)` |
+| `verification_recovery`| Verification Recovery | Multi-stage verification session recovery state (`VerificationRecovery.js` acts as SQLite facade). | `idx_verification_recovery_status_updated`, `idx_verification_recovery_guild_user`, `UNIQUE (request_id)` |
 | `voice_session_runtime`| Voice Runtime | Offloads 60s heartbeats and active runtime state from Atlas. | `PRIMARY KEY (session_id)`, `idx_voice_session_runtime_server_owner`, `idx_voice_session_runtime_heartbeat` |
+| `join_campaign_jobs` | Join Campaign (`005`–`009`) | Active/historical join campaign job state, quota, throughput, and cursor. | `idx_join_jobs_status`, `idx_join_campaign_single_active` |
+| `join_campaign_items` | Join Campaign (`005`–`009`) | Candidate items, lease tracking, and per-user status. | `UNIQUE (campaign_id, user_id)`, `idx_join_items_claim` |
+| `join_campaign_panels` | Join Campaign (`005`–`006`) | Persisted Discord `/join-panel` state and active job link. | `PRIMARY KEY (message_id)`, `idx_join_panels_channel` |
+| `verification_webhook_jobs` | Webhook Log (`010`) | Live and backfill verification webhook delivery jobs per guild. | `idx_vwh_jobs_guild_status`, `idx_vwh_single_active_job` |
+| `verification_webhook_deliveries` | Webhook Log (`010`, `012`) | Per-event webhook delivery status, retry schedule, and `sent_parts`. | `idx_vwh_deliveries_queue`, `idx_vwh_deliveries_unique_dest_event` |
+| `p0_journal_receipts` | Telemetry Durability (`011`) | Idempotency receipts for P0 emergency journal replay. | `PRIMARY KEY (entry_id)`, `idx_p0_journal_receipts_replayed` |
+| `voice_admin_locks` | Voice Admin (`013`) | Persistent mute/deafen voice locks and owner-forced state. | `PRIMARY KEY (guild_id, user_id)`, `idx_voice_admin_locks_guild_id` |
+
+### Temporary / Ephemeral Tables (`001`, `013`)
+| Table Name | Entity / Subsystem | Description | Indexes / Retention |
+| :--- | :--- | :--- | :--- |
+| `verification_state_nonce` | Ephemeral Auth | Short-lived nonces validating OAuth callback authenticity (`VerificationStateNonce.js` acts as SQLite facade). | `idx_verification_nonce_expires`, `idx_verification_nonce_guild`, `UNIQUE (nonce_hash)` |
+| `voice_admin_notices` | Voice Admin (`013`) | Unauthorized unlock attempt notices (cleaned up after 24h). | `PRIMARY KEY (guild_id, actor_id, target_id)`, `idx_voice_admin_notices_notified_at` |
 
 ### History & Telemetry Tables (`002_history_events.sql`)
 | Table Name | Entity / Subsystem | Description | Retention |

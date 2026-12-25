@@ -136,6 +136,14 @@ function applyDefaultPlatform(platformKey) {
     return { success: true, platform: key, properties: props };
 }
 
+function resolveWebSocketManager(client) {
+    const rawWs = client?.ws;
+    if (!rawWs) return null;
+    if (rawWs._ws) return rawWs._ws;
+    if (rawWs.strategy || rawWs.shards) return rawWs;
+    return null;
+}
+
 async function applyRuntimePlatform(client, platformKey, options = {}) {
     const key = resolvePlatformKey(platformKey);
     const force = options.force === true;
@@ -147,7 +155,7 @@ async function applyRuntimePlatform(client, platformKey, options = {}) {
     }
 
     const props = getPlatformProperties(key);
-    const ws = client?.ws?._ws;
+    const ws = resolveWebSocketManager(client);
 
     updateIdentifyProperties(props, ws);
     currentPlatform = key;

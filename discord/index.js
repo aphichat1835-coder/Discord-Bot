@@ -31,6 +31,8 @@ const commands       = require("./commands");
 const voiceAdmin     = require("./features/voiceAdmin");
 const memoryMonitor  = require("./index/memoryMonitor");
 const { createHttpApp } = require("./core/http");
+const { initHttpPools } = require("./core/httpPool");
+initHttpPools();
 const { registerShutdownHandlers } = require("./core/runtimeLifecycle");
 const { registerGatewayDiagnostics } = require("./core/gatewayDiagnostics");
 const { isFeatureEnabled } = require("./core/featureFlags");
@@ -166,10 +168,17 @@ async function checkApproval(_guild, _user) {
 // ════════════════════════════════════════════════════════════════════════════
 let _rotateTimer = null, _rotateIdx = 0, _rotateRunning = false;
 
+function stopRotateTimer() {
+    if (_rotateTimer) {
+        clearInterval(_rotateTimer);
+        _rotateTimer = null;
+    }
+}
+
 async function startRotateTimer() {
     if (_rotateRunning) return;
     _rotateRunning = true;
-    if (_rotateTimer) { clearInterval(_rotateTimer); _rotateTimer = null; }
+    stopRotateTimer();
     try {
         const s = await sessionManager.getAllSettings();
         if (!s.rotateEnabled) return;
@@ -216,12 +225,14 @@ async function registerSlashCommandsWithRetry() {
         const result = await registerCommandsWithRetry({
             application: client.application,
             payload: slashPayload,
-            delaysMs: COMMAND_REGISTRATION_DELAYS_MS
+            delaysMs: COMMAND_REGISTRATION_DELAYS_MS,
+            skipIfUnchanged: true
         });
         if (result.ok) {
             system.commandsReady = true;
             bootLog.success("COMMANDS", "Slash commands registered", {
                 attempts: result.attempts,
+                skipped: Boolean(result.skipped),
                 commands: slashPayload.length
             });
             return true;
@@ -328,7 +339,7 @@ registerShutdownHandlers({
     verificationRuntime: verificationLifecycle,
     dmService,
     campaignWorker: require("./features/joinCampaign/worker/campaignWorker"),
-    runtimeCleanups: [eventRuntime, routeRegistration, { stop: () => readyInitializationController?.stop() }, { stop: () => shutdownSystemHooks?.() }, { stop: () => shutdownRunners() }, { stop: () => presenceManager.stop() }]
+    runtimeCleanups: [eventRuntime, routeRegistration, { stop: () => stopRotateTimer() }, { stop: () => readyInitializationController?.stop() }, { stop: () => shutdownSystemHooks?.() }, { stop: () => shutdownRunners() }, { stop: () => presenceManager.stop() }]
 });
 
 if (isFeatureEnabled("memoryMonitor")) {
@@ -585,6 +596,7 @@ async function sendReadyNotice() {
 
 async function resumeVoiceSessionsAfterReady() {
     await voiceWorker.autoResume();
+    await commands.updateAllPanels?.().catch(() => {});
     memoryMonitor.captureMemorySnapshot?.("after-auto-resume", {
         voiceWorker,
         sessionManager,

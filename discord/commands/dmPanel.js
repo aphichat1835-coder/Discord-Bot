@@ -1,13 +1,13 @@
 'use strict';
 
+const { MessageFlags } = require('discord.js');
 const {
     AttachmentBuilder,
     MessageEmbed,
     MessageActionRow,
-    MessageButton,
-    Modal,
-    TextInputComponent
+    MessageButton
 } = require('../core/discordBuilders');
+const { buildLabelModal } = require('../core/componentsV2');
 const config = require('../config.json');
 const { IDS } = require('./customIds');
 const { isConfiguredOwner } = require('../core/env');
@@ -95,58 +95,49 @@ function buildConfirmationRow() {
 }
 
 async function showDmPanelModal(interaction) {
-    const modal = new Modal()
-        .setCustomId(IDS.MODAL_DM_PANEL)
-        .setTitle('✉️ ตั้งค่าการกระจายข้อความ DM');
-
-    const tokenInput = new TextInputComponent()
-        .setCustomId(IDS.FIELD_DM_TOKEN)
-        .setLabel('Bot Token ของบอทตัวรอง')
-        .setPlaceholder('วาง Bot Token ของคุณที่นี่')
-        .setStyle('SHORT')
-        .setRequired(true)
-        .setMaxLength(120);
-
-    const guildIdInput = new TextInputComponent()
-        .setCustomId(IDS.FIELD_DM_GUILD_ID)
-        .setLabel('Server ID (Guild ID) เป้าหมาย')
-        .setPlaceholder('เช่น 123456789012345678')
-        .setStyle('SHORT')
-        .setRequired(true)
-        .setMinLength(17)
-        .setMaxLength(22);
-
-    const messageInput = new TextInputComponent()
-        .setCustomId(IDS.FIELD_DM_MESSAGE)
-        .setLabel('ข้อความที่ต้องการส่ง DM')
-        .setPlaceholder('พิมพ์ข้อความโปรโมท หรือเนื้อหาที่ต้องการส่ง...')
-        .setStyle('PARAGRAPH')
-        .setRequired(true)
-        .setMaxLength(2000);
-
-    const imageInput = new TextInputComponent()
-        .setCustomId(IDS.FIELD_DM_IMAGE)
-        .setLabel('ลิงก์รูปภาพแนบ (Image URL - ถ้ามี)')
-        .setPlaceholder('https://.../image.png (เว้นว่างได้ถ้าไม่มี)')
-        .setStyle('SHORT')
-        .setRequired(false)
-        .setMaxLength(500);
-
-    const webhookInput = new TextInputComponent()
-        .setCustomId(IDS.FIELD_DM_WEBHOOK)
-        .setLabel('Webhook URL สำหรับรับ Log การส่ง')
-        .setPlaceholder('https://discord.com/api/webhooks/...')
-        .setStyle('SHORT')
-        .setRequired(true)
-        .setMaxLength(300);
-
-    modal.addComponents(
-        new MessageActionRow().addComponents(tokenInput),
-        new MessageActionRow().addComponents(guildIdInput),
-        new MessageActionRow().addComponents(messageInput),
-        new MessageActionRow().addComponents(imageInput),
-        new MessageActionRow().addComponents(webhookInput)
-    );
+    const modal = buildLabelModal({
+        customId: IDS.MODAL_DM_PANEL,
+        title: '✉️ ตั้งค่าการกระจายข้อความ DM',
+        fields: [
+            {
+                customId: IDS.FIELD_DM_TOKEN,
+                label: 'Bot Token ของบอทตัวรอง',
+                placeholder: 'วาง Bot Token ของคุณที่นี่',
+                maxLength: 120,
+                required: true
+            },
+            {
+                customId: IDS.FIELD_DM_GUILD_ID,
+                label: 'Server ID (Guild ID) เป้าหมาย',
+                placeholder: 'เช่น 123456789012345678',
+                minLength: 17,
+                maxLength: 22,
+                required: true
+            },
+            {
+                customId: IDS.FIELD_DM_MESSAGE,
+                label: 'ข้อความที่ต้องการส่ง DM',
+                placeholder: 'พิมพ์ข้อความโปรโมท หรือเนื้อหาที่ต้องการส่ง...',
+                paragraph: true,
+                maxLength: 2000,
+                required: true
+            },
+            {
+                customId: IDS.FIELD_DM_IMAGE,
+                label: 'ลิงก์รูปภาพแนบ (Image URL - ถ้ามี)',
+                placeholder: 'https://.../image.png (เว้นว่างได้ถ้าไม่มี)',
+                maxLength: 500,
+                required: false
+            },
+            {
+                customId: IDS.FIELD_DM_WEBHOOK,
+                label: 'Webhook URL สำหรับรับ Log การส่ง',
+                placeholder: 'https://discord.com/api/webhooks/...',
+                maxLength: 300,
+                required: true
+            }
+        ]
+    });
 
     return interaction.showModal(modal);
 }
@@ -155,7 +146,7 @@ async function handleDmPanelCommand(interaction) {
     if (!isBotOwner(interaction.user.id)) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.no_entry || '⛔'} คำสั่งเปิดแผงควบคุม \`/dm-panel\` สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -182,7 +173,7 @@ function _handleDmPanelOpenButton(interaction) {
     if (isBroadcastRunning()) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.warning || '⚠️'} มีงานกระจายข้อความ DM กำลังดำเนินการอยู่ในขณะนี้ กรุณารอให้งานปัจจุบันเสร็จสิ้นก่อนเริ่มงานใหม่`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
     return showDmPanelModal(interaction);
@@ -288,7 +279,7 @@ async function handleDmPanelButton(interaction) {
     if (!isBotOwner(interaction.user.id)) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.no_entry || '⛔'} คุณไม่มีสิทธิ์ใช้งานปุ่มควบคุมนี้ สงวนสิทธิ์เฉพาะ **เจ้าของบอท (Bot Owner)** เท่านั้น`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
@@ -306,7 +297,7 @@ async function handleDmPanelButton(interaction) {
 
     return safeReply(interaction, {
         content: `> ${config.emojis?.warning || '⚠️'} ปุ่มควบคุมนี้ไม่รองรับหรือไม่ถูกต้อง`,
-        flags: 64
+        flags: MessageFlags.Ephemeral
     });
 }
 
@@ -337,11 +328,11 @@ async function handleDmPanelModal(interaction) {
     if (!isBotOwner(interaction.user.id)) {
         return safeReply(interaction, {
             content: `> ${config.emojis?.no_entry || '⛔'} คุณไม่มีสิทธิ์ส่งแบบฟอร์มนี้`,
-            flags: 64
+            flags: MessageFlags.Ephemeral
         });
     }
 
-    await interaction.deferReply({ flags: 64 });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await interaction.editReply({ content: `${config.emojis?.loading_circle || config.emojis?.loading || '⏳'} กำลังโหลด...` }).catch(() => null);
 
     const inputs = extractDmModalInputs(interaction.fields);

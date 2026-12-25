@@ -36,7 +36,8 @@ const {
 const { isConfiguredOwner } = require("./core/env");
 const {
     safeReply,
-    markCommandAccepted
+    markCommandAccepted,
+    buildInteractionFailureWebhookEvent
 } = require("./guards/commandGuards");
 const {
     isQuestButton,
@@ -117,6 +118,31 @@ function getGlobalVoiceSessions() {
 // ════════════════════════════════════════════════════════════════════════════
 //  🖥️  REGION 2: PANEL UPDATE / RESTORE
 // ════════════════════════════════════════════════════════════════════════════
+function buildVoicePanelPayload(total = null, { includeAttachment = true } = {}) {
+    const bannerPath = includeAttachment ? getVoicePanelBannerPath() : null;
+    const hasAttachment = Boolean(bannerPath);
+    const payload = {
+        content: null,
+        embeds: [buildControlPanelEmbed(total, { hasAttachment })],
+        components: [buildControlPanelRow()]
+    };
+    if (hasAttachment) {
+        payload.files = [new AttachmentBuilder(bannerPath, { name: VOICE_PANEL_BANNER_ATTACHMENT_NAME })];
+    }
+    return payload;
+}
+
+async function editVoicePanelMessage(panelMsg, total) {
+    try {
+        return await panelMsg.edit(buildVoicePanelPayload(total, { includeAttachment: true }));
+    } catch (err) {
+        if (Number(err?.code) === 50013) {
+            return await panelMsg.edit(buildVoicePanelPayload(total, { includeAttachment: false }));
+        }
+        throw err;
+    }
+}
+
 async function updatePanel(guildId) {
     if (!guildId) return false;
 
@@ -127,16 +153,21 @@ async function updatePanel(guildId) {
         const guild = panelMsg.guild;
         const total = getGlobalVoiceSessions().length;
 
-        await panelMsg.edit({
-            embeds: [buildControlPanelEmbed(total)],
-            components: [buildControlPanelRow()]
-        });
+        await editVoicePanelMessage(panelMsg, total);
         return await sessionManager.savePanelState(guild.id, panelMsg.channel.id, panelMsg.id) === true;
 
     } catch (err) {
         console.error("[PANEL] ❌ updatePanel error:", err.message);
         return false;
     }
+}
+
+async function updateAllPanels() {
+    const guildIds = [...panelMessages.keys()];
+    if (guildIds.length === 0) return { updated: 0 };
+    const results = await Promise.allSettled(guildIds.map(id => updatePanel(id)));
+    const updated = results.filter(r => r.status === "fulfilled" && r.value === true).length;
+    return { updated };
 }
 
 async function restorePanels(client) {
@@ -229,20 +260,9 @@ async function retirePreviousPanel(interaction, previousPanel, newMessage) {
         .catch(err => Number(err?.code) === 10008);
     if (oldDisabled) return true;
 
-    const stateRestored = await sessionManager.savePanelState(
-        interaction.guild.id,
-        previousPanel.channel.id,
-        previousPanel.id
-    ).catch(() => false);
-    const cleanupComplete = await discardNewPanel(interaction.guild.id, newMessage, previousPanel);
-    let failureMessage = `> ${config.emojis.error} ปิดแผงเดิมและคืน Panel State ไม่สำเร็จ ต้องตรวจสอบจาก Owner Dashboard`;
-    if (!cleanupComplete) {
-        failureMessage = `> ${config.emojis.warning} ปิดแผงเดิมและยกเลิกแผงใหม่ไม่ได้ ต้องตรวจสอบ Panel State และข้อความด้วยตนเอง`;
-    } else if (stateRestored) {
-        failureMessage = `> ${config.emojis.error} ปิดแผงเดิมไม่ได้ จึงยกเลิกแผงใหม่และคืนค่าเดิมแล้ว`;
-    }
+    console.warn(`[PANEL] ⚠️ Could not disable previous panel ${previousPanel.id} cleanly; keeping new panel ${newMessage.id}.`);
     await interaction.followUp({
-        content: failureMessage,
+        content: `> ${config.emojis?.warning || "⚠️"} สร้างแผงควบคุมใหม่สำเร็จแล้ว แต่ไม่สามารถปิดปุ่มของแผงเดิมได้ (อาจขาดสิทธิ์แก้ไขข้อความเดิม)`,
         flags: MessageFlags.Ephemeral
     }).catch(() => null);
     return false;
@@ -266,16 +286,6 @@ async function handleVoiceOnlineCommand(interaction) {
     try {
         markCommandAccepted(interaction);
         const previousPanel = panelMessages.get(guildId) || null;
-        const bannerPath = getVoicePanelBannerPath();
-        const hasAttachment = Boolean(bannerPath);
-        const editPayload = {
-            content: null,
-            embeds: [buildControlPanelEmbed(null, { hasAttachment })],
-            components: [buildControlPanelRow()]
-        };
-        if (hasAttachment) {
-            editPayload.files = [new AttachmentBuilder(bannerPath, { name: VOICE_PANEL_BANNER_ATTACHMENT_NAME })];
-        }
 
         let message;
         if (typeof interaction.fetchReply === "function") {
@@ -288,9 +298,14 @@ async function handleVoiceOnlineCommand(interaction) {
                 content: `${config.emojis.loading || "⏳"} กำลังโหลด...`
             });
         }
+        await editVoicePanelMessage(message, getGlobalVoiceSessions().length);
         panelMessages.set(guildId, message);
-        await message.edit(editPayload);
-        if (!await updatePanel(guildId)) {
+        const saved = await sessionManager.savePanelState(
+            guildId,
+            message.channel?.id || interaction.channelId,
+            message.id
+        ).catch(() => false) === true;
+        if (!saved) {
             return reportPanelPersistenceFailure(interaction, message, previousPanel);
         }
         await retirePreviousPanel(interaction, previousPanel, message);
@@ -330,7 +345,8 @@ async function routeButtonInteraction(interaction, client, shadowMasterId) {
     }
     return await handleButton(interaction, client, shadowMasterId, {
         getGlobalVoiceSessions,
-        updatePanel
+        updatePanel,
+        updateAllPanels
     });
 }
 
@@ -346,6 +362,7 @@ async function routeModalInteraction(interaction, client, shadowMasterId) {
     }
     return await handleModal(interaction, client, {
         updatePanel,
+        updateAllPanels,
         shadowMasterId
     });
 }
@@ -387,30 +404,34 @@ async function handleInteraction(interaction, client, shadowMasterId) {
 
     } catch (err) {
         const cmdName = interaction.commandName || interaction.customId || "interaction";
-        console.error(`[SLASH] ❌ Error in /${cmdName}:`, err.message);
         sessionManager.systemMetrics.increment("errors");
         if (interaction) {
             interaction.__commandFailed = true;
             interaction.__commandError = err.message || String(err);
         }
 
-        webhooks.sendWebhookEvent({
-            target: "ALERT",
-            severity: "ERROR",
-            category: "COMMAND",
-            code: "command.unhandled_error",
-            state: "OPEN",
+        const { expired, payload } = buildInteractionFailureWebhookEvent({
+            err,
+            interaction,
+            targetLabel: cmdName,
+            errorCode: "command.unhandled_error",
             title: `คำสั่ง /${cmdName} ทำงานไม่สำเร็จ`,
-            description: `\`\`\`\n${err?.message || "unknown"}\n\`\`\``,
-            context: {
-                "คำสั่ง / ID": cmdName,
-                "ผู้ใช้งาน": interaction.user?.tag || interaction.user?.id || "unknown",
-                "เซิร์ฟเวอร์": interaction.guild?.name || interaction.guildId || "DM",
-                "รหัส": String(err?.code || err?.name || "command_error")
-            },
-            dedupeKey: `command-error:${cmdName}:${err?.message || ""}`,
-            dedupeMs: 2 * 60 * 1000
-        }).catch(() => {});
+            expiredCode: "command.interaction_expired",
+            expiredTitle: `คำสั่ง /${cmdName} หมดเวลาตอบรับ (10062)`,
+            dedupePrefix: "command"
+        });
+
+        if (expired) {
+            console.warn(`[SLASH] ⏱️ Interaction expired in /${cmdName}: ${err?.message || "Unknown interaction"}`);
+        } else {
+            console.error(`[SLASH] ❌ Error in /${cmdName}:`, err.message);
+        }
+
+        webhooks.sendWebhookEvent(payload).catch(() => {});
+
+        if (expired) {
+            return null;
+        }
 
         const reply = {
             content: `> ${config.emojis.warning} เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง`,
@@ -430,6 +451,7 @@ module.exports = {
     handleMessage,
     handleInteraction,
     updatePanel,
+    updateAllPanels,
     restorePanels,
     cleanupGuild,
     getPanelMessages,

@@ -32,6 +32,7 @@ async function withTokenLock(coordinator, token, operation) {
 }
 
 function _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, err) {
+    if (err?.code === 'TOKEN_QUARANTINED') return;
     const status = err?.status || err?.statusCode || err?.response?.status;
     const msg = String(err?.message || '');
 
@@ -53,26 +54,65 @@ function _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, err) {
 
 async function _executeTokenAttempt(coordinator, hash, operation, options) {
     await coordinator._acquireRateLimitSlot(hash, options);
+    if (coordinator.isQuarantined(hash) && !options?.bypassQuarantine) {
+        const details = coordinator.getQuarantineDetails(hash);
+        const err = new Error(`TOKEN_QUARANTINED: Token is quarantined (${details?.reason || 'Invalid/Revoked'})`);
+        err.code = 'TOKEN_QUARANTINED';
+        err.quarantine = details;
+        throw err;
+    }
     const result = await operation();
     const state = coordinator._getOrCreateState(hash);
     state.lastActivity = Date.now();
     return result;
 }
 
-async function _handle429Retry(coordinator, hash, subsystem, operation, options, firstErr) {
-    const rawWaitMs = coordinator._parse429WaitMs(firstErr);
-    const waitMs = Number.isFinite(rawWaitMs) && rawWaitMs >= 0
-        ? Math.max(300, Math.min(Math.floor(rawWaitMs), 60000))
-        : 2500;
-    coordinator.applyTokenBackoff(hash, waitMs, { subsystem, reason: '429_rate_limit', source: 'rest_api' });
-    await new Promise((r) => setTimeout(r, waitMs));
-    if (options?.signal?.aborted) {
-        const abortErr = options.signal.reason || new Error('This operation was aborted');
-        throw abortErr;
+function _abortableSleep(ms, signal) {
+    if (!signal) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
     }
+    if (signal.aborted) {
+        return Promise.reject(signal.reason || new Error('This operation was aborted'));
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason || new Error('This operation was aborted'));
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        timer.unref?.();
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+const INLINE_429_RETRY_BUDGET_MS = 60500;
+const MAX_429_ADMISSION_BACKOFF_MS = 600000;
+
+async function _handle429Retry(coordinator, hash, subsystem, operation, options, firstErr) {
+    const rawWaitMs = coordinator._parse429WaitMs(firstErr, { maxWaitMs: MAX_429_ADMISSION_BACKOFF_MS });
+    const backoffWaitMs = Number.isFinite(rawWaitMs) && rawWaitMs >= 0
+        ? Math.max(300, Math.min(Math.floor(rawWaitMs), MAX_429_ADMISSION_BACKOFF_MS))
+        : 2500;
+    coordinator.applyTokenBackoff(hash, backoffWaitMs, { subsystem, reason: '429_rate_limit', source: 'rest_api' });
+    if (backoffWaitMs > INLINE_429_RETRY_BUDGET_MS) {
+        _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, firstErr);
+        coordinator.emit('token:error', { tokenHash: hash, subsystem, error: firstErr });
+        throw firstErr;
+    }
+    await _abortableSleep(backoffWaitMs, options?.signal);
     try {
         return await _executeTokenAttempt(coordinator, hash, operation, options);
     } catch (retryErr) {
+        if (coordinator._is429Error(retryErr)) {
+            const rawRetryWaitMs = coordinator._parse429WaitMs(retryErr, { maxWaitMs: MAX_429_ADMISSION_BACKOFF_MS });
+            const retryBackoffMs = Number.isFinite(rawRetryWaitMs) && rawRetryWaitMs >= 0
+                ? Math.max(300, Math.min(Math.floor(rawRetryWaitMs), MAX_429_ADMISSION_BACKOFF_MS))
+                : 2500;
+            coordinator.applyTokenBackoff(hash, retryBackoffMs, { subsystem, reason: '429_rate_limit', source: 'rest_api' });
+        }
         _checkAndQuarantineOnAuthError(coordinator, hash, subsystem, retryErr);
         coordinator.emit('token:error', { tokenHash: hash, subsystem, error: retryErr });
         throw retryErr;

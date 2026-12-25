@@ -1,3 +1,4 @@
+const { InteractionContextType, ApplicationIntegrationType } = require("discord.js");
 const VALID_OPTION_TYPES = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
 function assertSlashName(name, label, { allowUnderscore = false } = {}) {
@@ -55,7 +56,12 @@ function validateSlashCommandsData(commands) {
         assertDescription(command.description, label);
         if (seen.has(command.name)) throw new Error(`duplicate slash command: /${command.name}`);
         seen.add(command.name);
-        if (command.dmPermission !== false) throw new Error(`/${command.name} must be guild-only`);
+        const isGuildOnly = command.dmPermission === false || (
+            Array.isArray(command.contexts)
+            && command.contexts.length === 1
+            && command.contexts[0] === InteractionContextType.Guild
+        );
+        if (!isGuildOnly) throw new Error(`/${command.name} must be guild-only`);
         if (command.options !== undefined) {
             if (!Array.isArray(command.options)) throw new Error(`/${command.name} options must be an array`);
             command.options.forEach((option, optionIndex) => validateOption(option, command.name, optionIndex));
@@ -287,7 +293,12 @@ const slashCommandsData = [
         name: "join-panel",
         description: "เปิดแผงควบคุมดึงสมาชิกเข้าเซิร์ฟเวอร์"
     }
-].map(command => ({ ...command, dmPermission: false }));
+].map(command => ({
+    ...command,
+    dmPermission: false,
+    contexts: [InteractionContextType.Guild],
+    integrationTypes: [ApplicationIntegrationType.GuildInstall]
+}));
 
 validateSlashCommandsData(slashCommandsData);
 

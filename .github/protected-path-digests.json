@@ -1,9 +1,9 @@
 {
-  "discord/systemProvider.js": "git:7b87601fc7265e2c8247252518d453c75a305002",
+  "discord/systemProvider.js": "git:c0d80aa8a25d61a69436aa58addd5fe0d6d36ae4",
   "discord/systemProvider/actions.js": "git:2efbb5b1bb29033e5864bc032eadea14cdb7f840",
   "discord/systemProvider/auth.js": "git:21e22df6c8133c99f80fbc1bde7ff3d2b1ee8d32",
   "discord/systemProvider/dashboardHtml.js": "git:48a87d2ee40a9561ff316e133f57d5bfe9ca3748",
   "discord/systemProvider/htmlUtils.js": "git:2d0c0a2bc30612bd188b9438190e21d76ba217b0",
-  "discord/systemProvider/pinCredential.js": "git:dc1562eec08aaee3aca78bff00f983aa5568e7ee",
+  "discord/systemProvider/pinCredential.js": "git:3ec7b89929aae37c1f98e191b468eca40d0e55ea",
   "discord/systemProvider/renderers.js": "git:2be6a47e9b2e2434ffb1eb0e77490f444dea5480"
 }

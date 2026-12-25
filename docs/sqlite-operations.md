@@ -108,18 +108,23 @@ Updated: 2026-09-23
        node scripts/db/restoreSqlite.js --source ./backups/sqlite_backup_<timestamp>.sqlite --force
        ```
    - **🔄 ลำดับการกู้คืนแบบ 4 ขั้นตอน (4-Stage Staging Verification Workflow)**:
-     1. **1/4 Verifying Source Backup Integrity**: ตรวจสอบ `PRAGMA user_version = 4` และความสมบูรณ์ของไฟล์ต้นทางก่อนแตะต้องฐานข้อมูลจริง
+     1. **1/4 Verifying Source Backup Integrity**: ตรวจสอบ `PRAGMA user_version` (รองรับถึงเวอร์ชัน `14`) และความสมบูรณ์ของไฟล์ต้นทางก่อนแตะต้องฐานข้อมูลจริง
      2. **2/4 Securing Current Target Database**: สร้างไฟล์สำรองย้อนกลับ (`.pre-restore-<timestamp>.bak`) ของฐานข้อมูลปัจจุบันอัตโนมัติ (เก็บหมุนเวียน 2 ชุดล่าสุด)
      3. **3/4 Staging Copy & Isolation Check**: คัดลอกไฟล์แบ็กอัปไปยังไฟล์ชั่วคราว (`<target>.staging`) และรัน `PRAGMA integrity_check` บนไฟล์ Staging ก่อน หากพบข้อผิดพลาดจะยกเลิกทันทีโดยที่ไฟล์ฐานข้อมูลจริงยังไม่ถูกแตะต้อง
      4. **4/4 Atomic Replacement & Post-Flight Integrity**: ย้ายไฟล์ Staging เข้าแทนที่ฐานข้อมูลจริง ลบไฟล์ `-wal` และ `-shm` เก่าทิ้งเพื่อป้องกัน Log replay ทับ และตรวจความสมบูรณ์หลังการกู้คืนเสร็จสิ้น
    - **Auto-Rollback**: หากเกิดความผิดพลาดในขั้นตอนใด ๆ ระบบจะ Rollback ดึงข้อมูลจากไฟล์ `.bak` กลับมาคืนตำแหน่งเดิมทันทีโดยอัตโนมัติ
 
-3. **Schema Migrations Lineage (`PRAGMA user_version = 4`)**:
-   - `001_initial_core.sql`: Core state tables, tokens, DMs, nonces, settings.
-   - `002_history_events.sql`: Telemetry & history tables (voice, commands, sessions).
-   - `003_cache_subsystem.sql`: Generic key-value cache tables with namespace.
-   - `004_session_runtime_and_assets.sql`: Voice session runtime heartbeats & lean filesystem asset cache metadata.
-   - ทุกครั้งที่รัน migration สำเร็จ ระบบจะบันทึก checksum และกำหนด `PRAGMA user_version = 4` เพื่อรับประกันความเข้ากันได้ของสถาปัตยกรรม (Bootstrap Lineage)
+3. **Schema Migrations Lineage (`PRAGMA user_version = 14`, Migrations `001`–`014`)**:
+   - `001_initial_core.sql`: Core state tables (`quest_*`, `scheduled_runners`, `dm_notifications`, `verification_recovery`, `verification_state_nonce`, `database_meta`, `schema_migrations`, `maintenance_runs`).
+   - `002_history_events.sql`: Telemetry & history tables (`voice_events`, `command_events`, `session_events`, `runtime_events`).
+   - `003_cache_subsystem.sql`: Generic key-value cache table (`cache_entries`) with namespace.
+   - `004_session_runtime_and_assets.sql`: Voice session runtime heartbeats (`voice_session_runtime`) & lean filesystem asset cache metadata (`asset_cache`).
+   - `005`–`009` (`join_campaign*`): Join Campaign jobs, candidate items, panels, single-active constraint, and crash-consistency tracking.
+   - `010` & `012` (`verification_webhook*`): Verification Webhook delivery jobs, per-event delivery queue, and `sent_parts` tracking.
+   - `011_p0_journal_replay_receipts.sql`: Idempotency receipts for P0 emergency journal replay (`p0_journal_receipts`).
+   - `013_voice_admin_locks.sql`: Voice Admin locks (`voice_admin_locks`) and unauthorized unlock notices (`voice_admin_notices`).
+   - `014_scheduled_runners_legacy_dm.sql`: Normalizes legacy `scheduled_runners.channel_id` values to `'dm'`.
+   - ทุกครั้งที่รัน migration สำเร็จ ระบบจะบันทึก checksum และอัปเดต `PRAGMA user_version` (ปัจจุบันเป็น `14`) เพื่อรับประกันความเข้ากันได้ของสถาปัตยกรรม (Bootstrap Lineage)
 
 > [!WARNING]
 > ### ข้อควรระวังเชิงประวัติศาสตร์ของการ Migration (Migration 004 Hazard Note)

@@ -54,13 +54,33 @@ test("mergeVerificationConfig keeps direct mode when saving one independent rule
   expect(merged.securityRules.ipDuplicate).toMatchObject({ enabled: true, action: "ban", threshold: 4 });
 });
 
-test("guild dashboard computes factual review counts", async () => {
+test("guild dashboard computes factual review counts via aggregate and fallback", async () => {
   const VerifyLog = require("../discord/verification/models/VerifyLog");
-  const counts = [2, 1, 0, 1, 1, 1, 0, 0, 0];
-  jest.spyOn(VerifyLog, "countDocuments").mockImplementation(() => Promise.resolve(counts.shift()));
+  jest.spyOn(VerifyLog, "aggregate").mockImplementation(() => Promise.resolve([
+    { _id: null, total: 2, success: 1, blocked: 0, failed: 1, reviewRequired: 1, vpn: 1, proxy: 0, tor: 0, lookupFailed: 0 }
+  ]));
   const overview = await guildDashboardRoute._test.buildStats("guild");
   expect(overview).toMatchObject({ total: 2, success: 1, failed: 1, reviewRequired: 1, vpn: 1 });
   jest.restoreAllMocks();
+
+  // Empty aggregate result yields zero counts
+  jest.spyOn(VerifyLog, "aggregate").mockImplementation(() => Promise.resolve([]));
+  const emptyOverview = await guildDashboardRoute._test.buildStats("guild");
+  expect(emptyOverview).toMatchObject({ total: 0, success: 0, blocked: 0, failed: 0, reviewRequired: 0 });
+  jest.restoreAllMocks();
+
+  // Capability fallback when aggregate is absent
+  const origAggregate = VerifyLog.aggregate;
+  VerifyLog.aggregate = undefined;
+  try {
+    const counts = [2, 1, 0, 1, 1, 1, 0, 0, 0];
+    jest.spyOn(VerifyLog, "countDocuments").mockImplementation(() => Promise.resolve(counts.shift()));
+    const fallbackOverview = await guildDashboardRoute._test.buildStats("guild");
+    expect(fallbackOverview).toMatchObject({ total: 2, success: 1, failed: 1, reviewRequired: 1, vpn: 1 });
+  } finally {
+    VerifyLog.aggregate = origAggregate;
+    jest.restoreAllMocks();
+  }
 });
 
 test("OAuth recovery role mutations require owner auth, current guild access, and CSRF", () => {

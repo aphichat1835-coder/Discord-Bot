@@ -48,6 +48,7 @@ function isTransientMongoMaintenanceError(err) {
 let maintenanceTimer = null;
 let maintenanceClearInterval = clearInterval;
 let runtimeStartPromise = null;
+let runtimeStopPromise = null;
 let maintenanceInFlight = false;
 let lastRunAt = null;
 let lastStartedAt = null;
@@ -397,7 +398,53 @@ async function runVerificationMaintenance(options = {}) {
     }
 }
 
+async function waitForRuntimeStopToSettle() {
+    if (!runtimeStopPromise) return;
+    await runtimeStopPromise.catch(() => {});
+    return waitForRuntimeStopToSettle();
+}
+
+async function waitForRuntimeStartToSettle() {
+    if (!runtimeStartPromise) return;
+    await runtimeStartPromise.catch(() => {});
+    return waitForRuntimeStartToSettle();
+}
+
+async function waitForWebhookDrain() {
+    if (!verificationWebhookManager?.draining || runtimeStopPromise) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return waitForWebhookDrain();
+}
+
+async function resumeWebhookManagerWhenSafe() {
+    try {
+        if (runtimeStopPromise) {
+            return false;
+        }
+        const resumed = verificationWebhookManager?.resume?.();
+        if (resumed === false) {
+            // Wait for any active drain cycle before retrying resume so admission cannot stay disabled.
+            await waitForWebhookDrain();
+            if (runtimeStopPromise) {
+                return false;
+            }
+            if (verificationWebhookManager?.resume?.() === false) {
+                console.error("[VERIFICATION] webhook manager failed to resume after drain");
+                return false;
+            }
+        }
+        return true;
+    } catch (err) {
+        lastError = safeError(err);
+        console.error("[VERIFICATION] webhook manager resume failed:", lastError);
+        return false;
+    }
+}
+
 async function startVerificationRuntime(options = {}) {
+    if (runtimeStopPromise) {
+        await waitForRuntimeStopToSettle();
+    }
     if (runtimeStartPromise) return runtimeStartPromise;
     if (maintenanceTimer) return getVerificationDiagnostics();
     const tokenManager = options.oauthTokenManager || oauthTokenManager;
@@ -407,6 +454,13 @@ async function startVerificationRuntime(options = {}) {
     startLookupCacheCleanup();
     runtimeStartPromise = (async () => {
         await maintenanceRunner();
+        if (runtimeStopPromise) {
+            return getVerificationDiagnostics();
+        }
+        await resumeWebhookManagerWhenSafe();
+        if (runtimeStopPromise) {
+            return getVerificationDiagnostics();
+        }
         if (typeof verificationWebhookManager?.performStartupRecovery === "function") {
             try {
                 await verificationWebhookManager.performStartupRecovery();
@@ -414,7 +468,13 @@ async function startVerificationRuntime(options = {}) {
                 console.error("[VERIFICATION] webhook startup recovery failed:", recoveryErr);
             }
         }
+        if (runtimeStopPromise) {
+            return getVerificationDiagnostics();
+        }
         await runPrivacyDeletionRecoverySafe(options);
+        if (runtimeStopPromise) {
+            return getVerificationDiagnostics();
+        }
         if (typeof tokenManager.start === "function") {
             try {
                 await tokenManager.start();
@@ -423,7 +483,7 @@ async function startVerificationRuntime(options = {}) {
                 console.error("[VERIFICATION] token manager startup failed:", lastError);
             }
         }
-        if (!maintenanceTimer) {
+        if (!maintenanceTimer && !runtimeStopPromise) {
             maintenanceTimer = createInterval(async () => {
                 try {
                     await maintenanceRunner();
@@ -471,16 +531,27 @@ async function startVerificationRuntime(options = {}) {
 }
 
 async function stopVerificationRuntime(options = {}) {
+    if (runtimeStopPromise) return runtimeStopPromise;
     const tokenManager = options.oauthTokenManager || oauthTokenManager;
-    if (runtimeStartPromise) await runtimeStartPromise.catch(() => {});
-    if (maintenanceTimer) maintenanceClearInterval(maintenanceTimer);
-    maintenanceTimer = null;
-    maintenanceClearInterval = clearInterval;
-    stopLookupCacheCleanup();
-    if (typeof tokenManager.stop === "function") {
-        await tokenManager.stop();
-    }
-    await waitForMaintenanceIdle();
+    runtimeStopPromise = (async () => {
+        if (runtimeStartPromise) {
+            await waitForRuntimeStartToSettle();
+        }
+        if (maintenanceTimer) maintenanceClearInterval(maintenanceTimer);
+        maintenanceTimer = null;
+        maintenanceClearInterval = clearInterval;
+        stopLookupCacheCleanup();
+        if (typeof tokenManager.stop === "function") {
+            await tokenManager.stop();
+        }
+        if (typeof verificationWebhookManager.stopAndDrain === "function") {
+            await verificationWebhookManager.stopAndDrain(3000);
+        }
+        await waitForMaintenanceIdle();
+    })().finally(() => {
+        runtimeStopPromise = null;
+    });
+    return runtimeStopPromise;
 }
 
 function getVerificationDiagnostics() {

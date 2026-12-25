@@ -1,20 +1,61 @@
 "use strict";
 
-const { execSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
 
-function resolveNpmBin() {
-    const candidate = path.join(path.dirname(process.execPath), process.platform === "win32" ? "npm.cmd" : "npm");
-    if (fs.existsSync(candidate)) return candidate;
-    return "npm";
+function isUsableNpmCandidate(candidate) {
+    try {
+        // eslint-disable-next-line security/detect-non-literal-fs-filename -- candidate joins fixed PATH directory and fixed npm binary filename
+        const stat = fs.statSync(candidate); // nosemgrep -- resolves npm binary from PATH directories using fixed filename
+        if (!stat.isFile()) return false;
+        if (process.platform !== "win32") {
+            // eslint-disable-next-line security/detect-non-literal-fs-filename -- candidate joins fixed PATH directory and fixed npm binary filename
+            fs.accessSync(candidate, fs.constants.X_OK); // nosemgrep -- checks execute permission on fixed-filename npm candidate
+        }
+        return true;
+    } catch {
+        return false;
+    }
 }
 
-function getAuditEnv() {
+function resolveNpmBin(envPath = process.env.PATH) {
+    const npmFilename = process.platform === "win32" ? "npm.cmd" : "npm";
+    const pathDirs = String(envPath || "")
+        .split(path.delimiter)
+        .map(dir => dir.trim())
+        .filter(Boolean);
+    const candidateDirs = [
+        path.dirname(process.execPath),
+        ...pathDirs,
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin"
+    ];
+
+    const seen = new Set();
+    for (const dir of candidateDirs) {
+        if (!dir || seen.has(dir)) continue;
+        seen.add(dir);
+        const candidate = path.join(dir, npmFilename);
+        if (isUsableNpmCandidate(candidate)) return candidate;
+    }
+    return npmFilename;
+}
+
+function getAuditEnv(baseEnv = process.env) {
     const nodeDir = path.dirname(process.execPath);
-    const fixedPaths = [nodeDir, "/usr/local/bin", "/usr/bin", "/bin"];
+    const npmBin = resolveNpmBin(baseEnv.PATH);
+    const npmDir = path.isAbsolute(npmBin) ? path.dirname(npmBin) : null;
+    const fixedPaths = [...new Set([
+        nodeDir,
+        ...(npmDir ? [npmDir] : []),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin"
+    ])];
     return {
-        ...process.env,
+        ...baseEnv,
         PATH: fixedPaths.join(path.delimiter)
     };
 }
@@ -46,12 +87,40 @@ const ALLOWED_DEV_EXCEPTIONS = [
     }
 ];
 
+const ESCAPED_QUOTE = String.raw`\"`;
+
+function buildWindowsAuditArgs(npmBin, args) {
+    const quotedBin = `"${String(npmBin).replaceAll('"', ESCAPED_QUOTE)}"`;
+    const quotedArgs = args.map(arg => `"${String(arg).replaceAll('"', ESCAPED_QUOTE)}"`).join(" ");
+    return ["/d", "/s", "/c", `"${quotedBin} ${quotedArgs}"`];
+}
+
+function execNpmAudit(args, { stdio, encoding } = {}) {
+    const npmBin = resolveNpmBin();
+    const env = getAuditEnv();
+    if (process.platform === "win32") {
+        const comspec = process.env.ComSpec || "cmd.exe";
+        return execFileSync(comspec, buildWindowsAuditArgs(npmBin, args), {
+            stdio,
+            encoding,
+            env,
+            windowsVerbatimArguments: true
+        });
+    }
+    return execFileSync(npmBin, args, {
+        stdio,
+        encoding,
+        env,
+        shell: false
+    });
+}
+
 function runProductionAudit() {
     console.log("[AUDIT-GATE] Running production dependencies security audit...");
     try {
-        const npmBin = resolveNpmBin();
-        const env = getAuditEnv();
-        execSync(`"${npmBin}" audit --omit=dev --audit-level=high`, { stdio: "inherit", env });
+        execNpmAudit(["audit", "--omit=dev", "--audit-level=high"], {
+            stdio: "inherit"
+        });
         console.log("[AUDIT-GATE] ✅ Production dependencies audit passed: 0 vulnerabilities found.");
     } catch {
         console.error("[AUDIT-GATE] ❌ Production dependencies security audit FAILED.");
@@ -60,10 +129,10 @@ function runProductionAudit() {
 }
 
 function _parseAuditJsonOutput() {
-    const npmBin = resolveNpmBin();
-    const env = getAuditEnv();
     try {
-        const stdout = execSync(`"${npmBin}" audit --json`, { encoding: "utf8", env });
+        const stdout = execNpmAudit(["audit", "--json"], {
+            encoding: "utf8"
+        });
         return JSON.parse(stdout);
     } catch (err) {
         if (!err.stdout) {
@@ -152,7 +221,10 @@ if (require.main === module) { // NOSONAR -- Node.js CommonJS entry point patter
 
 module.exports = {
     resolveNpmBin,
+    _isUsableNpmCandidate: isUsableNpmCandidate,
     getAuditEnv,
+    buildWindowsAuditArgs,
+    execNpmAudit,
     ALLOWED_DEV_EXCEPTIONS,
     runProductionAudit,
     runFullAuditCheck,

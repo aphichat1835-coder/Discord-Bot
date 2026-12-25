@@ -5,7 +5,7 @@ const { runPreflight, getLiveTargetMemberIds } = require("./preflightService");
 const { countEligibleCandidates } = require("./candidateQueryService");
 const oauthTokenManager = require("../../../tokens/oauthTokenManager");
 const { buildPreflightConfirmationPayload } = require("../ui/confirmationBuilder");
-const { buildPanelPayload, hasMessageBannerAttachment } = require("../ui/panelBuilder");
+const { buildPanelPayload, editMessageWithBannerPayload } = require("../ui/panelBuilder");
 const campaignWorker = require("../worker/campaignWorker");
 const { getMode } = require("../modes/modeRegistry");
 const { sanitizeUserFacingError } = require("../worker/batchLogger");
@@ -73,16 +73,15 @@ async function renderPanelFailureMessage({ client, panel, updatedPanel, mode, ta
     const resolvedSourceGuildName = sourceGuildName ||
         (panel.sourceGuildId ? client.guilds?.cache?.get?.(panel.sourceGuildId)?.name : null) ||
         null;
-    const payload = buildPanelPayload({
+    await editMessageWithBannerPayload(message, bannerOpts => buildPanelPayload({
         mode: resolvedMode,
         panelState: updatedPanel,
         readyCount: updatedPanel.lastReadyCount,
         liveJob: null,
         sourceGuildName: resolvedSourceGuildName,
         targetGuildName: targetGuildName || "เซิร์ฟเวอร์เป้าหมาย",
-        allowAttachmentReference: hasMessageBannerAttachment(message)
-    });
-    await message.edit(payload).catch(() => {});
+        ...bannerOpts
+    })).catch(() => {});
 }
 
 async function updatePanelFailureState({ client, repository, channelId, jobId, errorMsg, mode, targetGuildName, sourceGuildName = null, readyCount }) {

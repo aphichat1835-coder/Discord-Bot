@@ -13,7 +13,7 @@ const MAX_ROWS            = 5;
 const MAX_ROLES           = MAX_BUTTONS_PER_ROW * MAX_ROWS; // 25
 
 function getBotMember(guild) {
-    return guild?.members?.me || guild?.me || guild?.members?.cache?.get(guild?.client?.user?.id);
+    return guild?.members?.me || guild?.members?.cache?.get(guild?.client?.user?.id);
 }
 
 function validateRoleChange(guild, member, role) {

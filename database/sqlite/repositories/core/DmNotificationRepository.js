@@ -2,6 +2,23 @@
 
 const { getDatabase } = require("../../connection");
 
+const DM_UPDATE_FIELD_MAPPINGS = [
+    { key: "recipientId", col: "recipient_id", transform: String },
+    { key: "category", col: "category", transform: String },
+    {
+        key: "payload",
+        col: "payload_json",
+        transform: (v) => (typeof v === "string" ? v : JSON.stringify(v || {}))
+    },
+    { key: "status", col: "status", transform: String },
+    { key: "attempts", col: "attempts", transform: (v) => Number.parseInt(v, 10) || 0 },
+    { key: "nextAttemptAt", col: "next_attempt_at", transform: Number },
+    { key: "lastError", col: "last_error", transform: (v) => (v ? String(v) : null) },
+    { key: "sentAt", col: "sent_at", transform: (v) => (v ? Number(v) : null) },
+    { key: "priority", col: "priority", transform: String },
+    { key: "priorityRank", col: "priority_rank", transform: (v) => Number.parseInt(v, 10) }
+];
+
 function _buildStatusCondition(statusFilter, conditions, params) {
     if (!statusFilter) return true;
     if (statusFilter.$in) {
@@ -85,10 +102,26 @@ function _resolveEffectiveLeaseUntil(leaseUntil, record) {
 class DmNotificationRepository {
     constructor(db = null) {
         this._db = db;
+        this._stmtCache = new WeakMap();
     }
 
     get db() {
         return this._db || getDatabase();
+    }
+
+    _prepare(sql) {
+        const db = this.db;
+        let map = this._stmtCache.get(db);
+        if (!map) {
+            map = new Map();
+            this._stmtCache.set(db, map);
+        }
+        let stmt = map.get(sql);
+        if (!stmt) {
+            stmt = db.prepare(sql);
+            map.set(sql, stmt);
+        }
+        return stmt;
     }
 
     create(recordData) {
@@ -97,11 +130,28 @@ class DmNotificationRepository {
             ? recordData.payload
             : JSON.stringify(recordData.payload || {});
 
-        const expiresAt = recordData.expiresAt instanceof Date
-            ? recordData.expiresAt.getTime()
-            : (Number(recordData.expiresAt) || (now + 7 * 24 * 60 * 60 * 1000));
+        const resolveNumeric = (value, fallback) => {
+            if (value === undefined || value === null || value === "") return fallback;
+            const num = Number(value);
+            return Number.isFinite(num) ? num : fallback;
+        };
+        const resolveInt = (value, fallback) => {
+            if (value === undefined || value === null || value === "") return fallback;
+            const parsed = Number.parseInt(value, 10);
+            return Number.isInteger(parsed) ? parsed : fallback;
+        };
 
-        const stmt = this.db.prepare(`
+        const expiresAt = recordData.expiresAt instanceof Date
+            ? resolveNumeric(recordData.expiresAt.getTime(), now + 7 * 24 * 60 * 60 * 1000)
+            : resolveNumeric(recordData.expiresAt, now + 7 * 24 * 60 * 60 * 1000);
+        const priorityRank = resolveInt(recordData.priorityRank, 2);
+        const attempts = resolveInt(recordData.attempts, 0);
+        const nextAttemptAt = resolveNumeric(recordData.nextAttemptAt, now);
+        const sentAt = resolveNumeric(recordData.sentAt, null);
+        const createdAt = resolveNumeric(recordData.createdAt, now);
+        const updatedAt = resolveNumeric(recordData.updatedAt, now);
+
+        const stmt = this._prepare(`
             INSERT INTO dm_notifications (
                 event_key, recipient_id, category, priority, priority_rank,
                 payload_json, status, attempts, next_attempt_at, last_error,
@@ -115,15 +165,15 @@ class DmNotificationRepository {
                 String(recordData.recipientId),
                 String(recordData.category),
                 String(recordData.priority || "normal"),
-                Number.parseInt(recordData.priorityRank, 10) || 2,
+                priorityRank,
                 payloadJson,
                 String(recordData.status || "pending"),
-                Number.parseInt(recordData.attempts, 10) || 0,
-                Number(recordData.nextAttemptAt) || now,
+                attempts,
+                nextAttemptAt,
                 recordData.lastError ? String(recordData.lastError) : null,
-                recordData.sentAt ? Number(recordData.sentAt) : null,
-                Number(recordData.createdAt) || now,
-                Number(recordData.updatedAt) || now,
+                sentAt,
+                createdAt,
+                updatedAt,
                 expiresAt
             );
             return this.findById(info.lastInsertRowid);
@@ -140,7 +190,7 @@ class DmNotificationRepository {
     }
 
     findById(id) {
-        const row = this.db.prepare("SELECT * FROM dm_notifications WHERE id = ?").get(id);
+        const row = this._prepare("SELECT * FROM dm_notifications WHERE id = ?").get(id);
         return row ? this._hydrate(row) : null;
     }
 
@@ -149,7 +199,7 @@ class DmNotificationRepository {
             return this.findById(filter._id);
         }
         if (filter.eventKey) {
-            const row = this.db.prepare("SELECT * FROM dm_notifications WHERE event_key = ?").get(String(filter.eventKey));
+            const row = this._prepare("SELECT * FROM dm_notifications WHERE event_key = ?").get(String(filter.eventKey));
             return row ? this._hydrate(row) : null;
         }
         return null;
@@ -179,84 +229,102 @@ class DmNotificationRepository {
 
     claimDueCandidates(limit = 25, now = Date.now()) {
         const claimTx = this.db.transaction(() => {
-            const candidates = this.db.prepare(`
+            const candidates = this._prepare(`
                 SELECT id FROM dm_notifications
                 WHERE status IN ('pending', 'retrying') AND next_attempt_at <= ? AND expires_at > ?
                 ORDER BY priority_rank ASC, created_at ASC
                 LIMIT ?
             `).all(now, now, limit);
 
-            const claimed = [];
-            const updateStmt = this.db.prepare(`
+            if (candidates.length === 0) return [];
+
+            const ids = candidates.map((cand) => cand.id);
+            const placeholders = ids.map(() => "?").join(", ");
+            this._prepare(`
                 UPDATE dm_notifications
                 SET status = 'sending', updated_at = ?
-                WHERE id = ?
-            `);
+                WHERE id IN (${placeholders})
+            `).run(now, ...ids);
 
-            for (const cand of candidates) {
-                updateStmt.run(now, cand.id);
-                claimed.push(this.findById(cand.id));
-            }
-            return claimed;
+            const rows = this._prepare(`
+                SELECT * FROM dm_notifications
+                WHERE id IN (${placeholders})
+                ORDER BY priority_rank ASC, created_at ASC
+            `).all(...ids);
+
+            return rows.map((row) => this._hydrate(row));
         });
 
         return claimTx();
     }
 
-    updateOne(filter, updateData = {}) {
-        const id = filter._id || filter.id;
-        const eventKey = filter.eventKey;
-
+    _buildUpdateSetClause(updateFields) {
         const setClauses = [];
         const values = [];
 
-        const updateFields = updateData.$set ? { ...updateData.$set, ...updateData } : updateData;
-        delete updateFields.$set;
-        delete updateFields.$setOnInsert;
-
-        if (updateFields.status !== undefined) {
-            setClauses.push("status = ?");
-            values.push(String(updateFields.status));
+        for (const field of DM_UPDATE_FIELD_MAPPINGS) {
+            if (updateFields[field.key] !== undefined) {
+                setClauses.push(`${field.col} = ?`);
+                values.push(field.transform(updateFields[field.key]));
+            }
         }
-        if (updateFields.attempts !== undefined) {
-            setClauses.push("attempts = ?");
-            values.push(Number.parseInt(updateFields.attempts, 10) || 0);
-        }
-        if (updateFields.nextAttemptAt !== undefined) {
-            setClauses.push("next_attempt_at = ?");
-            values.push(Number(updateFields.nextAttemptAt));
-        }
-        if (updateFields.lastError !== undefined) {
-            setClauses.push("last_error = ?");
-            values.push(updateFields.lastError ? String(updateFields.lastError) : null);
-        }
-        if (updateFields.sentAt !== undefined) {
-            setClauses.push("sent_at = ?");
-            values.push(updateFields.sentAt ? Number(updateFields.sentAt) : null);
-        }
-        if (updateFields.priority !== undefined) {
-            setClauses.push("priority = ?");
-            values.push(String(updateFields.priority));
-        }
-        if (updateFields.priorityRank !== undefined) {
-            setClauses.push("priority_rank = ?");
-            values.push(Number.parseInt(updateFields.priorityRank, 10));
+        if (updateFields.expiresAt !== undefined) {
+            const exp = updateFields.expiresAt instanceof Date
+                ? updateFields.expiresAt.getTime()
+                : Number(updateFields.expiresAt);
+            if (Number.isFinite(exp)) {
+                setClauses.push("expires_at = ?");
+                values.push(exp);
+            }
         }
 
         setClauses.push("updated_at = ?");
         values.push(Date.now());
+        return { setClauses, values };
+    }
 
-        if (id) {
-            values.push(id);
-            const res = this.db.prepare(`UPDATE dm_notifications SET ${setClauses.join(", ")} WHERE id = ?`).run(...values);
-            return { matchedCount: res.changes, modifiedCount: res.changes };
-        } else if (eventKey) {
-            values.push(String(eventKey));
-            const res = this.db.prepare(`UPDATE dm_notifications SET ${setClauses.join(", ")} WHERE event_key = ?`).run(...values);
-            return { matchedCount: res.changes, modifiedCount: res.changes };
+    updateOne(filter, updateData = {}, options = {}) {
+        const id = filter._id || filter.id;
+        const eventKey = filter.eventKey;
+
+        const setOnInsert = updateData.$setOnInsert && typeof updateData.$setOnInsert === "object"
+            ? { ...updateData.$setOnInsert }
+            : {};
+        const updateFields = updateData.$set ? { ...updateData.$set, ...updateData } : { ...updateData };
+        delete updateFields.$set;
+        delete updateFields.$setOnInsert;
+
+        const runUpdate = () => {
+            const { setClauses, values } = this._buildUpdateSetClause(updateFields);
+            if (id) {
+                values.push(id);
+                const res = this._prepare(`UPDATE dm_notifications SET ${setClauses.join(", ")} WHERE id = ?`).run(...values);
+                return { matchedCount: res.changes, modifiedCount: res.changes, upsertedCount: 0 };
+            }
+            if (eventKey) {
+                values.push(String(eventKey));
+                const res = this._prepare(`UPDATE dm_notifications SET ${setClauses.join(", ")} WHERE event_key = ?`).run(...values);
+                return { matchedCount: res.changes, modifiedCount: res.changes, upsertedCount: 0 };
+            }
+            return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+        };
+
+        if (options?.upsert === true && eventKey) {
+            return this.db.transaction(() => {
+                const updated = runUpdate();
+                if (updated.matchedCount > 0) return updated;
+
+                const insertData = {
+                    ...setOnInsert,
+                    ...updateFields,
+                    eventKey: setOnInsert.eventKey || eventKey
+                };
+                const created = this.create(insertData);
+                return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: created._id };
+            })();
         }
 
-        return { matchedCount: 0, modifiedCount: 0 };
+        return runUpdate();
     }
 
     find(filter = {}, options = {}) {

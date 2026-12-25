@@ -6,7 +6,7 @@ const { EventEmitter } = require("node:events");
 const webhooks = require("../core/webhooks");
 const { registerGatewayDiagnostics } = require("../core/gatewayDiagnostics");
 
-test("systemAlertForwarding: shardReconnecting and shardResume route to ALERT and set RESOLVED only when closing an open alert", () => {
+test("systemAlertForwarding: routine shardReconnecting/shardResume route to LOG and RESOLVED closes an open alert on ALERT", () => {
     const client = new EventEmitter();
     const dispatched = [];
     const origSend = webhooks.sendWebhookEvent;
@@ -18,12 +18,12 @@ test("systemAlertForwarding: shardReconnecting and shardResume route to ALERT an
     try {
         registerGatewayDiagnostics(client, { clientName: "test-bot", context: "unit-test" });
 
-        // 1. Plain reconnect without prior alert -> ALERT target with state undefined
+        // 1. Plain reconnect without prior alert -> LOG target with state undefined
         client.emit("shardReconnecting", 0);
         client.emit("shardResume", 0, 2);
         assert.equal(dispatched.length, 2);
-        assert.equal(dispatched[0].target, "ALERT");
-        assert.equal(dispatched[1].target, "ALERT");
+        assert.equal(dispatched[0].target, "LOG");
+        assert.equal(dispatched[1].target, "LOG");
         assert.equal(dispatched[1].state, undefined);
         assert.equal(dispatched[1].code, "gateway.shard_resumed");
 

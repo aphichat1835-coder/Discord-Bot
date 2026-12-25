@@ -338,7 +338,7 @@ function buildEmojiNoticeEmbed({ title, description, color = config.system.theme
         .setTitle(title)
         .setDescription(description);
 
-    const guildIcon = guild?.iconURL?.({ dynamic: true });
+    const guildIcon = guild?.iconURL?.({ forceStatic: false });
     if (guildIcon) {
         embed.setThumbnail(guildIcon);
     }
